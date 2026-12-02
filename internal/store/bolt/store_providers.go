@@ -409,6 +409,19 @@ func ensureCredentialUnreferenced(tx *Tx, credentialID string) error {
 }
 
 func (s *Store) PutProviderResource(ctx context.Context, resource domain.ProviderResource, expectedRevision uint64) (domain.ProviderResource, error) {
+	return s.putProviderResource(ctx, resource, expectedRevision, false)
+}
+
+// ReserveProviderFile checks both quotas in the transaction that records the
+// upload reservation, including its byte count.
+func (s *Store) ReserveProviderFile(ctx context.Context, resource domain.ProviderResource, expectedRevision uint64) (domain.ProviderResource, error) {
+	if !resource.UnusedFileReservation() || resource.ObjectBytes < 0 {
+		return domain.ProviderResource{}, errors.New("invalid file upload reservation")
+	}
+	return s.putProviderResource(ctx, resource, expectedRevision, true)
+}
+
+func (s *Store) putProviderResource(ctx context.Context, resource domain.ProviderResource, expectedRevision uint64, enforceFileQuota bool) (domain.ProviderResource, error) {
 	if err := resource.Validate(); err != nil {
 		return domain.ProviderResource{}, err
 	}
@@ -491,6 +504,25 @@ func (s *Store) PutProviderResource(ctx context.Context, resource domain.Provide
 				}
 				// The record the index names is gone, so the key is free. The
 				// stale entry is about to be overwritten by this one.
+			}
+		}
+		if enforceFileQuota {
+			var usage domain.ProviderFileUsage
+			if err := bucket.ForEach(func(_, raw []byte) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				var file domain.ProviderResource
+				if err := json.Unmarshal(raw, &file); err != nil {
+					return err
+				}
+				usage.Add(file, resource)
+				return nil
+			}); err != nil {
+				return err
+			}
+			if err := usage.Check(resource.ObjectBytes); err != nil {
+				return err
 			}
 		}
 		if err := putVersioned(bucket, resource.ID, expectedRevision, &stored); err != nil {
@@ -727,8 +759,9 @@ func (s *Store) DeleteProviderResource(ctx context.Context, projectID, id string
 
 // ProviderResourceRef identifies a single persisted ProviderResource record.
 type ProviderResourceRef struct {
-	ProjectID string
-	ID        string
+	ProjectID        string
+	ID               string
+	ExpectedRevision uint64
 }
 
 const providerResourceDeleteChunk = 500
@@ -760,7 +793,7 @@ func (s *Store) DeleteProviderResourcesBatch(ctx context.Context, refs []Provide
 				if err := json.Unmarshal(raw, &resource); err != nil {
 					return err
 				}
-				if resource.ProjectID != ref.ProjectID {
+				if resource.ProjectID != ref.ProjectID || (ref.ExpectedRevision != 0 && resource.Revision != ref.ExpectedRevision) {
 					continue
 				}
 				if resource.IdempotencyKeyHash != ([32]byte{}) {

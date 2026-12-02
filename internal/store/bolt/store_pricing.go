@@ -133,7 +133,7 @@ func (s *Store) PutDeployment(ctx context.Context, deployment domain.Deployment,
 	if err := ctx.Err(); err != nil {
 		return domain.Deployment{}, err
 	}
-	err := s.update(func(tx *Tx) error {
+	err := s.updateContext(ctx, func(tx *Tx) error {
 		rawProvider := tx.Bucket(bucketProviders).Get([]byte(deployment.ProviderID))
 		if rawProvider == nil {
 			return fmt.Errorf("provider %q: %w", deployment.ProviderID, ErrNotFound)

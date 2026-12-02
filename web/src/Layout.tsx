@@ -34,10 +34,12 @@ function LogoutIcon() {
 export function Layout({
   username,
   children,
+  connection = "checking",
   restricted = false,
 }: {
   username: string;
   children: ReactNode;
+  connection?: "checking" | "connected" | "unavailable";
   restricted?: boolean;
 }) {
   const { t } = useTranslation();
@@ -61,6 +63,10 @@ export function Layout({
     };
   }, []);
   const [mobileNavigationOpen, setMobileNavigationOpen] = useState(false);
+  const connectionLabel = !online ? "navigation.gatewayOffline"
+    : connection === "connected" ? "navigation.gatewayOnline"
+    : connection === "unavailable" ? "navigation.gatewayUnavailable"
+    : "navigation.gatewayChecking";
   const [navigationConfirmation, setNavigationConfirmation] = useState<NavigationConfirmation | null>(null);
   useEffect(() => {
     const receiveConfirmation = (event: Event) => setNavigationConfirmation((event as CustomEvent<NavigationConfirmation>).detail);
@@ -153,7 +159,10 @@ export function Layout({
       </aside>
       <main className="main" id="main-content" tabIndex={-1}>
         <div className="topline">
-          <span><i className={online ? "pulse" : "status-dot bad"} aria-hidden="true" /> {t(online ? "navigation.gatewayOnline" : "navigation.gatewayOffline")}</span>
+          <span aria-live="polite">
+            {(!online || connection !== "checking") && <i className={online && connection === "connected" ? "pulse" : "status-dot bad"} aria-hidden="true" />}
+            {t(connectionLabel)}
+          </span>
           {/* Every figure in the console is measured against this zone, so it
               belongs where it is always visible rather than on the one page
               that happens to report a daily total. */}

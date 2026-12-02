@@ -173,6 +173,7 @@ func (r *Runtime) createAdminDeployment(writer http.ResponseWriter, request *htt
 		return
 	}
 	deployment, err = r.store.PutDeployment(request.Context(), deployment, 0, intent)
+	r.activateTopologyAfterWrite(err)
 	if err != nil {
 		if writeAdminCreateReplay(writer, err, "deployment", deploymentID) {
 			return
@@ -180,7 +181,6 @@ func (r *Runtime) createAdminDeployment(writer http.ResponseWriter, request *htt
 		adminMutationError(writer, err)
 		return
 	}
-	r.activateTopologyAfterCommit()
 	r.completeAdminMutation(writer, request, *intent)
 	if err := r.auditCapabilitySnapshot(request, auditCapabilitySnapshotCreated, deployment,
 		capabilitySnapshotMetadata(deployment)); err != nil {
@@ -356,11 +356,11 @@ func (r *Runtime) updateAdminDeployment(writer http.ResponseWriter, request *htt
 		return
 	}
 	deployment, err = r.store.PutDeployment(request.Context(), deployment, expected, intent)
+	r.activateTopologyAfterWrite(err)
 	if err != nil {
 		adminMutationError(writer, err)
 		return
 	}
-	r.activateTopologyAfterCommit()
 	r.completeAdminMutation(writer, request, *intent)
 	// A review is a change to what the deployment claims about its model. An
 	// edit to its name or concurrency is not one, and recording it as such
@@ -413,11 +413,11 @@ func (r *Runtime) deleteAdminDeployment(writer http.ResponseWriter, request *htt
 		return
 	}
 	deployment, err = r.store.PutDeployment(request.Context(), deployment, expected, intent)
+	r.activateTopologyAfterWrite(err)
 	if err != nil {
 		adminMutationError(writer, err)
 		return
 	}
-	r.activateTopologyAfterCommit()
 	r.completeAdminMutation(writer, request, *intent)
 	writer.Header().Set("ETag", revisionETag(deployment.Revision))
 	writer.WriteHeader(http.StatusNoContent)

@@ -38,12 +38,22 @@ func (s *Store) update(fn func(*Tx) error) error {
 	return s.updateContext(context.Background(), fn)
 }
 
+// MetadataConfirmationError means the local transaction committed before the
+// caller lost confirmation from the replication group.
+type MetadataConfirmationError struct{ Cause error }
+
+func (e *MetadataConfirmationError) Error() string { return e.Cause.Error() }
+func (e *MetadataConfirmationError) Unwrap() error { return e.Cause }
+
 func (s *Store) updateContext(ctx context.Context, fn func(*Tx) error) error {
 	receipt, requiresConfirmation, err := s.updateAll([]func(*Tx) error{fn})
 	if err != nil || !requiresConfirmation {
 		return err
 	}
-	return s.waitJournalConfirmed(ctx, receipt)
+	if err := s.waitJournalConfirmed(ctx, receipt); err != nil {
+		return &MetadataConfirmationError{Cause: err}
+	}
+	return nil
 }
 
 // updateAll runs several callbacks in one transaction and one frame. It is the

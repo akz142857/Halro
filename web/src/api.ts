@@ -330,8 +330,12 @@ export const api = {
   dashboard: () => request<Dashboard>("/dashboard").then((value) => value.data),
 	onboardingReadiness: () => request<OnboardingReadiness>("/onboarding/readiness").then((value) => value.data),
 	masterKeyCustody: () => request<MasterKeyCustody>("/master-key/custody").then((value) => value.data),
-  systemStatus: () =>
-    request<SystemStatus>("/system/status").then((value) => value.data),
+  systemStatus: ({ signal }: { signal?: AbortSignal } = {}) => {
+    const timeout = AbortSignal.timeout(5_000);
+    return request<SystemStatus>("/system/status", {
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    }).then((value) => value.data);
+  },
   clusterStatus: () =>
     request<ClusterStatus>("/cluster/status").then((value) => value.data),
   systemConfig: () =>

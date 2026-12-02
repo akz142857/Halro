@@ -325,6 +325,7 @@ func (r *Runtime) createAdminProvider(writer http.ResponseWriter, request *http.
 		return
 	}
 	instance, err = r.store.PutProvider(request.Context(), instance, 0, intent)
+	r.activateTopologyAfterWrite(err)
 	if err != nil {
 		if writeAdminCreateReplay(writer, err, "provider", providerID) {
 			return
@@ -332,7 +333,6 @@ func (r *Runtime) createAdminProvider(writer http.ResponseWriter, request *http.
 		adminMutationError(writer, err)
 		return
 	}
-	r.activateTopologyAfterCommit()
 	r.completeAdminMutation(writer, request, *intent)
 	writer.Header().Set("ETag", revisionETag(instance.Revision))
 	writeJSON(writer, http.StatusCreated, r.providerViewFrom(instance))
@@ -459,12 +459,13 @@ func (r *Runtime) updateAdminProvider(writer http.ResponseWriter, request *http.
 		return
 	}
 	instance, err = r.store.PutProvider(request.Context(), instance, expected, intent)
+	if r.activateTopologyAfterWrite(err) {
+		r.clearInvocationTargetCatalog(instance.ID)
+	}
 	if err != nil {
 		adminMutationError(writer, err)
 		return
 	}
-	r.activateTopologyAfterCommit()
-	r.clearInvocationTargetCatalog(instance.ID)
 	r.completeAdminMutation(writer, request, *intent)
 	writer.Header().Set("ETag", revisionETag(instance.Revision))
 	writeJSON(writer, http.StatusOK, r.providerViewFrom(instance))
@@ -513,12 +514,13 @@ func (r *Runtime) deleteAdminProvider(writer http.ResponseWriter, request *http.
 		return
 	}
 	instance, err = r.store.PutProvider(request.Context(), instance, expected, intent)
+	if r.activateTopologyAfterWrite(err) {
+		r.clearInvocationTargetCatalog(instance.ID)
+	}
 	if err != nil {
 		adminMutationError(writer, err)
 		return
 	}
-	r.activateTopologyAfterCommit()
-	r.clearInvocationTargetCatalog(instance.ID)
 	r.completeAdminMutation(writer, request, *intent)
 	writer.Header().Set("ETag", revisionETag(instance.Revision))
 	writer.WriteHeader(http.StatusNoContent)
@@ -1149,6 +1151,7 @@ func (r *Runtime) createAdminRoute(writer http.ResponseWriter, request *http.Req
 		return
 	}
 	route, err := r.store.PutRoute(request.Context(), route, 0, intent)
+	r.activateTopologyAfterWrite(err)
 	if err != nil {
 		if writeAdminCreateReplay(writer, err, "route", routeID) {
 			return
@@ -1156,7 +1159,6 @@ func (r *Runtime) createAdminRoute(writer http.ResponseWriter, request *http.Req
 		adminMutationError(writer, err)
 		return
 	}
-	r.activateTopologyAfterCommit()
 	r.completeAdminMutation(writer, request, *intent)
 	writer.Header().Set("ETag", revisionETag(route.Revision))
 	writeJSON(writer, http.StatusCreated, route)
@@ -1221,11 +1223,11 @@ func (r *Runtime) updateAdminRoute(writer http.ResponseWriter, request *http.Req
 		return
 	}
 	route, err = r.store.PutRoute(request.Context(), route, expected, intent)
+	r.activateTopologyAfterWrite(err)
 	if err != nil {
 		adminMutationError(writer, err)
 		return
 	}
-	r.activateTopologyAfterCommit()
 	r.completeAdminMutation(writer, request, *intent)
 	writer.Header().Set("ETag", revisionETag(route.Revision))
 	writeJSON(writer, http.StatusOK, route)
@@ -1279,11 +1281,11 @@ func (r *Runtime) deleteAdminRoute(writer http.ResponseWriter, request *http.Req
 		return
 	}
 	route, err = r.store.PutRoute(request.Context(), route, expected, intent)
+	r.activateTopologyAfterWrite(err)
 	if err != nil {
 		adminMutationError(writer, err)
 		return
 	}
-	r.activateTopologyAfterCommit()
 	r.completeAdminMutation(writer, request, *intent)
 	writer.Header().Set("ETag", revisionETag(route.Revision))
 	writer.WriteHeader(http.StatusNoContent)

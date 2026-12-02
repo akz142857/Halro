@@ -224,24 +224,12 @@ func StartEpoch(path string, key []byte, header EpochHeader) (*Log, error) {
 // hand is how a data directory ends up with a name that points at nothing.
 func publish(path string, contents []byte) error {
 	directory := filepath.Dir(path)
-	temporary, err := os.CreateTemp(directory, ".metadata-journal-*")
+	temporary, err := stageJournal(directory, contents)
 	if err != nil {
-		return fmt.Errorf("create metadata journal: %w", err)
+		return err
 	}
 	name := temporary.Name()
 	defer os.Remove(name)
-	if err := temporary.Chmod(0o600); err != nil {
-		temporary.Close()
-		return err
-	}
-	if _, err := temporary.Write(contents); err != nil {
-		temporary.Close()
-		return err
-	}
-	if err := temporary.Sync(); err != nil {
-		temporary.Close()
-		return err
-	}
 	if err := temporary.Close(); err != nil {
 		return err
 	}
@@ -249,6 +237,26 @@ func publish(path string, contents []byte) error {
 		return err
 	}
 	return durable.SyncDirectory(directory)
+}
+
+func stageJournal(directory string, contents []byte) (*os.File, error) {
+	temporary, err := os.CreateTemp(directory, ".metadata-journal-*")
+	if err != nil {
+		return nil, fmt.Errorf("create metadata journal: %w", err)
+	}
+	err = temporary.Chmod(0o600)
+	if err == nil {
+		err = writeFull(temporary, contents)
+	}
+	if err == nil {
+		err = temporary.Sync()
+	}
+	if err != nil {
+		_ = temporary.Close()
+		_ = os.Remove(temporary.Name())
+		return nil, err
+	}
+	return temporary, nil
 }
 
 // Append records one transaction's operations and makes the frame durable.
@@ -287,7 +295,7 @@ func (l *Log) AppendWithReceipt(ops []Op) (AppendReceipt, error) {
 		return AppendReceipt{}, errors.New("metadata journal is replica-owned and refuses local append")
 	}
 	if l.terminalErr != nil {
-		return AppendReceipt{}, fmt.Errorf("metadata journal requires restart after an uncertain durable callback: %w", l.terminalErr)
+		return AppendReceipt{}, fmt.Errorf("metadata journal requires restart after uncertain persistence: %w", l.terminalErr)
 	}
 	sequence := l.sequence + 1
 	frame, hash := encodeFrame(l.key, KindOperations, l.epoch, sequence, l.lastHash, payload)
@@ -387,6 +395,8 @@ func (l *Log) Close() error {
 	}
 	err := l.file.Close()
 	l.file = nil
+	clear(l.key)
+	l.key = nil
 	return err
 }
 

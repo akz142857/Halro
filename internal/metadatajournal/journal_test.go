@@ -317,6 +317,26 @@ func TestTrimKeepsTheTailAndSignsWhereItCut(t *testing.T) {
 	}
 }
 
+func TestLiveTrimRefusesFurtherWritesWhenRenameCannotBeSynced(t *testing.T) {
+	path, log := newJournal(t)
+	defer log.Close()
+	before, err := log.Append([]Op{put("projects", "p", "before")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncErr := errors.New("injected directory sync error")
+	if _, err := log.trim(before.Sequence, func(string) error { return syncErr }); !errors.Is(err, syncErr) {
+		t.Fatalf("trim error = %v, want directory sync error", err)
+	}
+	if _, err := log.Append([]Op{put("projects", "p", "after")}); !errors.Is(err, syncErr) {
+		t.Fatalf("append after uncertain trim = %v, want directory sync error", err)
+	}
+	head, err := Verify(path, testKey())
+	if err != nil || head.Sequence != before.Sequence || head.TrimmedThrough != before.Sequence {
+		t.Fatalf("published head = %+v, %v", head, err)
+	}
+}
+
 func TestTrimZeroPreservesTheEpochHeaderAndTail(t *testing.T) {
 	path, log := newJournal(t)
 	if _, err := log.Append([]Op{put("projects", "one", "value")}); err != nil {

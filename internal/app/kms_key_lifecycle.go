@@ -77,6 +77,7 @@ type kmsRotationOptions struct {
 	now         func() time.Time
 	hook        func(string) error
 	operationID string
+	purge       *RetainedCiphertextPurgeResult
 }
 
 func RotateKMSMasterKey(ctx context.Context, cfg config.Config, operationID string) (KeyRotationResult, error) {
@@ -864,9 +865,11 @@ func rotateKMSMasterKeyWithOptions(ctx context.Context, cfg config.Config, optio
 		metadata.Close()
 		return KeyRotationResult{}, errors.New("KMS Vault generation is inconsistent or exhausted")
 	}
-	if err := refuseRotationWithRetainedCiphertext(cfg); err != nil {
-		metadata.Close()
-		return KeyRotationResult{}, err
+	if options.purge == nil {
+		if err := refuseRotationWithRetainedCiphertext(cfg); err != nil {
+			metadata.Close()
+			return KeyRotationResult{}, err
+		}
 	}
 
 	newKey := make([]byte, vault.MasterKeySize)
@@ -992,6 +995,12 @@ func rotateKMSMasterKeyWithOptions(ctx context.Context, cfg config.Config, optio
 		return KeyRotationResult{}, err
 	}
 	defer os.Remove(stagePath)
+	if options.purge != nil {
+		if err := purgeRetainedCiphertext(ctx, cfg, metadata, options.purge); err != nil {
+			metadata.Close()
+			return KeyRotationResult{}, err
+		}
+	}
 	if _, err := metadata.Snapshot(stagePath); err != nil {
 		metadata.Close()
 		return KeyRotationResult{}, err

@@ -67,6 +67,35 @@ func TestTopLevelHelpIsDiscoverableAndComplete(t *testing.T) {
 	}
 }
 
+func TestKeyRotateWithPurgePreservesFilesWhenArgumentsAreInvalid(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Default()
+	cfg.Storage.DataDir = filepath.Join(root, "data")
+	capture := filepath.Join(cfg.Storage.DataDir, "failures", "retained")
+	if err := os.MkdirAll(filepath.Dir(capture), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(capture, []byte("retained"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(root, "config.yaml")
+	contents, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	err = run([]string{"key", "rotate", "--config", configPath, "--purge-retained-ciphertext"}, logger)
+	if err == nil || !strings.Contains(err.Error(), "requires --new-key-file") {
+		t.Fatalf("missing key file error = %v", err)
+	}
+	if _, err := os.Stat(capture); err != nil {
+		t.Fatalf("invalid rotation removed the capture: %v", err)
+	}
+}
+
 func TestRuntimeFailsClosedWhenHostHardeningFails(t *testing.T) {
 	previous := hardenRuntimeCommand
 	hardenRuntimeCommand = func() (hostsecurity.Report, error) {

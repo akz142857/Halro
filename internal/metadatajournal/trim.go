@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+
+	"github.com/akz142857/Halro/internal/durable"
 )
 
 // Trim drops the frames at or below throughSequence and rewrites the file so
@@ -24,6 +27,66 @@ import (
 // rather than having to accept any short file as legitimate, which is the
 // failure mode a trim without an anchor creates.
 func Trim(path string, key []byte, throughSequence uint64) (Head, error) {
+	return trim(path, key, throughSequence, func(contents []byte) (Head, error) {
+		if err := publish(path, contents); err != nil {
+			return Head{}, err
+		}
+		return Verify(path, key)
+	})
+}
+
+// Trim replaces the append file while retaining the live log and its replication hooks.
+func (l *Log) Trim(throughSequence uint64) (Head, error) {
+	return l.trim(throughSequence, durable.SyncDirectory)
+}
+
+func (l *Log) trim(throughSequence uint64, syncDirectory func(string) error) (Head, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.file == nil || l.replica {
+		return Head{}, errors.New("metadata journal is not open for local writes")
+	}
+	if l.terminalErr != nil {
+		return Head{}, l.terminalErr
+	}
+	return trim(l.path, l.key, throughSequence, func(contents []byte) (Head, error) {
+		directory := filepath.Dir(l.path)
+		next, err := stageJournal(directory, contents)
+		if err != nil {
+			return Head{}, err
+		}
+		defer os.Remove(next.Name())
+		installed := false
+		defer func() {
+			if !installed {
+				_ = next.Close()
+			}
+		}()
+		head, partial, err := scan(next, l.key, nil)
+		if err != nil {
+			return Head{}, err
+		}
+		if partial || head.Epoch != l.epoch || head.Sequence != l.sequence || head.Hash != l.lastHash {
+			return Head{}, fmt.Errorf("%w: trimmed metadata journal does not match the live head", ErrCorrupt)
+		}
+		if err := os.Rename(next.Name(), l.path); err != nil {
+			return Head{}, err
+		}
+		previous := l.file
+		l.file, l.durability = next, durabilityFor(next)
+		l.offset, l.trimmedThrough = head.Offset, head.TrimmedThrough
+		installed = true
+		// The path now points to next. If the rename cannot be synced, neither
+		// file is a safe append target until startup reconciles the journal.
+		if err := syncDirectory(directory); err != nil {
+			l.terminalErr = err
+			return Head{}, errors.Join(err, previous.Close())
+		}
+		return head, previous.Close()
+	})
+}
+
+func trim(path string, key []byte, throughSequence uint64, replace func([]byte) (Head, error)) (Head, error) {
 	if len(key) != KeySize {
 		return Head{}, fmt.Errorf("metadata journal key must be %d bytes", KeySize)
 	}
@@ -107,10 +170,7 @@ func Trim(path string, key []byte, throughSequence uint64) (Head, error) {
 		return Head{}, err
 	}
 	frame, _ := encodeFrame(key, KindTrim, epoch, throughSequence, [32]byte{}, payload)
-	if err := publish(path, append(frame, retained...)); err != nil {
-		return Head{}, err
-	}
-	return Verify(path, key)
+	return replace(append(frame, retained...))
 }
 
 // frameSize recovers a frame's byte length from what the record carries. The

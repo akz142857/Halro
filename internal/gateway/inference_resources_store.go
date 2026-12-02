@@ -26,6 +26,7 @@ import (
 
 type InferenceResourcesResourceStore interface {
 	PutProviderResource(context.Context, domain.ProviderResource, uint64) (domain.ProviderResource, error)
+	ReserveProviderFile(context.Context, domain.ProviderResource, uint64) (domain.ProviderResource, error)
 	ProviderResource(context.Context, string, string) (domain.ProviderResource, error)
 	DeleteProviderResource(context.Context, string, string) error
 	ProviderResourceByIdempotency(context.Context, string, domain.ProviderResourceKind, [32]byte) (domain.ProviderResource, bool, error)
@@ -329,54 +330,6 @@ func (s *Service) ownedTarget(resource domain.ProviderResource) (provider.Target
 	return provider.Target{}, gatewayError("resource_owner_unavailable", "the recorded resource owner is unavailable", 409, nil)
 }
 
-const (
-	// Hard per-project and global quotas on POST /v1/files to bound local disk
-	// usage (30-day TTL, $0 local upload, 2x HA replication amplification).
-	maxFilesPerProject     = 1_000
-	maxFileBytesPerProject = 512 << 20
-	maxFilesGlobal         = 10_000
-	maxFileBytesGlobal     = 4 << 30
-)
-
-type providerResourceLister interface {
-	ListProviderResources(context.Context) ([]domain.ProviderResource, error)
-}
-
-func (s *Service) admitFileQuota(ctx context.Context, projectID string, nextBytes int64) error {
-	lister, ok := s.resources.(providerResourceLister)
-	if !ok {
-		return nil
-	}
-	records, err := lister.ListProviderResources(ctx)
-	if err != nil {
-		return gatewayError("resource_store_unavailable", "file quota could not be verified", 503, err)
-	}
-	now := s.now()
-	var projectCount, projectBytes int64
-	var globalCount, globalBytes int64
-	for _, rec := range records {
-		if rec.Kind != domain.ResourceFile {
-			continue
-		}
-		if !rec.ExpiresAt.IsZero() && !rec.ExpiresAt.After(now) {
-			continue
-		}
-		globalCount++
-		globalBytes += rec.ObjectBytes
-		if rec.ProjectID == projectID {
-			projectCount++
-			projectBytes += rec.ObjectBytes
-		}
-	}
-	if projectCount >= maxFilesPerProject || projectBytes+nextBytes > maxFileBytesPerProject {
-		return gatewayError("file_quota_exceeded", "project file storage quota exceeded", 429, nil)
-	}
-	if globalCount >= maxFilesGlobal || globalBytes+nextBytes > maxFileBytesGlobal {
-		return gatewayError("file_quota_exceeded", "instance file storage quota exceeded", 429, nil)
-	}
-	return nil
-}
-
 func (s *Service) CreateFile(ctx context.Context, key, route, idempotencyKey string, call provider.FileCreateCall) (provider.FileObject, error) {
 	principal, err := s.resourcePrincipal(ctx, key)
 	if err != nil {
@@ -454,9 +407,6 @@ func (s *Service) CreateFile(ctx context.Context, key, route, idempotencyKey str
 	externalID := existing.ID
 	expectedRevision := existing.Revision
 	if verdict != idempotencyReclaim {
-		if err := s.admitFileQuota(ctx, principal.Project.ID, int64(len(call.Data))); err != nil {
-			return provider.FileObject{}, err
-		}
 		externalID, err = id.New("file")
 		if err != nil {
 			return provider.FileObject{}, gatewayError("internal_error", "unable to create resource ID", 500, err)
@@ -464,9 +414,19 @@ func (s *Service) CreateFile(ctx context.Context, key, route, idempotencyKey str
 		expectedRevision = 0
 	}
 	now := s.now()
-	record := domain.ProviderResource{ID: externalID, Kind: domain.ResourceFile, ProjectID: principal.Project.ID, ProviderID: target.ProviderID, DeploymentID: target.DeploymentID, PublicModel: route, ProfileID: target.ProfileID, Region: target.Region, IdempotencyKeyHash: keyHash, RequestFingerprint: fingerprint, CreationStatus: creationReserved, ReservedBy: s.instanceID, Status: "pending", CreatedAt: now, UpdatedAt: now, ExpiresAt: now.Add(30 * 24 * time.Hour)}
-	record, err = s.resources.PutProviderResource(ctx, record, expectedRevision)
+	record := domain.ProviderResource{
+		ID: externalID, Kind: domain.ResourceFile, ProjectID: principal.Project.ID,
+		ProviderID: target.ProviderID, DeploymentID: target.DeploymentID, PublicModel: route,
+		ProfileID: target.ProfileID, Region: target.Region,
+		IdempotencyKeyHash: keyHash, RequestFingerprint: fingerprint, ObjectBytes: int64(len(call.Data)),
+		CreationStatus: creationReserved, ReservedBy: s.instanceID, Status: "pending",
+		CreatedAt: now, UpdatedAt: now, ExpiresAt: now.Add(30 * 24 * time.Hour),
+	}
+	record, err = s.resources.ReserveProviderFile(ctx, record, expectedRevision)
 	if err != nil {
+		if errors.Is(err, domain.ErrProjectFileQuota) || errors.Is(err, domain.ErrGlobalFileQuota) {
+			return provider.FileObject{}, gatewayError("file_quota_exceeded", err.Error(), 429, err)
+		}
 		return provider.FileObject{}, gatewayError("idempotency_in_progress", "resource creation is already reserved", 409, err)
 	}
 	requestID := ""
@@ -510,19 +470,18 @@ func (s *Service) CreateFile(ctx context.Context, key, route, idempotencyKey str
 		return callErr
 	})
 	if err != nil {
-		// Unknown is for an outcome nobody can determine. A local refusal before
-		// dispatch created nothing, so release the unused reservation rather
-		// than freezing the caller's idempotency key for 30 days. If
-		// markInFlight itself failed, keep the reservation intact so crash
-		// reclaim semantics remain preserved.
-		if !localOnly {
-			if dispatched {
-				record.CreationStatus = creationUnknown
-				record.UpdatedAt = s.now()
-				_, _ = s.resources.PutProviderResource(context.WithoutCancel(ctx), record, record.Revision)
-			} else if !markFailed {
-				_ = s.resources.DeleteProviderResource(context.WithoutCancel(ctx), record.ProjectID, record.ID)
-			}
+		cleanupCtx := context.WithoutCancel(ctx)
+		if dispatched {
+			// Keep the ambiguity record, but release the bytes since no local
+			// object was written.
+			record.CreationStatus = creationUnknown
+			record.ObjectBytes = 0
+			record.UpdatedAt = s.now()
+			_, storeErr := s.resources.PutProviderResource(cleanupCtx, record, record.Revision)
+			err = errors.Join(err, storeErr)
+		} else if !markFailed {
+			// Admission refused before any object could be created.
+			err = errors.Join(err, s.resources.DeleteProviderResource(cleanupCtx, record.ProjectID, record.ID))
 		}
 		return provider.FileObject{}, err
 	}
@@ -535,7 +494,6 @@ func (s *Service) CreateFile(ctx context.Context, key, route, idempotencyKey str
 		return provider.FileObject{}, gatewayError("resource_store_unavailable", "file content could not be stored", 503, objectErr)
 	}
 	record.ObjectPath = objectPath
-	record.ObjectBytes = int64(len(call.Data))
 	record.ObjectContentType = call.ContentType
 	record.ObjectFilename = call.Filename
 	record.ObjectPurpose = call.Purpose

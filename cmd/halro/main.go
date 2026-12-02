@@ -1258,6 +1258,9 @@ func run(arguments []string, logger *slog.Logger) error {
 			if err := flags.Parse(arguments[2:]); err != nil {
 				return err
 			}
+			if flags.NArg() != 0 {
+				return errors.New("key rotate only accepts flags")
+			}
 			cfg, err := config.Load(*configPath, config.LoadOptions{})
 			if err != nil {
 				return err
@@ -1265,25 +1268,28 @@ func run(arguments []string, logger *slog.Logger) error {
 			if err := rejectReplicationMutation(cfg, "key rotate"); err != nil {
 				return err
 			}
-			if *purgeRetained {
-				purged, err := app.PurgeRetainedCiphertext(context.Background(), cfg)
-				if err != nil {
-					return err
-				}
-				fmt.Fprintf(os.Stderr, "purged retained ciphertext before rotation: failures=%d provider_objects=%d resource_rows=%d\n",
-					purged.FailureFilesRemoved, purged.ProviderObjectFilesRemoved, purged.ProviderResourceRowsRemoved)
-			}
-			var result app.KeyRotationResult
-			if cfg.Storage.MasterKey.Mode == config.MasterKeyModeKeySlots {
+			keySlots := cfg.Storage.MasterKey.Mode == config.MasterKeyModeKeySlots
+			if keySlots {
 				if *newKeyFile != "" || *operationID == "" {
 					return errors.New("key_slots rotate requires --operation-id and does not accept --new-key-file")
 				}
-				result, err = rotateKMSCommand(context.Background(), cfg, *operationID)
-			} else {
-				if *newKeyFile == "" || *operationID != "" {
-					return errors.New("file rotate requires --new-key-file and does not accept --operation-id")
+			} else if *newKeyFile == "" || *operationID != "" {
+				return errors.New("file rotate requires --new-key-file and does not accept --operation-id")
+			}
+			var result app.KeyRotationResult
+			ctx := context.Background()
+			switch {
+			case *purgeRetained:
+				var purged app.RetainedCiphertextPurgeResult
+				result, purged, err = app.RotateMasterKeyWithPurge(ctx, cfg, *newKeyFile, *operationID)
+				if purged != (app.RetainedCiphertextPurgeResult{}) {
+					fmt.Fprintf(os.Stderr, "purged retained ciphertext before rotation: failures=%d provider_objects=%d resource_rows=%d\n",
+						purged.FailureFilesRemoved, purged.ProviderObjectFilesRemoved, purged.ProviderResourceRowsRemoved)
 				}
-				result, err = app.RotateMasterKey(context.Background(), cfg, *newKeyFile)
+			case keySlots:
+				result, err = rotateKMSCommand(ctx, cfg, *operationID)
+			default:
+				result, err = app.RotateMasterKey(ctx, cfg, *newKeyFile)
 			}
 			if err != nil {
 				return err

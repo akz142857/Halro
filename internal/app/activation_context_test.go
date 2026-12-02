@@ -4,9 +4,12 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/akz142857/Halro/internal/domain"
+	"github.com/akz142857/Halro/internal/metadatajournal"
 	"github.com/akz142857/Halro/internal/provider"
 )
 
@@ -115,6 +118,48 @@ func TestDeletedRouteStopsRoutingOnRuntimeOwnedActivation(t *testing.T) {
 	}
 	if targets := runtime.providers.ResolveCandidatesForEvidence("chat", provider.OperationChat, domain.EvidenceDeclared); len(targets) != 0 {
 		t.Fatalf("a deleted route is still a routing candidate: %+v", targets)
+	}
+}
+
+func TestRouteDisableActivatesAfterReplicationWaitIsCanceled(t *testing.T) {
+	runtime, bootstrap, session := activationTestRuntime(t)
+	route, err := runtime.store.GetRoute(context.Background(), bootstrap.RouteID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if targets := runtime.providers.ResolveCandidatesForEvidence("chat", provider.OperationChat, domain.EvidenceDeclared); len(targets) != 1 {
+		t.Fatalf("expected the bootstrapped route to be routable: %+v", targets)
+	}
+	type mutationContextKey struct{}
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), mutationContextKey{}, true))
+	defer cancel()
+	if err := runtime.store.SetMetadataJournalAfterDurable(func(metadatajournal.DurableBatch) (uint64, error) {
+		return 1, nil
+	}, func(waitCtx context.Context, _ uint64) error {
+		if waitCtx.Value(mutationContextKey{}) != nil {
+			cancel()
+		}
+		return waitCtx.Err()
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	request := adminMutationRequest(t, http.MethodPut, "/admin/api/v1/routes/"+route.ID, session, routeInput{
+		PublicModel: route.PublicModel, DeploymentID: route.DeploymentID,
+		Priority: route.Priority, Strategy: route.Strategy, Enabled: false,
+	}).WithContext(ctx)
+	request.Header.Set("If-Match", revisionETag(route.Revision))
+	response := httptest.NewRecorder()
+	runtime.adminRouter().ServeHTTP(response, request)
+	if ctx.Err() == nil || response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("route update = %d, context = %v, response = %s", response.Code, ctx.Err(), response.Body.String())
+	}
+	stored, err := runtime.store.GetRoute(context.Background(), route.ID)
+	if err != nil || stored.Enabled {
+		t.Fatalf("stored route = %+v, %v", stored, err)
+	}
+	if targets := runtime.providers.ResolveCandidatesForEvidence("chat", provider.OperationChat, domain.EvidenceDeclared); len(targets) != 0 {
+		t.Fatalf("disabled route is still active: %+v", targets)
 	}
 }
 

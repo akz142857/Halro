@@ -17,7 +17,6 @@ import (
 
 	"github.com/akz142857/Halro/internal/domain"
 	"github.com/akz142857/Halro/internal/masterkey"
-	"github.com/akz142857/Halro/internal/metadatajournal"
 	bbolt "go.etcd.io/bbolt"
 )
 
@@ -1552,9 +1551,7 @@ type Store struct {
 	db      *bbolt.DB
 	replica bool
 
-	// journalMu guards journal, journalKey, journalAfterDurable, and
-	// journalWaitConfirmed so live metadata journal trimming cannot race
-	// concurrent writers or drop HA replication hooks across a reopen.
+	// journalMu serializes trimming against writes to the projection.
 	// Lock order: journalMu is always acquired before bbolt transactions and
 	// never held while waiting on HA WaitConfirmed.
 	journalMu sync.RWMutex
@@ -1565,11 +1562,6 @@ type Store struct {
 	// migrations, the key envelopes themselves — is the starting state of a
 	// journal epoch rather than a set of operations inside one.
 	journal *attachedJournal
-	// journalKey is kept so a trim can reopen the file it just rewrote. It is
-	// the only copy this package holds and it never leaves it.
-	journalKey           []byte
-	journalAfterDurable  func(metadatajournal.DurableBatch) (uint64, error)
-	journalWaitConfirmed func(context.Context, uint64) error
 	// migrated says a schema migration ran during this Open. It decides whether
 	// the attach continues the existing journal or publishes a new epoch: a
 	// migration rewrites the projection as a whole, and recording DDL as
@@ -1879,10 +1871,6 @@ func (s *Store) Close() error {
 		journalErr = s.journal.Close()
 		s.journal = nil
 	}
-	clear(s.journalKey)
-	s.journalKey = nil
-	s.journalAfterDurable = nil
-	s.journalWaitConfirmed = nil
 	s.journalMu.Unlock()
 	err := s.db.Close()
 	s.db = nil

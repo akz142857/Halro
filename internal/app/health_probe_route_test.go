@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/akz142857/Halro/internal/domain"
 	"github.com/akz142857/Halro/internal/provider"
@@ -25,6 +27,61 @@ type countingProbeAdapter struct {
 func (a *countingProbeAdapter) Probe(context.Context, string) error {
 	a.calls.Add(1)
 	return nil
+}
+
+type cancelableProbeAdapter struct {
+	canaryAdapter
+	started chan struct{}
+}
+
+func (a *cancelableProbeAdapter) Probe(ctx context.Context, _ string) error {
+	a.started <- struct{}{}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestActiveProbesReturnWhenCanceledAtCapacity(t *testing.T) {
+	runtime, bootstrap, _ := activationTestRuntime(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	template, err := runtime.store.GetDeployment(ctx, bootstrap.DeploymentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range maxConcurrentActiveProbes {
+		deployment := template
+		deployment.ID = fmt.Sprintf("dep_probe_%d", i)
+		deployment.Name = deployment.ID
+		deployment.Revision = 0
+		if _, err := runtime.store.PutDeployment(ctx, deployment, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	probe := &cancelableProbeAdapter{started: make(chan struct{}, maxConcurrentActiveProbes+1)}
+	registry := provider.NewRegistry()
+	if err := registry.RegisterBindingAdapter(template.ProviderID, template.BindingID, probe); err != nil {
+		t.Fatal(err)
+	}
+	runtime.providers.Replace(registry)
+	finished := make(chan struct{})
+	go func() {
+		runtime.probeDeployments(ctx)
+		close(finished)
+	}()
+	deadline := time.After(2 * time.Second)
+	for range maxConcurrentActiveProbes {
+		select {
+		case <-probe.started:
+		case <-deadline:
+			t.Fatal("probes did not fill the available slots")
+		}
+	}
+	cancel()
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("probe pass did not return after cancellation")
+	}
 }
 
 // The unattended probe is the one an operator reads as "this deployment works".

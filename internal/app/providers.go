@@ -108,6 +108,17 @@ func (r *Runtime) activateTopologyAfterCommit() bool {
 	return r.activateTopology() == nil
 }
 
+// A failed replication wait leaves the local commit in force. Activate it
+// with the runtime's context so a canceled request cannot leave stale routes.
+func (r *Runtime) activateTopologyAfterWrite(err error) bool {
+	var unconfirmed *boltstore.MetadataConfirmationError
+	if err != nil && !errors.As(err, &unconfirmed) {
+		return false
+	}
+	r.activateTopologyAfterCommit()
+	return true
+}
+
 // prepareModelCatalogActivation serializes a signed-catalog commit with every
 // Provider, Deployment, and Route mutation. The lock is acquired before the
 // candidate registry reads the store and is held until the Manager commits or

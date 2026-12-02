@@ -57,6 +57,7 @@ func (r *Runtime) probeDeployments(ctx context.Context) {
 	defer func() { r.routes.RetainDeployments(live) }()
 	sem := make(chan struct{}, maxConcurrentActiveProbes)
 	var wg sync.WaitGroup
+dispatch:
 	for _, deployment := range targets {
 		if ctx.Err() != nil {
 			break
@@ -64,7 +65,7 @@ func (r *Runtime) probeDeployments(ctx context.Context) {
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
-			break
+			break dispatch
 		}
 		wg.Add(1)
 		go func(deployment domain.Deployment) {

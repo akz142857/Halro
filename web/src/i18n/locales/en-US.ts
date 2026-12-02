@@ -223,6 +223,8 @@ export const enUS = {
     loggingOut: "Signing out…",
     gatewayOnline: "Console connected",
     gatewayOffline: "Browser offline",
+    gatewayChecking: "Checking console connection",
+    gatewayUnavailable: "Console unavailable",
     localControl: "Local control | no cloud dependency",
     timeZoneLabel: "Time zone: ",
     productSubtitle: "LLM control plane",

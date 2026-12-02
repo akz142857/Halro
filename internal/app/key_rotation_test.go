@@ -194,7 +194,7 @@ func TestMasterKeyRotationRecoversFromEveryPublicationKillPoint(t *testing.T) {
 			defer clear(oldAuditKey)
 			injected := errors.New("injected process death")
 			var retiredBridge []byte
-			_, err := rotateMasterKeyWithHook(context.Background(), cfg, newKeyFile, func(current string) error {
+			_, err := rotateMasterKeyWithHook(context.Background(), cfg, newKeyFile, nil, func(current string) error {
 				if current == point {
 					if current == "after_metadata_publish" {
 						// Read only: the metadata already carries the new

@@ -80,6 +80,24 @@ describe("App first-run routing", () => {
     expect(screen.queryByLabelText(/管理员密码/)).not.toBeInTheDocument();
   });
 
+  it("updates the connection indicator when Halro becomes unreachable and recovers", async () => {
+    window.history.replaceState({}, "", "/admin/not-a-page");
+    vi.spyOn(api, "setupStatus").mockResolvedValue({ instance_initialized: true, setup_required: false, token_required: false });
+    vi.spyOn(api, "session").mockResolvedValue({ username: "admin", role: "administrator", locale: "system", appearance: "dark", csrf_token: "csrf", absolute_expires_at: "x", idle_expires_at: "x" });
+    const status = vi.spyOn(api, "systemStatus").mockResolvedValue({ time_context: { accounting_timezone: "UTC" } } as never);
+    const { client } = renderApp();
+    expect(await screen.findByText("控制台已连接")).toBeVisible();
+
+    status.mockRejectedValue(new TypeError("connection refused"));
+    await act(async () => { await client.refetchQueries({ queryKey: ["system-status"] }); });
+    expect(await screen.findByText("控制台连接不可用")).toBeVisible();
+    expect(screen.queryByText("控制台已连接")).not.toBeInTheDocument();
+
+    status.mockResolvedValue({ time_context: { accounting_timezone: "UTC" } } as never);
+    await act(async () => { await client.refetchQueries({ queryKey: ["system-status"] }); });
+    expect(await screen.findByText("控制台已连接")).toBeVisible();
+  });
+
   it("applies an authenticated Light preference and resets unauthenticated screens to Dark", async () => {
     vi.spyOn(api, "setupStatus").mockResolvedValue({ instance_initialized: true, setup_required: false, token_required: false });
     vi.spyOn(api, "session").mockResolvedValue({

@@ -33,13 +33,14 @@ func RotateMasterKey(ctx context.Context, cfg config.Config, newKeyFile string) 
 	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeKeySlots {
 		return KeyRotationResult{}, errors.New("key_slots rotation requires RotateKMSMasterKey with an explicit operation ID")
 	}
-	return rotateMasterKeyWithHook(ctx, cfg, newKeyFile, nil)
+	return rotateMasterKeyWithHook(ctx, cfg, newKeyFile, nil, nil)
 }
 
 func rotateMasterKeyWithHook(
 	ctx context.Context,
 	cfg config.Config,
 	newKeyFile string,
+	purge *RetainedCiphertextPurgeResult,
 	hook func(string) error,
 ) (KeyRotationResult, error) {
 	if err := ctx.Err(); err != nil {
@@ -185,9 +186,11 @@ func rotateMasterKeyWithHook(
 		metadata.Close()
 		return KeyRotationResult{}, errors.New("vault keyring version is exhausted")
 	}
-	if err := refuseRotationWithRetainedCiphertext(cfg); err != nil {
-		metadata.Close()
-		return KeyRotationResult{}, err
+	if purge == nil {
+		if err := refuseRotationWithRetainedCiphertext(cfg); err != nil {
+			metadata.Close()
+			return KeyRotationResult{}, err
+		}
 	}
 	credentials, err := metadata.ListCredentials(ctx)
 	if err != nil {
@@ -230,6 +233,16 @@ func rotateMasterKeyWithHook(
 		return KeyRotationResult{}, err
 	}
 	defer os.Remove(stagePath)
+	if purge != nil {
+		if _, err := attachMetadataJournal(metadata, currentVault, currentKey, "master key rotation"); err != nil {
+			metadata.Close()
+			return KeyRotationResult{}, err
+		}
+		if err := purgeRetainedCiphertext(ctx, cfg, metadata, purge); err != nil {
+			metadata.Close()
+			return KeyRotationResult{}, err
+		}
+	}
 	if _, err := metadata.Snapshot(stagePath); err != nil {
 		metadata.Close()
 		return KeyRotationResult{}, err

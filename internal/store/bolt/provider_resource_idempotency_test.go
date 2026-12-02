@@ -22,6 +22,50 @@ func keyedResource(project, provider, deployment string, profile domain.Provider
 	}
 }
 
+func TestReserveProviderFileAccountsForConcurrentReservations(t *testing.T) {
+	store, instance, deployment, project := tombstoneChain(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	twoUploads := []domain.ProviderResource{
+		keyedResource(project.ID, instance.ID, deployment.ID, instance.ProfileID, "file_first", sha256.Sum256([]byte("first")), now),
+		keyedResource(project.ID, instance.ID, deployment.ID, instance.ProfileID, "file_second", sha256.Sum256([]byte("second")), now),
+	}
+	type result struct {
+		input, stored domain.ProviderResource
+		err           error
+	}
+	results := make(chan result, len(twoUploads))
+	for _, file := range twoUploads {
+		file.Kind = domain.ResourceFile
+		file.ObjectBytes = domain.MaxProjectFileBytes/2 + 1
+		go func() {
+			stored, err := store.ReserveProviderFile(ctx, file, 0)
+			results <- result{input: file, stored: stored, err: err}
+		}()
+	}
+	var accepted, refused domain.ProviderResource
+	for range twoUploads {
+		got := <-results
+		switch {
+		case got.err == nil:
+			accepted = got.stored
+		case errors.Is(got.err, domain.ErrProjectFileQuota):
+			refused = got.input
+		default:
+			t.Fatalf("file reservation: %v", got.err)
+		}
+	}
+	if accepted.ID == "" || refused.ID == "" || accepted.ObjectBytes != refused.ObjectBytes {
+		t.Fatalf("accepted=%+v, refused=%+v", accepted, refused)
+	}
+	if err := store.DeleteProviderResource(ctx, project.ID, accepted.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReserveProviderFile(ctx, refused, 0); err != nil {
+		t.Fatalf("reservation did not release space on removal: %v", err)
+	}
+}
+
 func TestProviderResourceWaitsForConfirmationBeforeInFlightReturns(t *testing.T) {
 	store, instance, deployment, project := tombstoneChain(t)
 	var nextIndex uint64

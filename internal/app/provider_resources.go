@@ -180,13 +180,13 @@ func (r *Runtime) reapProviderResources(ctx context.Context) {
 	}
 	var batchRefs []boltstore.ProviderResourceRef
 	for _, resource := range expired {
-		// Expired inference-call idempotency records carry no upstream object,
-		// local object file, or resource lease; batch-delete them in chunked
-		// Bolt transactions rather than issuing one fsync per record.
-		if resource.Kind == domain.ResourceInferenceCall &&
-			resource.ObjectPath == "" && resource.InputObjectPath == "" &&
-			resource.ExpiryReapable() {
-			batchRefs = append(batchRefs, boltstore.ProviderResourceRef{ProjectID: resource.ProjectID, ID: resource.ID})
+		// Inference claims and unused file reservations carry no recorded object
+		// or resource lease. Compare the selected revision when deleting so a
+		// concurrent reclaim preserves the same key and resource ID.
+		if resource.Kind == domain.ResourceInferenceCall || resource.UnusedFileReservation() {
+			batchRefs = append(batchRefs, boltstore.ProviderResourceRef{
+				ProjectID: resource.ProjectID, ID: resource.ID, ExpectedRevision: resource.Revision,
+			})
 			continue
 		}
 		if err := r.gatewayService.CleanupExpiredProviderResource(ctx, resource); err != nil {
@@ -195,7 +195,7 @@ func (r *Runtime) reapProviderResources(ctx context.Context) {
 	}
 	if len(batchRefs) > 0 {
 		if _, err := r.store.DeleteProviderResourcesBatch(ctx, batchRefs); err != nil && !errors.Is(err, context.Canceled) {
-			r.logger.Error("batched expired inference idempotency cleanup failed", "count", len(batchRefs), "error", err)
+			r.logger.Error("batched expired resource cleanup failed", "count", len(batchRefs), "error", err)
 		}
 	}
 }

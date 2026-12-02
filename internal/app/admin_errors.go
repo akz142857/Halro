@@ -33,6 +33,7 @@ func requireRevision(writer http.ResponseWriter, request *http.Request) (uint64,
 }
 
 func adminMutationError(writer http.ResponseWriter, err error) {
+	var unconfirmed *boltstore.MetadataConfirmationError
 	switch {
 	case errors.Is(err, boltstore.ErrNotFound):
 		adminNotFound(writer)
@@ -40,7 +41,7 @@ func adminMutationError(writer http.ResponseWriter, err error) {
 		adminPreconditionFailed(writer)
 	case errors.Is(err, boltstore.ErrAlreadyExists), errors.Is(err, boltstore.ErrKeyHashConflict):
 		writeJSON(writer, http.StatusConflict, map[string]string{"error": "resource conflict"})
-	case errors.Is(err, replication.ErrReplicationUnavailable):
+	case errors.As(err, &unconfirmed), errors.Is(err, replication.ErrReplicationUnavailable):
 		// The local mutation may become confirmed after a Replica returns, even
 		// though this response cannot promise that outcome. Operators must read
 		// the resource and its revision before deciding whether to retry.

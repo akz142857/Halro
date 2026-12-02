@@ -95,16 +95,20 @@ export function App() {
   // it has to be known before any page draws — not just on the pages that
   // happen to fetch a dashboard. Signing out returns to the UTC default rather
   // than leaving the previous instance's zone on screen.
-  const accounting = useQuery({
+  const systemStatus = useQuery({
     queryKey: ["system-status"],
     queryFn: api.systemStatus,
     enabled: Boolean(session.data) && !sessionExpired,
-    staleTime: 60_000,
+    staleTime: 15_000,
+    refetchInterval: 15_000,
+    refetchOnReconnect: "always",
+    refetchOnWindowFocus: "always",
+    retry: false,
   });
   useEffect(() => {
-    if (session.data) adoptTimeContext(accounting.data?.time_context);
+    if (session.data) adoptTimeContext(systemStatus.data?.time_context);
     else resetAccountingTimeZone();
-  }, [session.data, accounting.data]);
+  }, [session.data, systemStatus.data]);
   useEffect(() => {
     if (session.data && path === "/admin/login") navigate(session.data.mfa_setup_required ? "/admin/settings" : "/admin");
   }, [path, session.data]);
@@ -165,11 +169,13 @@ export function App() {
       />
     );
   }
+  const mfaRequired = systemStatus.error instanceof ApiError && systemStatus.error.code === "mfa_setup_required";
+  const connection = systemStatus.isSuccess || mfaRequired ? "connected" : systemStatus.isError ? "unavailable" : "checking";
   if (session.data.mfa_setup_required || mfaRecoveryCodesPending) {
-    return <Layout username={session.data.username} restricted><PageChunk><SettingsPage mfaSetupRequired onRecoveryCodesPendingChange={setMFARecoveryCodesPending} /></PageChunk></Layout>;
+    return <Layout username={session.data.username} connection={connection} restricted><PageChunk><SettingsPage mfaSetupRequired onRecoveryCodesPendingChange={setMFARecoveryCodesPending} /></PageChunk></Layout>;
   }
   // Keyed by path so navigating away from a crashed page recovers on its own.
-  return <Layout username={session.data.username}><ErrorBoundary key={path}><PageChunk><Route path={path} /></PageChunk></ErrorBoundary></Layout>;
+  return <Layout username={session.data.username} connection={connection}><ErrorBoundary key={path}><PageChunk><Route path={path} /></PageChunk></ErrorBoundary></Layout>;
 }
 
 // The wait for a page's own chunk. It sits inside the Layout and inside the

@@ -48,6 +48,23 @@ func newInferenceResourcesMemoryStore(resources ...domain.ProviderResource) *inf
 func (s *inferenceResourcesMemoryStore) PutProviderResource(_ context.Context, resource domain.ProviderResource, expected uint64) (domain.ProviderResource, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.putProviderResource(resource, expected)
+}
+
+func (s *inferenceResourcesMemoryStore) ReserveProviderFile(_ context.Context, resource domain.ProviderResource, expected uint64) (domain.ProviderResource, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var usage domain.ProviderFileUsage
+	for _, stored := range s.resources {
+		usage.Add(stored, resource)
+	}
+	if err := usage.Check(resource.ObjectBytes); err != nil {
+		return domain.ProviderResource{}, err
+	}
+	return s.putProviderResource(resource, expected)
+}
+
+func (s *inferenceResourcesMemoryStore) putProviderResource(resource domain.ProviderResource, expected uint64) (domain.ProviderResource, error) {
 	current, exists := s.resources[resource.ID]
 	if s.failCleanupPendingWrite && resource.CleanupStatus == "pending" {
 		s.failCleanupPendingWrite = false
@@ -1228,7 +1245,7 @@ func TestCreateFileEnforcesPerProjectQuota(t *testing.T) {
 	f := newInferenceResourcesServiceFixture(t, domain.ProfileOpenAIMediaResources, adapter, inferenceResourcesTargetFor("resources", adapter), nil)
 	defer f.close()
 	now := time.Now().UTC()
-	for i := range maxFilesPerProject {
+	for i := range domain.MaxProjectFiles {
 		id := "file-quota-" + strconv.Itoa(i)
 		f.store.resources[id] = domain.ProviderResource{
 			ID: id, Kind: domain.ResourceFile, ProjectID: f.project.ID,
@@ -1250,5 +1267,38 @@ func TestCreateFileEnforcesPerProjectQuota(t *testing.T) {
 	}
 	if adapter.fileCalls != 0 {
 		t.Fatalf("expected upstream not to be called when quota exceeded, got %d calls", adapter.fileCalls)
+	}
+}
+
+func TestLocalFileAdmissionRefusalReleasesReservation(t *testing.T) {
+	ctx := context.Background()
+	adapter := &inferenceResourcesAdapter{providerType: string(domain.ProviderAnthropic)}
+	f := newInferenceResourcesServiceFixture(t, domain.ProfileAnthropicMessages, adapter, inferenceResourcesTargetFor("files", adapter), nil)
+	defer f.close()
+	principal, err := f.service.auth.Authenticate(f.plaintext, f.service.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	project := principal.Project
+	project.MaxConcurrency = 1
+	if err := f.service.auth.Refresh(ctx, source{keys: []domain.GatewayKey{principal.Key}, projects: []domain.Project{project}}); err != nil {
+		t.Fatal(err)
+	}
+	busy, err := f.service.limiter.AcquireExecutionSlot(project, 1, f.service.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := provider.FileCreateCall{
+		Filename: "batch.jsonl", Purpose: "batch", ContentType: "application/jsonl",
+		Data: []byte("{\"custom_id\":\"a\"}\n"),
+	}
+	_, err = f.service.CreateFile(ctx, f.plaintext, "files", "local-retry-key", call)
+	busy.Release()
+	assertGatewayCode(t, err, "concurrency_limit_exceeded")
+	if len(f.store.resources) != 0 {
+		t.Fatal("a refused upload left a file reservation")
+	}
+	if _, err := f.service.CreateFile(ctx, f.plaintext, "files", "local-retry-key", call); err != nil {
+		t.Fatalf("retry with the same key: %v", err)
 	}
 }

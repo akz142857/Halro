@@ -57,22 +57,16 @@ func (s *Store) SetMetadataJournalAfterDurable(callback func(metadatajournal.Dur
 	if s.journal == nil {
 		return ErrJournalUnavailable
 	}
-	if err := s.journal.SetAfterDurable(callback, waitConfirmed); err != nil {
-		return err
-	}
-	s.journalAfterDurable = callback
-	s.journalWaitConfirmed = waitConfirmed
-	return nil
+	return s.journal.SetAfterDurable(callback, waitConfirmed)
 }
 
 func (s *Store) waitJournalConfirmed(ctx context.Context, receipt metadatajournal.AppendReceipt) error {
 	s.journalMu.RLock()
 	journal := s.journal
-	waitConfirmed := s.journalWaitConfirmed
 	s.journalMu.RUnlock()
 	if journal == nil {
-		if waitConfirmed != nil && receipt.ReplicationIndex > 0 {
-			return waitConfirmed(ctx, receipt.ReplicationIndex)
+		if receipt.ReplicationIndex > 0 {
+			return ErrJournalUnavailable
 		}
 		return nil
 	}
@@ -139,7 +133,7 @@ func (s *Store) AttachMetadataJournal(key []byte, reason string) (JournalState, 
 		log.Close()
 		return state, err
 	}
-	s.journal, s.journalKey = log, append([]byte(nil), key...)
+	s.journal = log
 	return state, nil
 }
 
@@ -162,7 +156,7 @@ func (s *Store) AttachReplicaMetadataJournal(log *metadatajournal.Log, key []byt
 	if !stored.present || stored.epoch != head.Epoch || stored.sequence > head.Sequence || stored.sequence < head.TrimmedThrough {
 		return state, fmt.Errorf("%w: replica projection is not a recoverable prefix of its metadata journal", ErrJournalDiverged)
 	}
-	s.journal, s.journalKey = log, append([]byte(nil), key...)
+	s.journal = log
 	return state, nil
 }
 
@@ -314,7 +308,7 @@ func (s *Store) finishSchemaEpoch(key []byte, path string, stored journalPositio
 			log.Close()
 			return state, err
 		}
-		s.journal, s.journalKey = log, append([]byte(nil), key...)
+		s.journal = log
 		state.Epoch, state.StartedEpoch = head.Epoch, true
 		return state, nil
 	default:
@@ -346,7 +340,7 @@ func (s *Store) startEpoch(key []byte, path string, stored journalPosition, stat
 		log.Close()
 		return state, err
 	}
-	s.journal, s.journalKey = log, append([]byte(nil), key...)
+	s.journal = log
 	state.Epoch, state.Sequence, state.Applied, state.StartedEpoch = header.Epoch, 0, 0, true
 	return state, nil
 }
@@ -582,28 +576,7 @@ func (s *Store) TrimMetadataJournal(throughSequence uint64) (JournalState, error
 			"cannot trim the metadata journal through %d: the projection has only applied %d",
 			throughSequence, applied.sequence)
 	}
-	path := s.MetadataJournalPath()
-	key := s.journalKey
-	// Rewrite and atomically publish the trimmed journal while holding
-	// journalMu so no concurrent writer can append frames or race s.journal.
-	// Keep the existing handle open until Trim succeeds so a failed trim never
-	// bricks subsequent writes by leaving s.journal nil.
-	if _, err := metadatajournal.Trim(path, key, throughSequence); err != nil {
-		return JournalState{}, err
-	}
-	next, err := metadatajournal.Open(path, key)
-	if err != nil {
-		return JournalState{}, err
-	}
-	if s.journalAfterDurable != nil || s.journalWaitConfirmed != nil {
-		if err := next.SetAfterDurable(s.journalAfterDurable, s.journalWaitConfirmed); err != nil {
-			_ = next.Close()
-			return JournalState{}, err
-		}
-	}
-	previous := s.journal
-	s.journal = next
-	if err := previous.Close(); err != nil {
+	if _, err := s.journal.Trim(throughSequence); err != nil {
 		return JournalState{}, err
 	}
 	return s.metadataJournalStateLocked()
