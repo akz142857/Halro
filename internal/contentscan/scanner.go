@@ -36,8 +36,27 @@ func Textual(declaredType string, data []byte) bool {
 		return true
 	}
 	trimmed := bytes.TrimSpace(data)
-	return len(trimmed) > 0 && utf8.Valid(trimmed) &&
-		(trimmed[0] == '{' || trimmed[0] == '[')
+	if len(trimmed) == 0 || !utf8.Valid(trimmed) {
+		return false
+	}
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		return true
+	}
+	// A leading control byte (e.g. \x01) defeats http.DetectContentType's
+	// text/plain sniff. Treat valid NUL-free UTF-8 whose printable/whitespace
+	// runes dominate (>= 90%) as textual so disguised text still enters
+	// inbound redaction.
+	if bytes.IndexByte(trimmed, 0) >= 0 {
+		return false
+	}
+	printable, total := 0, 0
+	for _, r := range string(trimmed) {
+		total++
+		if r == '\t' || r == '\n' || r == '\r' || r >= 0x20 {
+			printable++
+		}
+	}
+	return total > 0 && printable*10 >= total*9
 }
 
 func (Builtin) ScanFile(_ string, declaredType string, data []byte) error {

@@ -151,13 +151,23 @@ func (d *HTTPConnectDialer) DialContext(ctx context.Context, network, address st
 	d.mu.RUnlock()
 	defer clear(authHeader)
 
-	proxyAddress, err := d.resolveProxy(ctx)
+	proxyAddresses, err := d.resolveProxy(ctx)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := d.directDialer.DialContext(ctx, network, proxyAddress)
-	if err != nil {
-		return nil, d.failure(ProxyStageDial, 0, errors.Join(ErrRefusedBeforeSend, err))
+	var conn net.Conn
+	var dialErr error
+	for _, proxyAddress := range proxyAddresses {
+		conn, dialErr = d.directDialer.DialContext(ctx, network, proxyAddress)
+		if dialErr == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	if dialErr != nil {
+		return nil, d.failure(ProxyStageDial, 0, errors.Join(ErrRefusedBeforeSend, dialErr))
 	}
 	succeeded := false
 	defer func() {
@@ -220,7 +230,7 @@ func (d *HTTPConnectDialer) DialContext(ctx context.Context, network, address st
 	return buffered, nil
 }
 
-func (d *HTTPConnectDialer) resolveProxy(ctx context.Context) (string, error) {
+func (d *HTTPConnectDialer) resolveProxy(ctx context.Context) ([]string, error) {
 	host := normalizeHost(d.endpoint.Hostname())
 	var addresses []netip.Addr
 	if literal, err := netip.ParseAddr(host); err == nil {
@@ -228,19 +238,21 @@ func (d *HTTPConnectDialer) resolveProxy(ctx context.Context) (string, error) {
 	} else {
 		resolved, err := d.resolver.LookupNetIP(ctx, "ip", host)
 		if err != nil {
-			return "", d.failure(ProxyStageResolve, 0, errors.Join(ErrRefusedBeforeSend, err))
+			return nil, d.failure(ProxyStageResolve, 0, errors.Join(ErrRefusedBeforeSend, err))
 		}
 		addresses = resolved
 	}
 	if len(addresses) == 0 {
-		return "", d.failure(ProxyStageResolve, 0, fmt.Errorf("%w: proxy resolved to no addresses", ErrRefusedBeforeSend))
+		return nil, d.failure(ProxyStageResolve, 0, fmt.Errorf("%w: proxy resolved to no addresses", ErrRefusedBeforeSend))
 	}
+	targets := make([]string, 0, len(addresses))
 	for _, address := range addresses {
 		if err := validateProxyAddress(address, d.endpointPolicy); err != nil {
-			return "", d.failure(ProxyStageResolve, 0, errors.Join(ErrRefusedBeforeSend, err))
+			return nil, d.failure(ProxyStageResolve, 0, errors.Join(ErrRefusedBeforeSend, err))
 		}
+		targets = append(targets, net.JoinHostPort(address.Unmap().String(), d.endpoint.Port()))
 	}
-	return net.JoinHostPort(addresses[0].Unmap().String(), d.endpoint.Port()), nil
+	return targets, nil
 }
 
 func (d *HTTPConnectDialer) failure(stage ProxyStage, status int, err error) error {

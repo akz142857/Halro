@@ -49,10 +49,15 @@ func testPolicy() domain.TokenGuardPolicy {
 
 func TestAttemptCostRecheckDoesNotReacquireNonCostDimensions(t *testing.T) {
 	policy := domain.TokenGuardPolicy{
-		ID: "guard_cost", Name: "cost", Enabled: true, Action: "observe",
+		ID: "guard_cost", Name: "cost", Enabled: true, Action: "temporary_block",
+		CostMicrosPerMinute: 100, Concurrency: 1, Revision: 1,
+		ViolationsBeforeBlock: 3, MinimumSamples: 2, BlockTTL: time.Minute, Cooldown: time.Minute,
+	}
+	observePolicy := domain.TokenGuardPolicy{
+		ID: "guard_observe", Name: "observe-cost", Enabled: true, Action: "observe",
 		CostMicrosPerMinute: 100, Concurrency: 1, Revision: 1,
 	}
-	manager, err := New([]domain.TokenGuardPolicy{policy})
+	manager, err := New([]domain.TokenGuardPolicy{policy, observePolicy})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,12 +76,27 @@ func TestAttemptCostRecheckDoesNotReacquireNonCostDimensions(t *testing.T) {
 		t.Fatalf("unsafe recheck=%#v", decision)
 	}
 	lease.Release()
+
+	// Regression for 261202-F-29: observe/alert policies must not hard-block on
+	// RecheckCost (matching Admit's non-blocking contract).
+	obsDecision, obsLease := manager.Acquire(Input{
+		PolicyID: observePolicy.ID, ProjectID: "prj_obs", KeyID: "key_obs", EstimatedTokens: 10,
+		EstimatedCostMicrosUSD: 50, Now: now,
+	})
+	if !obsDecision.Allowed || obsLease == nil {
+		t.Fatalf("observe acquire=%#v", obsDecision)
+	}
+	if recheck := manager.RecheckCost(obsLease, 150, now.Add(time.Second)); !recheck.Allowed || recheck.Reason != "cost_per_minute" {
+		t.Fatalf("observe RecheckCost=%#v, want Allowed=true Reason=cost_per_minute", recheck)
+	}
+	obsLease.Release()
 }
 
 func TestCostLimitRejectsOverflowAtAdmissionAndRecheck(t *testing.T) {
 	policy := domain.TokenGuardPolicy{
-		ID: "guard_cost", Name: "cost", Enabled: true, Action: "observe",
+		ID: "guard_cost", Name: "cost", Enabled: true, Action: "temporary_block",
 		CostMicrosPerMinute: math.MaxInt64, Revision: 1,
+		ViolationsBeforeBlock: 3, MinimumSamples: 2, BlockTTL: time.Minute, Cooldown: time.Minute,
 	}
 	manager, err := New([]domain.TokenGuardPolicy{policy})
 	if err != nil {

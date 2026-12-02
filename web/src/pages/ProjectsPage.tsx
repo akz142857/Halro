@@ -32,7 +32,7 @@ import { GatewayKeyScopes } from "./GatewayKeyScopes";
 import { useNotify } from "../notifications";
 import { useIsReadOnly } from "../session";
 import type { TFunction } from "i18next";
-import { Link } from "../navigation";
+import { Link, setNavigationBlocked } from "../navigation";
 import { hasOnboardingCreateIntent, OnboardingContextBanner } from "../OnboardingContext";
 import { ProjectAIIntegration } from "./ProjectAIIntegration";
 
@@ -984,9 +984,26 @@ function CreateKey({ project, onClose }: { project: Project; onClose: () => void
   });
   const safelyClose = () => {
     if (created && !acknowledged) return;
+    setNavigationBlocked(false);
     setCreated(null);
     onClose();
   };
+  useEffect(() => {
+    if (!created || acknowledged) {
+      setNavigationBlocked(false);
+      return;
+    }
+    setNavigationBlocked(true, t("projects.oneTimeDescription"));
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", beforeUnload);
+    return () => {
+      setNavigationBlocked(false);
+      window.removeEventListener("beforeunload", beforeUnload);
+    };
+  }, [created, acknowledged, t]);
   if (created) {
     return (
       // Closing before the acknowledgement destroys the only copy of the plaintext, so

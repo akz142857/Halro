@@ -63,6 +63,7 @@ type MessagesService interface {
 
 func (h *Handler) Responses(writer http.ResponseWriter, request *http.Request) {
 	writer.Header().Set("Cache-Control", "no-store")
+	request = withIdempotencyKey(request)
 	request, ok := withOpenAIRequestID(writer, request)
 	if !ok {
 		return
@@ -397,6 +398,7 @@ func NewWithOptions(service Service, options Options) (*Handler, error) {
 
 func (h *Handler) Messages(writer http.ResponseWriter, request *http.Request) {
 	writer.Header().Set("Cache-Control", "no-store")
+	request = withIdempotencyKey(request)
 	requestID, err := id.New("req")
 	if err != nil {
 		writeAnthropicError(writer, http.StatusInternalServerError, "api_error", "internal server error", "")

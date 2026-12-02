@@ -21,7 +21,7 @@ import (
 	bbolt "go.etcd.io/bbolt"
 )
 
-const schemaVersion uint64 = 43
+const schemaVersion uint64 = 44
 
 // The Master Key descriptor and Vault Key Check retain their layout since
 // Key Slots were introduced. They can be read before migrating the store.
@@ -1158,6 +1158,26 @@ var migrations = []migration{
 			return err
 		}
 		return migrationStep(step, "after_deployment_price_cache_write_rates")
+	}},
+	// Ledger Authenticated Epoch 6 (cache-write / usage schema 11 pricing
+	// semantics) requires readers that understand v6 records. Advancing the
+	// compatibility gate ensures older binaries refuse this directory fail-closed
+	// rather than misinterpreting Epoch 6 entries.
+	{version: 44, name: "ledger_epoch_6_compatibility_fence", up: func(tx *Tx, step func(string) error) error {
+		if err := migrationStep(step, "before_ledger_epoch_6_compatibility_fence"); err != nil {
+			return err
+		}
+		meta := tx.Bucket(bucketMeta)
+		if meta == nil {
+			return errors.New("metadata bucket is missing")
+		}
+		if err := meta.Put(keyMinimumLedgerReaderVersion, []byte("v6")); err != nil {
+			return err
+		}
+		if err := meta.Put(keyLedgerFeatureEpoch, []byte{6}); err != nil {
+			return err
+		}
+		return migrationStep(step, "after_ledger_epoch_6_compatibility_fence")
 	}},
 }
 

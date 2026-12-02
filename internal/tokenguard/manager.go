@@ -335,13 +335,20 @@ func (m *Manager) RecheckCost(lease *Lease, estimatedCostMicrosUSD int64, now ti
 	m.expireBuckets(current, now)
 	delta := estimatedCostMicrosUSD - lease.admittedCost
 	stats := aggregate(current, now.Add(-time.Minute))
+	reason := ""
+	status := current.status
 	if exceedsLimit(stats.cost, delta, policy.CostMicrosPerMinute) {
-		return Decision{Allowed: false, Status: StatusSuspicious, Reason: "cost_per_minute"}
-	}
-	if policy.EWMAEnabled && current.baseline.Initialized &&
+		reason = "cost_per_minute"
+		if policy.Action == "temporary_block" {
+			return Decision{Allowed: false, Status: StatusSuspicious, Reason: reason}
+		}
+	} else if policy.EWMAEnabled && current.baseline.Initialized &&
+		(current.baseline.FrozenUntil.IsZero() || !now.Before(current.baseline.FrozenUntil)) &&
 		exceedsLimit(stats.cost, delta, policy.EWMAAbsoluteCostMicrosPerMinute) &&
 		float64(stats.cost)+float64(delta) > current.baseline.CostPerMinute*policy.EWMAMultiplier {
-		return Decision{Allowed: false, Status: StatusSuspicious, Reason: "ewma_cost_per_minute"}
+		// EWMA anomaly detection is detect-only by contract, matching Admit.
+		reason = "ewma_cost_per_minute"
+		status = StatusSuspicious
 	}
 	if bucket := current.buckets[lease.bucketStart]; bucket != nil {
 		bucket.cost = saturatingAdd(bucket.cost, delta)
@@ -350,7 +357,7 @@ func (m *Manager) RecheckCost(lease *Lease, estimatedCostMicrosUSD int64, now ti
 		}
 	}
 	lease.admittedCost = estimatedCostMicrosUSD
-	return Decision{Allowed: true, Status: current.status}
+	return Decision{Allowed: true, Status: status, Reason: reason}
 }
 
 func (m *Manager) Admit(input Input) Decision {

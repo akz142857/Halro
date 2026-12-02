@@ -129,8 +129,13 @@ describe("read-only role", () => {
         expect(control).toHaveAttribute("title", readOnlyReason);
       }
     }
-    // Reading has to stay unimpeded.
-    expect(screen.getAllByRole("button", { name: "模拟" })[0]).toBeEnabled();
+    // All mutation & POST simulation endpoints require the administrator role
+    // (backend requireAdminMutation returns 403 read_only_role), so Simulate
+    // must also be disabled for read_only sessions rather than failing with 403.
+    for (const control of screen.getAllByRole("button", { name: "模拟" })) {
+      expect(control).toBeDisabled();
+      expect(control).toHaveAttribute("title", readOnlyReason);
+    }
   });
 
   it("offers no redaction policy status switch to a read-only session", async () => {
@@ -146,7 +151,10 @@ describe("read-only role", () => {
         expect(control).toHaveAttribute("title", readOnlyReason);
       }
     }
-    expect(screen.getAllByRole("button", { name: /^测试/ })[0]).toBeEnabled();
+    for (const control of screen.getAllByRole("button", { name: /^测试/ })) {
+      expect(control).toBeDisabled();
+      expect(control).toHaveAttribute("title", readOnlyReason);
+    }
   });
 
   // ConfirmButton backs every destructive action in the console, so honouring

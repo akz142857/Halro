@@ -490,7 +490,6 @@ func (r *Runtime) writeMetrics(ctx context.Context, writer http.ResponseWriter) 
 				strconv.Quote(providerID), limit)
 		}
 	}
-	metricHeader(output, "halro_deployment_active_requests", "gauge", "Current in-flight requests by Deployment.")
 	activeDeployments := r.gatewayService.ActiveDeploymentRequests()
 	deploymentIDs := r.providers.DeploymentIDs()
 	knownDeploymentIDs := make(map[string]struct{}, len(deploymentIDs))
@@ -512,6 +511,7 @@ func (r *Runtime) writeMetrics(ctx context.Context, writer http.ResponseWriter) 
 		}
 	}
 	slices.Sort(deploymentIDs)
+	metricHeader(output, "halro_deployment_active_requests", "gauge", "Current in-flight requests by Deployment.")
 	for _, deploymentID := range deploymentIDs {
 		fmt.Fprintf(output, "halro_deployment_active_requests{deployment_id=%s} %d\n",
 			strconv.Quote(deploymentID), activeDeployments[deploymentID])
@@ -587,10 +587,13 @@ func (r *Runtime) writeKMSMetrics(output *bufio.Writer) {
 		return callKeys[left].ErrorClass < callKeys[right].ErrorClass
 	})
 	metricHeader(output, "halro_kms_calls_total", "counter", "Cloud KMS provider calls by bounded operation and outcome.")
-	metricHeader(output, "halro_kms_call_duration_seconds", "summary", "Cloud KMS provider call duration by bounded operation and outcome.")
 	for _, key := range callKeys {
 		labels := fmt.Sprintf("operation=%s,status=%s,error_class=%s", strconv.Quote(string(key.Operation)), strconv.Quote(key.Status), strconv.Quote(key.ErrorClass))
 		fmt.Fprintf(output, "halro_kms_calls_total{%s} %d\n", labels, snapshot.Calls[key])
+	}
+	metricHeader(output, "halro_kms_call_duration_seconds", "summary", "Cloud KMS provider call duration by bounded operation and outcome.")
+	for _, key := range callKeys {
+		labels := fmt.Sprintf("operation=%s,status=%s,error_class=%s", strconv.Quote(string(key.Operation)), strconv.Quote(key.Status), strconv.Quote(key.ErrorClass))
 		fmt.Fprintf(output, "halro_kms_call_duration_seconds_sum{%s} %s\n", labels, nanosecondsSeconds(snapshot.DurationNanos[key]))
 		fmt.Fprintf(output, "halro_kms_call_duration_seconds_count{%s} %d\n", labels, snapshot.Calls[key])
 	}
@@ -623,21 +626,21 @@ func (r *Runtime) writeKMSMetrics(output *bufio.Writer) {
 	if r.config.Storage.MasterKey.Mode != config.MasterKeyModeKeySlots {
 		return
 	}
-	metricHeader(output, "halro_kms_descriptor_valid", "gauge", "Whether the persisted Key Slot descriptor is structurally valid.")
-	metricHeader(output, "halro_kms_recovery_ready", "gauge", "Whether the configured Recovery Slot is active and independently verified.")
-	metricHeader(output, "halro_kms_pending_rotation_slots", "gauge", "Number of pending Key Slots in the current descriptor generation.")
-	metricHeader(output, "halro_kms_slot_state", "gauge", "Configured Key Slot state by bounded purpose and state.")
-	metricHeader(output, "halro_kms_slot_verified_timestamp_seconds", "gauge", "UTC verification timestamp for configured active Key Slots.")
 	descriptor, err := r.store.KeySlotDescriptor(context.Background())
 	if err != nil || descriptor.Validate() != nil {
+		metricHeader(output, "halro_kms_descriptor_valid", "gauge", "Whether the persisted Key Slot descriptor is structurally valid.")
 		fmt.Fprintln(output, "halro_kms_descriptor_valid 0")
+		metricHeader(output, "halro_kms_recovery_ready", "gauge", "Whether the configured Recovery Slot is active and independently verified.")
 		fmt.Fprintln(output, "halro_kms_recovery_ready 0")
+		metricHeader(output, "halro_kms_pending_rotation_slots", "gauge", "Number of pending Key Slots in the current descriptor generation.")
 		fmt.Fprintln(output, "halro_kms_pending_rotation_slots 0")
+		metricHeader(output, "halro_kms_slot_state", "gauge", "Configured Key Slot state by bounded purpose and state.")
+		metricHeader(output, "halro_kms_slot_verified_timestamp_seconds", "gauge", "UTC verification timestamp for configured active Key Slots.")
 		return
 	}
-	fmt.Fprintln(output, "halro_kms_descriptor_valid 1")
 	pending := 0
 	recoveryReady := false
+	configuredSlots := make([]masterkey.KeySlot, 0, 2)
 	for _, slot := range descriptor.Slots {
 		if slot.State == masterkey.KeySlotPending {
 			pending++
@@ -649,19 +652,30 @@ func (r *Runtime) writeKMSMetrics(output *bufio.Writer) {
 		if slot.ID != expectedID || (slot.Purpose != masterkey.KeySlotPrimary && slot.Purpose != masterkey.KeySlotRecovery) {
 			continue
 		}
-		fmt.Fprintf(output, "halro_kms_slot_state{purpose=%s,state=%s} 1\n", strconv.Quote(string(slot.Purpose)), strconv.Quote(string(slot.State)))
-		if slot.VerifiedAt != nil {
-			fmt.Fprintf(output, "halro_kms_slot_verified_timestamp_seconds{purpose=%s} %d\n", strconv.Quote(string(slot.Purpose)), slot.VerifiedAt.Unix())
-		}
+		configuredSlots = append(configuredSlots, slot)
 		if slot.Purpose == masterkey.KeySlotRecovery && slot.State == masterkey.KeySlotActive && slot.VerifiedAt != nil {
 			recoveryReady = true
 		}
 	}
-	fmt.Fprintf(output, "halro_kms_pending_rotation_slots %d\n", pending)
+	metricHeader(output, "halro_kms_descriptor_valid", "gauge", "Whether the persisted Key Slot descriptor is structurally valid.")
+	fmt.Fprintln(output, "halro_kms_descriptor_valid 1")
+	metricHeader(output, "halro_kms_recovery_ready", "gauge", "Whether the configured Recovery Slot is active and independently verified.")
 	if recoveryReady {
 		fmt.Fprintln(output, "halro_kms_recovery_ready 1")
 	} else {
 		fmt.Fprintln(output, "halro_kms_recovery_ready 0")
+	}
+	metricHeader(output, "halro_kms_pending_rotation_slots", "gauge", "Number of pending Key Slots in the current descriptor generation.")
+	fmt.Fprintf(output, "halro_kms_pending_rotation_slots %d\n", pending)
+	metricHeader(output, "halro_kms_slot_state", "gauge", "Configured Key Slot state by bounded purpose and state.")
+	for _, slot := range configuredSlots {
+		fmt.Fprintf(output, "halro_kms_slot_state{purpose=%s,state=%s} 1\n", strconv.Quote(string(slot.Purpose)), strconv.Quote(string(slot.State)))
+	}
+	metricHeader(output, "halro_kms_slot_verified_timestamp_seconds", "gauge", "UTC verification timestamp for configured active Key Slots.")
+	for _, slot := range configuredSlots {
+		if slot.VerifiedAt != nil {
+			fmt.Fprintf(output, "halro_kms_slot_verified_timestamp_seconds{purpose=%s} %d\n", strconv.Quote(string(slot.Purpose)), slot.VerifiedAt.Unix())
+		}
 	}
 }
 

@@ -192,7 +192,7 @@ func TestMetadataMigrationFromV1IsAtomicAndRecorded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(history) != 43 ||
+	if len(history) != 44 ||
 		history[0] != (MigrationRecord{Version: 1, Name: "initial_schema"}) ||
 		history[1] != (MigrationRecord{Version: 2, Name: "migration_history"}) ||
 		history[2] != (MigrationRecord{Version: 3, Name: "deployments"}) ||
@@ -235,7 +235,8 @@ func TestMetadataMigrationFromV1IsAtomicAndRecorded(t *testing.T) {
 		history[39] != (MigrationRecord{Version: 40, Name: "provider_resource_idempotency_index"}) ||
 		history[40] != (MigrationRecord{Version: 41, Name: "drop_usage_derivatives"}) ||
 		history[41] != (MigrationRecord{Version: 42, Name: "metadata_journal_fence"}) ||
-		history[42] != (MigrationRecord{Version: 43, Name: "deployment_price_cache_write_rates"}) {
+		history[42] != (MigrationRecord{Version: 43, Name: "deployment_price_cache_write_rates"}) ||
+		history[43] != (MigrationRecord{Version: 44, Name: "ledger_epoch_6_compatibility_fence"}) {
 		t.Fatalf("history=%#v", history)
 	}
 }

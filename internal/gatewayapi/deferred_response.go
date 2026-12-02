@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/akz142857/Halro/internal/gateway"
@@ -41,7 +42,7 @@ func (h *Handler) submitDeferredResponse(writer http.ResponseWriter, request *ht
 	ctx, cancel := context.WithTimeout(request.Context(), h.routeTimeout)
 	defer cancel()
 	response, err := h.deferredResponses.SubmitDeferredResponse(
-		ctx, key, request.Header.Get("Idempotency-Key"), decoded,
+		ctx, key, strings.TrimSpace(request.Header.Get("Idempotency-Key")), decoded,
 	)
 	if err != nil {
 		writeServiceError(writer, err)

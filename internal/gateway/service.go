@@ -1860,7 +1860,7 @@ func (s *Service) MessagesStream(
 	return nil
 }
 
-func (s *Service) MessagesNative(ctx context.Context, plaintextKey, version string, betas []string, request anthropicapi.MessageRequest) (anthropicapi.Message, error) {
+func (s *Service) MessagesNative(ctx context.Context, plaintextKey, version string, betas []string, request anthropicapi.MessageRequest) (_ anthropicapi.Message, resultErr error) {
 	if request.Stream {
 		return anthropicapi.Message{}, gatewayError("invalid_request_error", "stream must be false", 400, nil)
 	}
@@ -1881,6 +1881,15 @@ func (s *Service) MessagesNative(ctx context.Context, plaintextKey, version stri
 	if err != nil {
 		return anthropicapi.Message{}, gatewayError("token_limit_exceeded", "requested token count is too large", 400, err)
 	}
+	ctx, claim, err := s.admitInferenceIdempotency(ctx, principal, []provider.Target{target}, request.Model, struct {
+		Version string          `json:"version"`
+		Betas   []string        `json:"betas,omitempty"`
+		Raw     json.RawMessage `json:"raw"`
+	}{Version: version, Betas: betas, Raw: request.Raw})
+	if err != nil {
+		return anthropicapi.Message{}, err
+	}
+	defer claim.settleInto(context.WithoutCancel(ctx), &resultErr)
 	run, err := s.beginRequestRun(ctx, principal, request.Model, []provider.Target{target}, totalTokens, inputTokens, outputTokens, request, admitFullRequest)
 	if err != nil {
 		return anthropicapi.Message{}, err
@@ -1894,6 +1903,10 @@ func (s *Service) MessagesNative(ctx context.Context, plaintextKey, version stri
 	if err != nil {
 		abortErr := attempt.abort("unsupported_feature")
 		return anthropicapi.Message{}, gatewayError("unsupported_feature", "native Messages primitive is unavailable", 400, errors.Join(err, abortErr))
+	}
+	if markErr := noteInferenceDispatch(ctx); markErr != nil {
+		abortErr := attempt.abort("resource_store_unavailable")
+		return anthropicapi.Message{}, errors.Join(markErr, abortErr)
 	}
 	result, providerErr := adapter.MessagesNative(ctx, provider.NativeMessageCall{RequestID: run.requestID, ProviderModel: target.ProviderModel, Version: version, Betas: betas, Payload: payload})
 	var message anthropicapi.Message
@@ -1945,6 +1958,11 @@ func (s *Service) MessagesNative(ctx context.Context, plaintextKey, version stri
 		return anthropicapi.Message{}, gatewayError("accounting_unavailable", "request accounting could not be finalized", 503, err)
 	}
 	if providerErr != nil {
+		if claim != nil {
+			if _, rateLimited := definitiveRateLimit(providerErr, target); rateLimited {
+				claim.retryableRefused = true
+			}
+		}
 		return anthropicapi.Message{}, terminalProviderError(providerErr)
 	}
 	if redactionErr != nil {
@@ -2052,7 +2070,7 @@ func (s *Service) MessagesCountTokens(ctx context.Context, plaintextKey, version
 	return count, nil
 }
 
-func (s *Service) MessagesNativeStream(ctx context.Context, plaintextKey, version string, betas []string, request anthropicapi.MessageRequest, emit func(anthropicapi.RawStreamEvent) error) error {
+func (s *Service) MessagesNativeStream(ctx context.Context, plaintextKey, version string, betas []string, request anthropicapi.MessageRequest, emit func(anthropicapi.RawStreamEvent) error) (streamErr error) {
 	if !request.Stream {
 		return gatewayError("invalid_request_error", "stream must be true", 400, nil)
 	}
@@ -2080,6 +2098,15 @@ func (s *Service) MessagesNativeStream(ctx context.Context, plaintextKey, versio
 	if err != nil {
 		return gatewayError("token_limit_exceeded", "requested token count is too large", 400, err)
 	}
+	ctx, claim, err := s.admitInferenceIdempotency(ctx, principal, []provider.Target{target}, request.Model, struct {
+		Version string          `json:"version"`
+		Betas   []string        `json:"betas,omitempty"`
+		Raw     json.RawMessage `json:"raw"`
+	}{Version: version, Betas: betas, Raw: request.Raw})
+	if err != nil {
+		return err
+	}
+	defer claim.settleInto(context.WithoutCancel(ctx), &streamErr)
 	run, err := s.beginRequestRun(ctx, principal, request.Model, []provider.Target{target}, totalTokens, inputTokens, outputTokens, request, admitFullRequest)
 	if err != nil {
 		return err
@@ -2093,6 +2120,10 @@ func (s *Service) MessagesNativeStream(ctx context.Context, plaintextKey, versio
 	if err != nil {
 		abortErr := attempt.abort("unsupported_feature")
 		return gatewayError("unsupported_feature", "native Messages stream primitive is unavailable", 400, errors.Join(err, abortErr))
+	}
+	if markErr := noteInferenceDispatch(ctx); markErr != nil {
+		abortErr := attempt.abort("resource_store_unavailable")
+		return errors.Join(markErr, abortErr)
 	}
 	registry, _ := anthropicwire.NewNativeSchemaRegistry()
 	identity := nativeIdentity(principal, target, request.Model)
@@ -2149,6 +2180,11 @@ func (s *Service) MessagesNativeStream(ctx context.Context, plaintextKey, versio
 		return gatewayError("accounting_unavailable", "request accounting could not be finalized", 503, err)
 	}
 	if providerErr != nil {
+		if claim != nil && !emitted {
+			if _, rateLimited := definitiveRateLimit(providerErr, target); rateLimited {
+				claim.retryableRefused = true
+			}
+		}
 		if providerErrorEvent {
 			// The provider-native error event has already been delivered using
 			// Anthropic's schema; returning another error would duplicate it.

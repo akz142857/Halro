@@ -260,8 +260,8 @@ function AlertRow({
           <InlineTestControl
             state={testState}
             latency={test.data?.latency_ms}
-            disabled={!webhook.enabled || test.isPending}
-            title={webhook.enabled ? undefined : t("operations.testDisabledHint")}
+            disabled={readOnly || !webhook.enabled || test.isPending}
+            title={readOnly ? t("navigation.readOnlyAction") : webhook.enabled ? undefined : t("operations.testDisabledHint")}
             onTest={() => test.mutate()}
           />
           {webhook.enabled ? (
@@ -274,7 +274,7 @@ function AlertRow({
               onConfirm={() => toggle.mutateAsync()}
             />
           ) : (
-            <button className="button ghost" disabled={toggle.isPending} onClick={() => toggle.mutate()}>
+            <button className="button ghost" disabled={readOnly || toggle.isPending} title={readOnly ? t("navigation.readOnlyAction") : undefined} onClick={() => toggle.mutate()}>
               {toggle.isPending ? t("common.working") : t("common.enable")}
             </button>
           )}

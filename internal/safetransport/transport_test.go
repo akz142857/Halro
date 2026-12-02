@@ -316,3 +316,42 @@ func TestPolicyOfReportsTheEffectiveAllowlistAsACopy(t *testing.T) {
 		t.Fatal("a nil client reported a SafeTransport policy")
 	}
 }
+
+type fallbackDialer struct {
+	attempts []string
+	failOn   string
+}
+
+func (d *fallbackDialer) DialContext(_ context.Context, _, address string) (net.Conn, error) {
+	d.attempts = append(d.attempts, address)
+	if address == d.failOn {
+		return nil, errors.New("connection refused")
+	}
+	c1, c2 := net.Pipe()
+	_ = c2.Close()
+	return c1, nil
+}
+
+// Regression for 261202-F-25: after validating all resolved IPs, dialing must
+// fall back to subsequent validated addresses when addresses[0] fails.
+func TestDialFallsBackAcrossValidatedAddresses(t *testing.T) {
+	dialer := &fallbackDialer{failOn: "203.0.113.10:443"}
+	client, err := NewClient(Options{
+		Policy: Policy{RequireHTTPS: true, AllowedHosts: []string{"api.example.com"}},
+		Resolver: staticResolver{addresses: []netip.Addr{
+			netip.MustParseAddr("203.0.113.10"),
+			netip.MustParseAddr("203.0.113.11"),
+		}},
+		Dialer:                dialer,
+		ConnectTimeout:        time.Second,
+		ResponseHeaderTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = client.Get("https://api.example.com/v1/models")
+	want := []string{"203.0.113.10:443", "203.0.113.11:443"}
+	if !slices.Equal(dialer.attempts, want) {
+		t.Fatalf("dial attempts = %v, want %v", dialer.attempts, want)
+	}
+}

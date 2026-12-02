@@ -1,6 +1,8 @@
 package adminauth
 
 import (
+	"context"
+	"errors"
 	"os"
 	goruntime "runtime"
 	"strings"
@@ -142,5 +144,36 @@ func TestArgon2MemoryUnderAConcurrentLoginStorm(t *testing.T) {
 	// about 4 GiB.
 	if growth > 512 {
 		t.Fatalf("peak heap growth %.1f MiB exceeds the bounded expectation for %d slots", growth, argonHashConcurrency)
+	}
+}
+
+// Regression for 261202-F-15: VerifyPasswordContext and DummyVerifyContext must
+// respect context cancellation/deadline while waiting for a hashing slot so
+// login storms or disconnected clients shed instead of queuing indefinitely.
+func TestVerifyPasswordContextShedsOnCanceledContextWhenSlotsFull(t *testing.T) {
+	user, err := NewUser("admin", []byte("correct horse battery staple"), domain.AdminRoleAdministrator, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range argonHashConcurrency {
+		argonHashSlots <- struct{}{}
+	}
+	defer func() {
+		for range argonHashConcurrency {
+			<-argonHashSlots
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	matched, err := VerifyPasswordContext(ctx, user, []byte("correct horse battery staple"))
+	if matched || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("VerifyPasswordContext matched=%v err=%v, want false / DeadlineExceeded", matched, err)
+	}
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	cancel2()
+	if err := DummyVerifyContext(ctx2, []byte("irrelevant")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("DummyVerifyContext err=%v, want Canceled", err)
 	}
 }

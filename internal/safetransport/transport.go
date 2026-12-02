@@ -255,8 +255,20 @@ func pinnedDialContext(policy Policy, resolver Resolver, dialer Dialer) func(con
 				return nil, fmt.Errorf("outbound host %q: %w: %w", host, ErrRefusedBeforeSend, err)
 			}
 		}
-		// Dial exactly one of the addresses that was validated in this call.
-		return dialer.DialContext(ctx, network, net.JoinHostPort(addresses[0].Unmap().String(), port))
+		// Dial only validated addresses from this lookup, falling back across
+		// healthy A/AAAA records when an earlier address fails to connect.
+		var lastErr error
+		for _, candidate := range addresses {
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(candidate.Unmap().String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+			if ctx.Err() != nil {
+				break
+			}
+		}
+		return nil, lastErr
 	}
 }
 

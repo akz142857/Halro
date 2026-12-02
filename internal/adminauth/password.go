@@ -1,6 +1,7 @@
 package adminauth
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"errors"
@@ -42,6 +43,28 @@ func derivePasswordKey(password, salt []byte, iterations, memoryKiB uint32, para
 	argonHashSlots <- struct{}{}
 	defer func() { <-argonHashSlots }()
 	return argon2.IDKey(password, salt, iterations, memoryKiB, parallelism, size)
+}
+
+// derivePasswordKeyContext bounds slot acquisition by ctx so disconnected HTTP
+// clients or multi-source login bursts shed gracefully instead of pinning
+// goroutines indefinitely behind the global Argon2id concurrency cap.
+func derivePasswordKeyContext(
+	ctx context.Context,
+	password, salt []byte,
+	iterations, memoryKiB uint32,
+	parallelism uint8,
+	size uint32,
+) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case argonHashSlots <- struct{}{}:
+		defer func() { <-argonHashSlots }()
+		return argon2.IDKey(password, salt, iterations, memoryKiB, parallelism, size), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func NewUser(username string, password []byte, role string, now time.Time) (domain.AdminUser, error) {
@@ -89,11 +112,19 @@ func NewUser(username string, password []byte, role string, now time.Time) (doma
 // The candidate hash below is the opposite case: this function derives it, so
 // it is the only holder and clearing it is real.
 func VerifyPassword(user domain.AdminUser, password []byte) bool {
+	matched, err := VerifyPasswordContext(context.Background(), user, password)
+	return err == nil && matched
+}
+
+// VerifyPasswordContext verifies password against user's Argon2id hash while
+// honoring ctx cancellation/deadlines while waiting for a hashing slot.
+func VerifyPasswordContext(ctx context.Context, user domain.AdminUser, password []byte) (bool, error) {
 	if user.PasswordVersion != passwordVersion || len(password) == 0 ||
 		len(user.PasswordSalt) < passwordSaltSize || len(user.PasswordHash) != passwordHashSize {
-		return false
+		return false, nil
 	}
-	candidate := derivePasswordKey(
+	candidate, err := derivePasswordKeyContext(
+		ctx,
 		password,
 		user.PasswordSalt,
 		user.ArgonIterations,
@@ -101,8 +132,11 @@ func VerifyPassword(user domain.AdminUser, password []byte) bool {
 		user.ArgonParallelism,
 		uint32(len(user.PasswordHash)),
 	)
+	if err != nil {
+		return false, err
+	}
 	defer clear(candidate)
-	return subtle.ConstantTimeCompare(candidate, user.PasswordHash) == 1
+	return subtle.ConstantTimeCompare(candidate, user.PasswordHash) == 1, nil
 }
 
 func PasswordNeedsUpgrade(user domain.AdminUser) bool {
@@ -114,9 +148,17 @@ func PasswordNeedsUpgrade(user domain.AdminUser) bool {
 }
 
 func DummyVerify(password []byte) {
+	_ = DummyVerifyContext(context.Background(), password)
+}
+
+func DummyVerifyContext(ctx context.Context, password []byte) error {
 	salt := []byte("halro-dummy!!")
-	candidate := derivePasswordKey(
-		password, salt, argonIterations, argonMemoryKiB, argonParallelism, passwordHashSize,
+	candidate, err := derivePasswordKeyContext(
+		ctx, password, salt, argonIterations, argonMemoryKiB, argonParallelism, passwordHashSize,
 	)
+	if err != nil {
+		return err
+	}
 	clear(candidate)
+	return nil
 }

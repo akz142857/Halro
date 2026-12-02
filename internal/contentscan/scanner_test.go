@@ -18,6 +18,11 @@ func TestBuiltinRejectsExecutablesArchivesAndInvalidText(t *testing.T) {
 	if !Textual("application/octet-stream", []byte("{\"secret\":\"sk-example-secret-value\"}\n")) {
 		t.Fatal("JSON disguised as application/octet-stream was not classified as text")
 	}
+	// Regression for 261202-F-22: leading \x01 control byte with octet-stream
+	// must not bypass textual classification.
+	if !Textual("application/octet-stream", []byte("\x01secret=sk-proj-1234567890abcdef1234567890")) {
+		t.Fatal("control-byte prefixed UTF-8 text disguised as octet-stream bypassed Textual")
+	}
 }
 
 func TestBuiltinAudioRequiresSupportedExtensionAndNonTextPayload(t *testing.T) {

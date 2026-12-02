@@ -353,6 +353,16 @@ func (s *Service) CreateFile(ctx context.Context, key, route, idempotencyKey str
 			return provider.FileObject{}, gatewayError("sensitive_data_detected", "file contains secret material", 400, e)
 		}
 		call.Data = []byte(processed)
+	} else {
+		// Non-textual / octet-stream uploads must not bypass mandatory secret
+		// and policy redaction by prepending control or binary bytes. Scan raw
+		// bytes without corrupting binary payloads: reject fail-closed if any
+		// secret or policy rule matches.
+		raw := string(call.Data)
+		processed, e := s.redactor.ProcessText(principal.Project.RedactionPolicyID, "inbound", raw)
+		if e != nil || processed != raw {
+			return provider.FileObject{}, gatewayError("sensitive_data_detected", "file contains secret material", 400, e)
+		}
 	}
 	if !slices.Contains(principal.Project.AllowedModels, route) {
 		return provider.FileObject{}, gatewayError("model_not_allowed", "route is not allowed for this project", 403, nil)
@@ -408,16 +418,6 @@ func (s *Service) CreateFile(ctx context.Context, key, route, idempotencyKey str
 	if err != nil {
 		return provider.FileObject{}, gatewayError("idempotency_in_progress", "resource creation is already reserved", 409, err)
 	}
-	// in-flight means "the call may already have reached the upstream", which is
-	// what makes an interrupted attempt unreplayable and holds the idempotency
-	// key until the record expires. A local upload has no upstream to have
-	// reached: an interrupted one created nothing, so it stays reserved and the
-	// key stays reclaimable.
-	if !localOnly {
-		if record, err = s.markInFlight(ctx, record); err != nil {
-			return provider.FileObject{}, err
-		}
-	}
 	requestID := ""
 	call.RequestID = requestID
 	var upstream provider.FileObject
@@ -430,6 +430,11 @@ func (s *Service) CreateFile(ctx context.Context, key, route, idempotencyKey str
 		units = 1
 		target.FixedFeeExempt = true
 	}
+	// Mark in-flight only after admission/accounting succeeds and immediately
+	// before calling the upstream adapter, so local refusals (RPM/TPM/budget/
+	// Token Guard) never burn a 30-day idempotency key into creationUnknown.
+	dispatched := false
+	markFailed := false
 	err = s.accountedInferenceResources(ctx, principal, route, target, provider.OperationFiles, units, &requestID, func() error {
 		call.RequestID = requestID
 		if localOnly {
@@ -440,6 +445,12 @@ func (s *Service) CreateFile(ctx context.Context, key, route, idempotencyKey str
 			upstream = provider.FileObject{Object: "file", Bytes: int64(len(call.Data)), CreatedAt: record.CreatedAt.Unix(), Filename: call.Filename, Purpose: call.Purpose, Status: "uploaded"}
 			return s.redactFileObject(principal.Project.RedactionPolicyID, &upstream)
 		}
+		var markErr error
+		if record, markErr = s.markInFlight(ctx, record); markErr != nil {
+			markFailed = true
+			return markErr
+		}
+		dispatched = true
 		var callErr error
 		upstream, callErr = adapter.CreateFile(ctx, call)
 		if callErr == nil {
@@ -448,13 +459,19 @@ func (s *Service) CreateFile(ctx context.Context, key, route, idempotencyKey str
 		return callErr
 	})
 	if err != nil {
-		// Unknown is for an outcome nobody can determine. A local failure is
-		// determinate — nothing was created — so the reservation is left as it
-		// is rather than being reported as ambiguous and freezing the key.
+		// Unknown is for an outcome nobody can determine. A local refusal before
+		// dispatch created nothing, so release the unused reservation rather
+		// than freezing the caller's idempotency key for 30 days. If
+		// markInFlight itself failed, keep the reservation intact so crash
+		// reclaim semantics remain preserved.
 		if !localOnly {
-			record.CreationStatus = creationUnknown
-			record.UpdatedAt = s.now()
-			_, _ = s.resources.PutProviderResource(ctx, record, record.Revision)
+			if dispatched {
+				record.CreationStatus = creationUnknown
+				record.UpdatedAt = s.now()
+				_, _ = s.resources.PutProviderResource(context.WithoutCancel(ctx), record, record.Revision)
+			} else if !markFailed {
+				_ = s.resources.DeleteProviderResource(context.WithoutCancel(ctx), record.ProjectID, record.ID)
+			}
 		}
 		return provider.FileObject{}, err
 	}
@@ -622,6 +639,10 @@ func (s *Service) DownloadFile(ctx context.Context, key, idValue string) (provid
 		return readErr
 	})
 	if err != nil {
+		var gwErr *Error
+		if errors.As(err, &gwErr) {
+			return provider.FileContent{}, gwErr
+		}
 		return provider.FileContent{}, gatewayError("resource_store_unavailable", "file content is unavailable", 503, err)
 	}
 	return provider.FileContent{Data: data, ContentType: resource.ObjectContentType}, nil

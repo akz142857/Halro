@@ -119,7 +119,7 @@ func TestMigration36BackfillsInferenceOnlyAndCreatesRunGovernanceBuckets(t *test
 		t.Fatalf("migrated scopes=%v", got.Scopes)
 	}
 	gate, err := migrated.LedgerCompatibilityGate()
-	if err != nil || gate.FeatureEpoch != 5 || gate.MinimumReaderVersion != "v5" {
+	if err != nil || gate.FeatureEpoch != 6 || gate.MinimumReaderVersion != "v6" {
 		t.Fatalf("gate=%#v err=%v", gate, err)
 	}
 	// The checkpoint this migration cleared is gone for good by the current

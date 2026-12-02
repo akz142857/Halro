@@ -245,7 +245,8 @@ func TestGatewayRechecksAttemptPriceAgainstTokenGuardBeforeProviderIO(t *testing
 		t.Fatal(err)
 	}
 	guard, err := tokenguard.New([]domain.TokenGuardPolicy{{
-		ID: "guard_cost", Name: "cost", Enabled: true, Action: "observe", CostMicrosPerMinute: 10, Revision: 1,
+		ID: "guard_cost", Name: "cost", Enabled: true, Action: "temporary_block", CostMicrosPerMinute: 10, Revision: 1,
+		ViolationsBeforeBlock: 3, MinimumSamples: 2, BlockTTL: time.Minute, Cooldown: time.Minute,
 	}})
 	if err != nil {
 		t.Fatal(err)

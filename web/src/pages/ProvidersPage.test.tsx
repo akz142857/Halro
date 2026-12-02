@@ -1397,6 +1397,31 @@ describe("ProvidersPage profile and credential bindings", () => {
     });
   });
 
+  // Regression for 261202-F-16: toggling a provider's enabled state must carry
+  // allowed_anthropic_betas through the full PUT instead of silently clearing it.
+  it("preserves allowed_anthropic_betas when disabling a provider", async () => {
+    vi.mocked(api.providers).mockResolvedValue({ items: [{
+      id: "prv_anthropic", name: "Claude Prod", type: "anthropic", base_url: "https://api.anthropic.com",
+      access_surface: "anthropic-api", profile_id: "anthropic.messages.2023-06-01", credential_scheme: "x-api-key.static",
+      credential_id: openAICredential.id, capability_evidence: {}, capabilities: { chat: true, streaming: true },
+      allowed_anthropic_betas: ["prompt-caching-2024-07-31"],
+      max_concurrency: 0, enabled: true, revision: 2,
+    } as never], next_cursor: "" });
+    const update = vi.spyOn(api, "updateProvider").mockResolvedValue({} as never);
+
+    renderPage();
+    fireEvent.click(await screen.findByLabelText("更多操作 — Claude Prod"));
+    fireEvent.click(await screen.findByRole("button", { name: "禁用 — Claude Prod" }));
+    const dialog = await screen.findByRole("alertdialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "禁用" }));
+
+    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    expect(update.mock.calls[0][1]).toMatchObject({
+      enabled: false,
+      allowed_anthropic_betas: ["prompt-caching-2024-07-31"],
+    });
+  });
+
   it.each([
     {
       name: "Mantle",

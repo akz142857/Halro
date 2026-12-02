@@ -74,20 +74,36 @@ func (r *Runtime) loginAdmin(writer http.ResponseWriter, request *http.Request) 
 		return
 	}
 	password := []byte(input.Password)
+	verifyCtx, verifyCancel := context.WithTimeout(request.Context(), 10*time.Second)
+	defer verifyCancel()
 	if input.Username == "" || len(input.Username) > 128 || len(password) > 1024 {
-		adminauth.DummyVerify(password)
+		if err := adminauth.DummyVerifyContext(verifyCtx, password); err != nil {
+			writer.Header().Set("Retry-After", "5")
+			writeJSON(writer, http.StatusServiceUnavailable, map[string]string{"error": "authentication temporarily busy"})
+			return
+		}
 		r.auditAdminLogin(input.Username, "failure", "invalid_credentials")
 		writeJSON(writer, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
 		return
 	}
 	user, err := r.store.GetAdminUser(request.Context(), input.Username)
 	if err != nil {
-		adminauth.DummyVerify(password)
+		if verifyErr := adminauth.DummyVerifyContext(verifyCtx, password); verifyErr != nil {
+			writer.Header().Set("Retry-After", "5")
+			writeJSON(writer, http.StatusServiceUnavailable, map[string]string{"error": "authentication temporarily busy"})
+			return
+		}
 		r.auditAdminLogin(input.Username, "failure", "invalid_credentials")
 		writeJSON(writer, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
 		return
 	}
-	if !adminauth.VerifyPassword(user, password) {
+	matched, verifyErr := adminauth.VerifyPasswordContext(verifyCtx, user, password)
+	if verifyErr != nil {
+		writer.Header().Set("Retry-After", "5")
+		writeJSON(writer, http.StatusServiceUnavailable, map[string]string{"error": "authentication temporarily busy"})
+		return
+	}
+	if !matched {
 		r.auditAdminLogin(input.Username, "failure", "invalid_credentials")
 		writeJSON(writer, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
 		return
@@ -167,17 +183,36 @@ func (r *Runtime) loginReplicaAdmin(writer http.ResponseWriter, request *http.Re
 	}
 	password := []byte(input.Password)
 	defer clear(password)
+	verifyCtx, verifyCancel := context.WithTimeout(request.Context(), 10*time.Second)
+	defer verifyCancel()
 	if input.Username == "" || len(input.Username) > 128 || len(password) > 1024 || len(input.TOTPCode) > 128 {
-		adminauth.DummyVerify(password)
+		if verifyErr := adminauth.DummyVerifyContext(verifyCtx, password); verifyErr != nil {
+			writer.Header().Set("Retry-After", "5")
+			writeJSON(writer, http.StatusServiceUnavailable, map[string]string{"error": "authentication temporarily busy"})
+			return
+		}
 		r.logReplicaAdminAuthenticationFailure(input.Username, "invalid_credentials")
 		writeJSON(writer, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
 		return
 	}
 	user, err := r.store.GetAdminUser(request.Context(), input.Username)
 	if err != nil {
-		adminauth.DummyVerify(password)
+		if verifyErr := adminauth.DummyVerifyContext(verifyCtx, password); verifyErr != nil {
+			writer.Header().Set("Retry-After", "5")
+			writeJSON(writer, http.StatusServiceUnavailable, map[string]string{"error": "authentication temporarily busy"})
+			return
+		}
+		r.logReplicaAdminAuthenticationFailure(input.Username, "invalid_credentials")
+		writeJSON(writer, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
+		return
 	}
-	if err != nil || !adminauth.VerifyPassword(user, password) {
+	matched, verifyErr := adminauth.VerifyPasswordContext(verifyCtx, user, password)
+	if verifyErr != nil {
+		writer.Header().Set("Retry-After", "5")
+		writeJSON(writer, http.StatusServiceUnavailable, map[string]string{"error": "authentication temporarily busy"})
+		return
+	}
+	if !matched {
 		r.logReplicaAdminAuthenticationFailure(input.Username, "invalid_credentials")
 		writeJSON(writer, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
 		return

@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, api } from "../api";
+import { navigate, navigationConfirmationEvent } from "../navigation";
 import { PoliciesPage } from "./PoliciesPage";
 import { NotificationProvider } from "../notifications";
 import { ProjectsPage } from "./ProjectsPage";
@@ -1096,5 +1097,43 @@ describe("projects page", () => {
       expect(redactionSelect.selectedOptions[0]?.textContent).toContain("Legacy DLP");
       expect(redactionSelect.selectedOptions[0]?.textContent).toContain("已禁用");
     });
+  });
+
+  // Regression for 261202-F-17: while the one-time plaintext Gateway Key is
+  // unacknowledged, SPA navigation and browser beforeunload must be guarded.
+  it("blocks navigation and beforeunload until a newly minted one-time key is acknowledged", async () => {
+    vi.mocked(api.projectsPage).mockResolvedValue({ items: [project()], next_cursor: "" } as never);
+    vi.spyOn(api, "createKey").mockResolvedValue({
+      data: {
+        key: "gw_once_plaintext_secret",
+        metadata: gatewayKey({ id: "key_new", name: "deploy-key" }),
+      },
+      etag: '"1"',
+    } as never);
+
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "创建第一枚网关密钥" }));
+    fireEvent.change(screen.getByLabelText(/密钥名称/), { target: { value: "deploy-key" } });
+    fireEvent.change(screen.getByLabelText(/^当前密码/), { target: { value: "correct horse battery staple" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "生成密钥" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "生成密钥" }));
+
+    expect(await screen.findByText("gw_once_plaintext_secret")).toBeVisible();
+
+    const confirmSpy = vi.fn();
+    window.addEventListener(navigationConfirmationEvent, confirmSpy, { once: true });
+    navigate("/admin");
+    expect(confirmSpy).toHaveBeenCalledOnce();
+
+    const unloadEvent = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(unloadEvent);
+    expect(unloadEvent.defaultPrevented).toBe(true);
+
+    // Once acknowledged and closed, the guard clears.
+    fireEvent.click(screen.getByRole("checkbox", { name: /我已将密钥保存到安全的密钥管理器/ }));
+    fireEvent.click(screen.getByRole("button", { name: "完成并清除明文" }));
+    const unloadAfter = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(unloadAfter);
+    expect(unloadAfter.defaultPrevented).toBe(false);
   });
 });

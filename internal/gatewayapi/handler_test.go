@@ -19,20 +19,22 @@ import (
 )
 
 type fakeService struct {
-	key       string
-	request   openaiapi.ChatCompletionRequest
-	response  openaiapi.ChatCompletionResponse
-	err       error
-	calls     int
-	requestID string
-	inbound   any
-	lastAlias string
-	empty     bool
+	key            string
+	request        openaiapi.ChatCompletionRequest
+	response       openaiapi.ChatCompletionResponse
+	err            error
+	calls          int
+	requestID      string
+	idempotencyKey string
+	inbound        any
+	lastAlias      string
+	empty          bool
 }
 
-func (s *fakeService) Messages(_ context.Context, key string, request anthropicapi.MessageRequest) (anthropicapi.Message, error) {
+func (s *fakeService) Messages(ctx context.Context, key string, request anthropicapi.MessageRequest) (anthropicapi.Message, error) {
 	s.calls++
 	s.key = key
+	s.idempotencyKey, _ = requestmeta.IdempotencyKey(ctx)
 	stop := "end_turn"
 	return anthropicapi.Message{ID: "msg_1", Type: "message", Role: "assistant", Model: request.Model, Content: anthropicapi.ContentBlocks{{Type: "text", Text: "hello"}}, StopReason: &stop, Usage: anthropicapi.Usage{InputTokens: 1, OutputTokens: 1}}, s.err
 }
@@ -82,9 +84,10 @@ func (s *fakeService) MessagesNativeStream(_ context.Context, key, _ string, _ [
 	return nil
 }
 
-func (s *fakeService) Responses(_ context.Context, key string, request openaiapi.ResponseRequest) (openaiapi.Response, error) {
+func (s *fakeService) Responses(ctx context.Context, key string, request openaiapi.ResponseRequest) (openaiapi.Response, error) {
 	s.calls++
 	s.key = key
+	s.idempotencyKey, _ = requestmeta.IdempotencyKey(ctx)
 	return openaiapi.Response{ID: "resp_1", Object: "response", Status: "completed", Model: request.Model, Output: []openaiapi.ResponseOutputItem{}, Tools: []openaiapi.ResponseTool{}, Metadata: map[string]string{}}, s.err
 }
 
@@ -865,4 +868,34 @@ func TestGuardOpenAIConflictingXAPIKeyCannotBypassAuthOrProjectMaxBytes(t *testi
 			t.Fatalf("oversized request reached service: calls=%d", service.calls)
 		}
 	})
+}
+
+// Regression for 261202-F-26: synchronous POST /v1/responses and POST /v1/messages
+// must propagate trimmed Idempotency-Key into the request context.
+func TestResponsesAndMessagesForwardIdempotencyKey(t *testing.T) {
+	service := &fakeService{}
+	handler, err := New(service, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	respReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"chat","input":"hello","store":false}`))
+	respReq.Header.Set("Authorization", "Bearer gw_test")
+	respReq.Header.Set("Idempotency-Key", "  resp-key-1  ")
+	respRec := httptest.NewRecorder()
+	handler.Responses(respRec, respReq)
+	if respRec.Code != http.StatusOK || service.idempotencyKey != "resp-key-1" {
+		t.Fatalf("Responses status=%d idempotencyKey=%q, want 200 / resp-key-1", respRec.Code, service.idempotencyKey)
+	}
+
+	service.idempotencyKey = ""
+	msgReq := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"chat","max_tokens":32,"messages":[{"role":"user","content":"hello"}]}`))
+	msgReq.Header.Set("x-api-key", "gw_test")
+	msgReq.Header.Set("anthropic-version", anthropicapi.SupportedVersion)
+	msgReq.Header.Set("Idempotency-Key", "  msg-key-2  ")
+	msgRec := httptest.NewRecorder()
+	handler.Messages(msgRec, msgReq)
+	if msgRec.Code != http.StatusOK || service.idempotencyKey != "msg-key-2" {
+		t.Fatalf("Messages status=%d idempotencyKey=%q, want 200 / msg-key-2", msgRec.Code, service.idempotencyKey)
+	}
 }

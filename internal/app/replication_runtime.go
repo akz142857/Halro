@@ -1193,9 +1193,11 @@ func (r *Runtime) writeReplicationMetrics(output *bufio.Writer) {
 		metricHeader(output, "halro_replication_transition_journal_capacity_readable", "gauge", "Whether this version-3 member can account for its retained transition journal files; not a full chain verification.")
 		fmt.Fprintf(output, "halro_replication_transition_journal_capacity_readable %d\n", boolMetric(err == nil))
 		metricHeader(output, "halro_replication_transition_journal_segments", "gauge", "Retained member transition journal segment count, including the active segment.")
-		metricHeader(output, "halro_replication_transition_journal_bytes", "gauge", "Known bytes in retained member transition journal segments; excludes state.json and free disk space.")
 		if err == nil {
 			fmt.Fprintf(output, "halro_replication_transition_journal_segments %d\n", storage.Segments)
+		}
+		metricHeader(output, "halro_replication_transition_journal_bytes", "gauge", "Known bytes in retained member transition journal segments; excludes state.json and free disk space.")
+		if err == nil {
 			fmt.Fprintf(output, "halro_replication_transition_journal_bytes %d\n", storage.Bytes)
 		}
 	}
