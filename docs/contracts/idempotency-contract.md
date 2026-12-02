@@ -3,8 +3,9 @@
 ## Data-plane requests
 
 `Idempotency-Key` is optional on `POST /v1/chat/completions` and
-`POST /v1/embeddings`. A client that omits it keeps exactly the behaviour it had
-and Halro writes nothing durable for the request.
+`POST /v1/embeddings`, and on synchronous `POST /v1/responses` and
+`POST /v1/messages`. These endpoints share the Project-scoped inference key
+namespace. Omitting the header creates no inference idempotency record.
 
 **What the key buys is at-most-once execution upstream. It does not buy response
 replay, and it never will by accident.** Replaying a completed answer would mean
@@ -23,8 +24,8 @@ what it was asked to do.
   and the request. Neither the key, the request, nor the answer is stored.
 - The record carries the lifecycle and the route it was first sent to, and never
   an object. That is enforced by validation rather than by convention.
-- States are `reserved`, `in_flight`, `unknown`, `completed` and, for unary
-  generation, `retryable_refused`. The key moves to `in_flight` immediately before the
+- States are `reserved`, `in_flight`, `unknown`, `completed` and
+  `retryable_refused`. The key moves to `in_flight` immediately before the
   Provider call and nowhere earlier, so an interruption from that point on is
   remembered as possibly served — and everything that refuses a request without
   the upstream hearing of it stays on the `reserved` side of that line.
@@ -37,11 +38,12 @@ what it was asked to do.
   | a request this process is still running | `409 idempotency_in_progress` |
   | a request that may have reached the upstream and whose outcome is unknown: recorded `unknown`, or `in_flight` under a process that is gone | `409 idempotency_outcome_unknown` |
   | a request that completed | `409 idempotency_completed` |
-  | unary generation refused by explicit upstream rate limits | the same fingerprint can claim the key by revision after the route is eligible |
+  | all dispatched attempts explicitly refused by upstream rate limits | the same fingerprint can claim the key by revision after the route is eligible |
   | a reservation from a process that is gone | admitted; it never reached the upstream |
   | a record past its 24 hours | admitted, whatever the first request's outcome was, and whatever the new request is |
 
-- A unary generation request that ends in `429 provider_rate_limit` is marked
+- An inference request that ends in `429 provider_rate_limit` before any response
+  bytes are sent is marked
   `retryable_refused` when every dispatched attempt was explicitly and
   unambiguously rate-limited and accounting finalized. A retry keeps the same
   fingerprint and record, and successful reclaim restarts the 24-hour

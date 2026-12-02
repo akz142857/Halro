@@ -6,6 +6,60 @@ semantic versioning.
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-02
+
+### Changed
+
+- Accept optional `Idempotency-Key` on synchronous OpenAI Responses and
+  Anthropic Messages, including streaming. The key protects execution for
+  24 hours. Retried requests do not replay a stored answer.
+- Reject oversized gateway request bodies with HTTP 413 and include
+  `X-Request-ID` on inference resource responses. Reject a deferred response
+  at submission if its estimated tokens cannot fit the Project or deployment.
+- Enforce file upload limits of 1,000 files or 512 MiB per Project and 10,000
+  files or 4 GiB per instance, using plaintext sizes. Local admission refusals
+  release the upload reservation so callers can retry with the same key.
+- Rate-limit Replica Admin MFA per account. Require step-up authentication
+  for Project and Gateway Key edits, and require credential material again
+  when its destination changes.
+- Default the Developer Workbench to disabled when the setting is omitted
+  and Admin listens on a non-loopback address. Honor explicit settings.
+  Sparse YAML defaults Ledger sealing and compression to enabled and limits
+  `usage.console_window_days` to 7–3650 days.
+- Show actual Admin API connection status in the console. Preserve selected
+  Project policies and Provider beta settings when editing, and guard
+  navigation away from a one-time Gateway Key.
+
+### Fixed
+
+- Keep file downloads and failure captures within the configured data
+  redaction policy. Bound pending stream inspection and apply inbound
+  inspection to binary uploads.
+- Keep local cancellation, downstream writes and redaction decisions out of
+  upstream failure attribution. Preserve retryable rate-limit behavior for
+  streaming generation and embeddings, and isolate deferred queue cooldown
+  per Project.
+- Keep journal appends on the published file after trimming, retain
+  replication hooks, and stop writes if durable publication is uncertain.
+  Apply a locally committed topology change even if the HA confirmation wait
+  is canceled. Release unconfirmed budget holds for attempts that never ran.
+- Cancel saturated active probes and bound alert shutdown. Fix Prometheus
+  metric exposition and add rules for dropped events and accounting,
+  pricing and snapshot failures.
+- With an explicit `halro key rotate --purge-retained-ciphertext`, validate the
+  replacement key before clearing retained failure captures and local
+  provider objects under the offline rotation lock. This operation deletes
+  those objects and their metadata.
+
+### Upgrading
+
+- v0.19.0 migrates metadata to schema 44 and records the existing Ledger v6
+  minimum reader. Standalone can upgrade in place after a verified backup.
+  For HA, take a verified offline backup, upgrade all members together and
+  reseed Replicas from the upgraded Primary. Roll back by restoring the
+  pre-upgrade backup with the previous binary and its corresponding key and
+  configuration. The old binary cannot open schema 44.
+
 ## [0.18.0] - 2026-11-26
 
 ### Changed
@@ -3119,6 +3173,7 @@ to act on.
 - A file, batch or async creation interrupted before the provider was called can
   be retried after a restart, instead of holding its idempotency key for days.
 
+[0.19.0]: https://github.com/akz142857/Halro/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/akz142857/Halro/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/akz142857/Halro/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/akz142857/Halro/compare/v0.15.0...v0.16.0
