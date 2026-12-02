@@ -252,6 +252,11 @@ func (r *Runtime) providerEgressAuthCredential(proxy domain.ProviderEgressProxy,
 		document.Username = *input.Username
 		document.Password = *input.Password
 	} else if current != nil {
+		// Never silently re-bind stored proxy Basic auth credentials to a new
+		// proxy endpoint without re-entering username and password.
+		if proxy.Endpoint != current.Audience {
+			return nil, errors.New("changing the proxy endpoint requires the authentication credentials to be entered again")
+		}
 		plaintext, err := r.vault.DecryptCredential(current.ID, string(current.Type), current.Audience, current.Ciphertext)
 		if err != nil {
 			return nil, errors.New("stored proxy authentication could not be decrypted")

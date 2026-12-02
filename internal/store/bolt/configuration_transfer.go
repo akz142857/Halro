@@ -197,8 +197,8 @@ func (s *Store) ImportPortableConfiguration(ctx context.Context, config Portable
 	for deploymentID := range config.Prices {
 		s.invalidateDeploymentPricingTimeline(deploymentID)
 	}
-	if requiresConfirmation && s.journal != nil {
-		if err := s.journal.WaitConfirmed(ctx, receipt); err != nil {
+	if requiresConfirmation {
+		if err := s.waitJournalConfirmed(ctx, receipt); err != nil {
 			return &ConfigurationImportConfirmationError{Cause: err}
 		}
 	}

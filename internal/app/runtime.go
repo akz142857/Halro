@@ -1792,7 +1792,7 @@ func (r *Runtime) RunWithReady(ctx context.Context, ready func() error) error {
 	// HTTP drain stops new requests, but deferred settlements and alert-delivery
 	// observers can still append ordered frames. Stop and join those producers
 	// while replication is available, before choosing the final audit index.
-	r.stopBackgroundWork()
+	r.stopBackgroundWork(shutdownCtx)
 	if err := shutdownCtx.Err(); err != nil && len(shutdownErrors) == 0 {
 		// A slow background worker can exhaust the budget after HTTP drain has
 		// succeeded. Do not report a clean stop when final confirmation is skipped.
@@ -1905,16 +1905,35 @@ func (r *Runtime) recordShutdownTruncatedAttempts(delta uint64) error {
 	return nil
 }
 
-func (r *Runtime) stopBackgroundWork() {
+func (r *Runtime) stopBackgroundWork(ctx context.Context) {
+	if r.alerts != nil {
+		// Stop and join alert workers before backgroundCancel wakes retired
+		// endpoint cleaners, and bound draining so a blackholed webhook cannot
+		// consume the whole ShutdownTimeout before HA shutdown confirmation.
+		alertBudget := r.config.Alerts.Timeout.Value()
+		if alertBudget <= 0 {
+			alertBudget = 5 * time.Second
+		}
+		if ctx != nil {
+			if deadline, ok := ctx.Deadline(); ok {
+				remaining := time.Until(deadline)
+				if remaining <= 0 {
+					alertBudget = 0
+				} else if half := remaining / 2; half < alertBudget {
+					alertBudget = half
+				}
+			}
+			alertCtx, cancel := context.WithTimeout(ctx, alertBudget)
+			r.alerts.CloseContext(alertCtx)
+			cancel()
+		} else {
+			r.alerts.Close()
+		}
+	}
 	if r.backgroundCancel != nil {
 		r.backgroundCancel()
 	}
 	r.backgroundWait.Wait()
-	if r.alerts != nil {
-		// Delivery callbacks append Audit records. Close waits for every callback,
-		// and is safe to call again from Close after RunWithReady returns.
-		r.alerts.Close()
-	}
 }
 
 func (r *Runtime) Close() error {
@@ -1926,7 +1945,7 @@ func (r *Runtime) Close() error {
 		r.logger.Info("closing runtime")
 		r.draining.Store(true)
 		if r.replication != nil && r.replication.role == replication.RoleReplica {
-			r.stopBackgroundWork()
+			r.stopBackgroundWork(context.Background())
 			// The same as a Standalone shutdown: what the collector applied
 			// goes to the index and the applied state to a snapshot, so the
 			// next start — or a promotion — resumes from here.
@@ -1958,7 +1977,7 @@ func (r *Runtime) Close() error {
 			return
 		}
 		r.clearSetupToken()
-		r.stopBackgroundWork()
+		r.stopBackgroundWork(context.Background())
 		// The collector has stopped; whatever it applied but had not yet
 		// written goes to the index now, so the next start resumes from here
 		// rather than replaying it.

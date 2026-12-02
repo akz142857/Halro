@@ -114,6 +114,7 @@ func TestAdminManagedProviderEgressProxyIsEncryptedAndHotActivated(t *testing.T)
 	oldRuntimeID := active.runtimeID
 	updated := performAdminMutation(t, runtime, cookie, csrf, http.MethodPut, "/admin/api/v1/provider-egress-proxies/"+proxy.ID, `"1"`, map[string]any{
 		"name": "Corporate egress", "kind": "http_connect", "endpoint": "https://127.0.0.1:18082",
+		"username": "proxy-user", "password": "secret-canary",
 		"allow_loopback_endpoint": true, "allow_cleartext_basic_auth": true,
 	})
 	if updated.Code != http.StatusOK {
@@ -198,6 +199,7 @@ func TestAdminManagedProviderEgressProxyIsEncryptedAndHotActivated(t *testing.T)
 	}
 	changedRuntime := performAdminMutation(t, runtime, cookie, csrf, http.MethodPut, "/admin/api/v1/provider-egress-proxies/"+proxy.ID, `"2"`, map[string]any{
 		"name": "Corporate egress", "kind": "http_connect", "endpoint": "https://127.0.0.1:18083",
+		"username": "proxy-user", "password": "secret-canary",
 		"allow_loopback_endpoint": true,
 	})
 	if changedRuntime.Code != http.StatusOK {

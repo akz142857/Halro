@@ -12,9 +12,11 @@ import (
 	"github.com/akz142857/Halro/internal/auth"
 	openaiwire "github.com/akz142857/Halro/internal/compatibility/openai"
 	"github.com/akz142857/Halro/internal/domain"
+	"github.com/akz142857/Halro/internal/ledger"
 	"github.com/akz142857/Halro/internal/openaiapi"
 	"github.com/akz142857/Halro/internal/provider"
 	"github.com/akz142857/Halro/internal/requestmeta"
+	"github.com/akz142857/Halro/internal/routegate"
 )
 
 func keyed(key string) context.Context {
@@ -631,4 +633,167 @@ func TestARunningKeyAndALostOutcomeAreToldApart(t *testing.T) {
 	if !errors.As(err, &refusal) || refusal.HTTPStatus != 409 || refusal.Code != "idempotency_outcome_unknown" {
 		t.Fatalf("repeat after an ambiguous failure = %v, want 409 idempotency_outcome_unknown", err)
 	}
+}
+
+// Regression for 261202-F-09: ChatStream and Embeddings must match
+// executeGenerate's 4 invariants:
+//  1. Clean 429 leaves Idempotency-Key retryable (does not burn into 409 unknown).
+//  2. All-429 suspended routes answer 429 provider_rate_limit (not 503), while
+//     an already-completed key still answers 409 idempotency_completed.
+//  3. Invalid pre-dispatch requests perform zero idempotency store writes.
+//  4. Failover from a 429 target with large Retry-After skips same-target retry
+//     and does not sleep Retry-After before calling a healthy secondary target.
+func TestStreamAndEmbeddingsRateLimitAndIdempotencyParity(t *testing.T) {
+	t.Run("stream_429_preserves_key_and_all_429_returns_429", func(t *testing.T) {
+		now := frozen()
+		f := newDeferredFixtureAt(t, func() time.Time { return now }, nil)
+		streamReq := chatRequest()
+		streamReq.Stream = true
+
+		// Complete one key first so we can verify completed-key behavior while suspended.
+		doneCtx := keyed("stream-done")
+		if err := f.service.ChatStream(doneCtx, f.plaintext, streamReq, func(openaiapi.ChatCompletionResponse) error { return nil }); err != nil {
+			t.Fatalf("initial stream failed: %v", err)
+		}
+
+		// Clean pre-header 429 with Retry-After suspends the sole target (zero chunks emitted).
+		retryCtx := keyed("stream-429-retryable")
+		origChunks := f.adapter.streamChunks
+		f.adapter.streamChunks = nil
+		f.adapter.err = &provider.Error{Class: provider.ErrorRateLimit, StatusCode: http.StatusTooManyRequests, Retryable: true, RetryAfter: 30 * time.Second}
+		err := f.service.ChatStream(retryCtx, f.plaintext, streamReq, func(openaiapi.ChatCompletionResponse) error { return nil })
+		var gwErr *Error
+		if !errors.As(err, &gwErr) || gwErr.HTTPStatus != 429 || gwErr.Code != "provider_rate_limit" || gwErr.RetryAfter <= 0 {
+			t.Fatalf("stream clean 429 = %#v, want 429 provider_rate_limit with RetryAfter", err)
+		}
+
+		// While suspended: completed key still returns 409 idempotency_completed;
+		// fresh key gets 429 provider_rate_limit (not 503 all_candidates_suspended).
+		err = f.service.ChatStream(doneCtx, f.plaintext, streamReq, func(openaiapi.ChatCompletionResponse) error { return nil })
+		if !errors.As(err, &gwErr) || gwErr.Code != "idempotency_completed" {
+			t.Fatalf("completed stream key while suspended = %#v, want 409 idempotency_completed", err)
+		}
+		err = f.service.ChatStream(keyed("stream-fresh-suspended"), f.plaintext, streamReq, func(openaiapi.ChatCompletionResponse) error { return nil })
+		if !errors.As(err, &gwErr) || gwErr.HTTPStatus != 429 || gwErr.Code != "provider_rate_limit" {
+			t.Fatalf("fresh stream key while suspended = %#v, want 429 provider_rate_limit", err)
+		}
+
+		// After suspension clears, retrying with retryCtx must succeed (key was not burned).
+		f.adapter.err = nil
+		f.adapter.streamChunks = origChunks
+		now = now.Add(35 * time.Second)
+		if err := f.service.ChatStream(retryCtx, f.plaintext, streamReq, func(openaiapi.ChatCompletionResponse) error { return nil }); err != nil {
+			t.Fatalf("stream retry with same Idempotency-Key after 429 failed: %v", err)
+		}
+	})
+
+	t.Run("embeddings_429_preserves_key_and_all_429_returns_429", func(t *testing.T) {
+		now := frozen()
+		f := newDeferredFixtureAt(t, func() time.Time { return now }, nil)
+		embedReq := openaiapi.EmbeddingRequest{Model: "chat", Input: json.RawMessage(`"hello"`)}
+
+		doneCtx := keyed("embed-done")
+		if _, err := f.service.Embeddings(doneCtx, f.plaintext, embedReq); err != nil {
+			t.Fatalf("initial embeddings failed: %v", err)
+		}
+
+		retryCtx := keyed("embed-429-retryable")
+		f.adapter.streamChunks = nil
+		f.adapter.err = &provider.Error{Class: provider.ErrorRateLimit, StatusCode: http.StatusTooManyRequests, Retryable: true, RetryAfter: 30 * time.Second}
+		_, err := f.service.Embeddings(retryCtx, f.plaintext, embedReq)
+		var gwErr *Error
+		if !errors.As(err, &gwErr) || gwErr.HTTPStatus != 429 || gwErr.Code != "provider_rate_limit" || gwErr.RetryAfter <= 0 {
+			t.Fatalf("embeddings clean 429 = %#v, want 429 provider_rate_limit with RetryAfter", err)
+		}
+
+		_, err = f.service.Embeddings(doneCtx, f.plaintext, embedReq)
+		if !errors.As(err, &gwErr) || gwErr.Code != "idempotency_completed" {
+			t.Fatalf("completed embeddings key while suspended = %#v, want 409 idempotency_completed", err)
+		}
+		_, err = f.service.Embeddings(keyed("embed-fresh-suspended"), f.plaintext, embedReq)
+		if !errors.As(err, &gwErr) || gwErr.HTTPStatus != 429 || gwErr.Code != "provider_rate_limit" {
+			t.Fatalf("fresh embeddings key while suspended = %#v, want 429 provider_rate_limit", err)
+		}
+
+		f.adapter.err = nil
+		now = now.Add(35 * time.Second)
+		if _, err := f.service.Embeddings(retryCtx, f.plaintext, embedReq); err != nil {
+			t.Fatalf("embeddings retry with same Idempotency-Key after 429 failed: %v", err)
+		}
+	})
+
+	t.Run("invalid_stream_and_embeddings_skip_idempotency_writes", func(t *testing.T) {
+		f := newDeferredFixtureWith(t, func(project *domain.Project) { project.MaxInputTokens = 1 })
+		f.store.failInFlightWrite = true
+
+		streamReq := chatRequest()
+		streamReq.Stream = true
+		err := f.service.ChatStream(keyed("invalid-stream"), f.plaintext, streamReq, func(openaiapi.ChatCompletionResponse) error { return nil })
+		var gwErr *Error
+		if !errors.As(err, &gwErr) || gwErr.Code != "token_limit_exceeded" {
+			t.Fatalf("invalid stream err = %#v, want token_limit_exceeded", err)
+		}
+
+		embedReq := openaiapi.EmbeddingRequest{Model: "chat", Input: json.RawMessage(`"hello world exceeding limit"`)}
+		_, err = f.service.Embeddings(keyed("invalid-embed"), f.plaintext, embedReq)
+		if !errors.As(err, &gwErr) || gwErr.Code != "token_limit_exceeded" {
+			t.Fatalf("invalid embeddings err = %#v, want token_limit_exceeded", err)
+		}
+		if len(f.store.all()) != 0 {
+			t.Fatalf("invalid requests wrote idempotency records: %+v", f.store.all())
+		}
+	})
+
+	t.Run("failover_skips_same_target_429_and_retry_after_sleep", func(t *testing.T) {
+		f := newFixtureRetryingSameTarget(t, 100_000, ledger.Options{})
+		defer f.close()
+		f.service.retryBaseDelay = time.Millisecond
+		f.service.retryMaxDelay = 2 * time.Second
+
+		secondary := &fakeAdapter{
+			streamChunks:      f.adapter.streamChunks,
+			streamUsage:       f.adapter.streamUsage,
+			embeddingResponse: f.adapter.embeddingResponse,
+		}
+		if err := f.registry.Register(provider.Target{
+			ID: "target_2", ProviderID: "provider_2", DeploymentID: "dep_target_2",
+			PublicModel: "chat", ProviderModel: "provider-model", Adapter: secondary,
+			InputMicrosPerMillion: 1000, OutputMicrosPerMillion: 1000,
+			Capabilities: provider.Capabilities{Chat: true, Streaming: true, Embeddings: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		f.adapter.streamChunks = nil
+		f.adapter.err = &provider.Error{Class: provider.ErrorRateLimit, StatusCode: http.StatusTooManyRequests, Retryable: true, RetryAfter: 30 * time.Second}
+		streamReq := chatRequest()
+		streamReq.Stream = true
+		started := time.Now()
+		if err := f.service.ChatStream(context.Background(), f.plaintext, streamReq, func(openaiapi.ChatCompletionResponse) error { return nil }); err != nil {
+			t.Fatalf("stream failover to healthy secondary failed: %v", err)
+		}
+		if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+			t.Fatalf("stream failover slept for primary Retry-After: %v", elapsed)
+		}
+		if f.adapter.calls != 1 || secondary.calls != 1 {
+			t.Fatalf("stream calls primary=%d secondary=%d, want 1/1", f.adapter.calls, secondary.calls)
+		}
+
+		// Reset route gate for embeddings failover check.
+		f.gate.ObserveProbe("dep_target_1", routegate.DeploymentProbe{Healthy: true, ObservedAt: time.Now()}, time.Now())
+		f.service.routes = routegate.New(routegate.Config{})
+		f.registry.SetEligibility(f.service.routes)
+		f.adapter.calls, secondary.calls = 0, 0
+		embedReq := openaiapi.EmbeddingRequest{Model: "chat", Input: json.RawMessage(`"hello"`)}
+		started = time.Now()
+		if _, err := f.service.Embeddings(context.Background(), f.plaintext, embedReq); err != nil {
+			t.Fatalf("embeddings failover to healthy secondary failed: %v", err)
+		}
+		if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+			t.Fatalf("embeddings failover slept for primary Retry-After: %v", elapsed)
+		}
+		if f.adapter.calls != 1 || secondary.calls != 1 {
+			t.Fatalf("embeddings calls primary=%d secondary=%d, want 1/1", f.adapter.calls, secondary.calls)
+		}
+	})
 }

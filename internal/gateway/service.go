@@ -291,7 +291,21 @@ type activeAttempt struct {
 	// next candidate can be tried against, which is not true of a refusal
 	// nothing remembers (see the walk rule at the end of the attempt loop).
 	suspendedScope bool
+	// projectDeadlineExceeded records that the caller's own Project
+	// MaxStreamDuration timer fired, so RouteGate abandons the lease rather
+	// than blaming a shared upstream deployment or provider.
+	projectDeadlineExceeded bool
 }
+
+var errProjectStreamDurationExceeded = errors.New("project max_stream_duration exceeded")
+
+// downstreamWriteError marks a failure writing SSE bytes to the caller's
+// connection (write deadline timeout, EPIPE, reset) so RouteGate never counts
+// slow/disconnected clients as upstream provider failures.
+type downstreamWriteError struct{ err error }
+
+func (e downstreamWriteError) Error() string { return e.err.Error() }
+func (e downstreamWriteError) Unwrap() error { return e.err }
 
 // assertPolicySnapshotsCoverProject refuses a request whose Project names a
 // redaction or Token Guard policy the live snapshot does not hold.
@@ -1001,9 +1015,21 @@ func (attempt *activeAttempt) abort(outcome string) error {
 // loop needs: a refusal the gate now remembers is one the next candidate can be
 // tried against without the request paying for that discovery again.
 func (attempt *activeAttempt) reportGate(providerErr error) {
-	if providerErr != nil && errors.Is(providerErr, context.Canceled) {
-		attempt.gate.Abandon()
-		return
+	if providerErr != nil {
+		if errors.Is(providerErr, redaction.ErrPolicyRejected) {
+			// The upstream produced a response; local outbound redaction
+			// rejected it. Do not suspend the healthy upstream.
+			attempt.gate.Done(nil, attempt.service.now())
+			return
+		}
+		var writeErr downstreamWriteError
+		if errors.Is(providerErr, context.Canceled) ||
+			errors.As(providerErr, &writeErr) ||
+			attempt.projectDeadlineExceeded ||
+			errors.Is(providerErr, errProjectStreamDurationExceeded) {
+			attempt.gate.Abandon()
+			return
+		}
 	}
 	if providerErr == nil {
 		attempt.gate.Done(nil, attempt.service.now())
@@ -2070,7 +2096,12 @@ func (s *Service) MessagesNativeStream(ctx context.Context, plaintextKey, versio
 	}
 	registry, _ := anthropicwire.NewNativeSchemaRegistry()
 	identity := nativeIdentity(principal, target, request.Model)
-	gate := newNativeStreamGate(s, principal.Project.RedactionPolicyID, streamInspector, emit)
+	gate := newNativeStreamGate(s, principal.Project.RedactionPolicyID, streamInspector, func(event anthropicapi.RawStreamEvent) error {
+		if err := emit(event); err != nil {
+			return downstreamWriteError{err: err}
+		}
+		return nil
+	})
 	providerErrorEvent := false
 	usage, providerErr := adapter.MessagesNativeStream(ctx, provider.NativeMessageCall{RequestID: run.requestID, ProviderModel: target.ProviderModel, Version: version, Betas: betas, Payload: payload}, func(event anthropicapi.RawStreamEvent) error {
 		eventEnvelope, envelopeErr := compatibility.NewNativeEventEnvelope(registry, target.ProfileID, 1, http.Header{}, event.Data, identity)
@@ -2098,6 +2129,9 @@ func (s *Service) MessagesNativeStream(ctx context.Context, plaintextKey, versio
 	if usage != nil {
 		converted := nativeAnthropicUsage(*usage)
 		semanticUsage = &converted
+	}
+	if providerErr != nil && errors.Is(context.Cause(ctx), errProjectStreamDurationExceeded) {
+		attempt.projectDeadlineExceeded = true
 	}
 	settlement := streamSettlement(semanticUsage, providerErr, emitted, inputTokens, outputTokens,
 		estimateOutputFromBytes(observedOutputBytes), attempt.pricingTarget, attempt.accounting.ReservationMicrosUSD)
@@ -2527,7 +2561,7 @@ func projectStreamContext(ctx context.Context, project domain.Project) (context.
 	if project.MaxStreamDuration <= 0 {
 		return ctx, func() {}
 	}
-	return context.WithTimeout(ctx, project.MaxStreamDuration)
+	return context.WithTimeoutCause(ctx, project.MaxStreamDuration, errProjectStreamDurationExceeded)
 }
 
 func (s *Service) generateStream(
@@ -2538,23 +2572,28 @@ func (s *Service) generateStream(
 	emit func(openaiapi.ChatCompletionResponse) error,
 	complete func() error,
 ) (streamErr error) {
-	principal, targets, err := s.resolveRequest(
-		ctx, plaintextKey, publicModel, provider.OperationChatStream,
-		"model route does not support streaming",
-	)
+	principal, err := s.authorizeRequest(ctx, plaintextKey, publicModel)
 	if err != nil {
 		return err
+	}
+	targets, exists := s.registry.ResolveConfiguredCandidatesFor(publicModel, provider.OperationChatStream)
+	if !exists {
+		return gatewayError("model_not_found", "model route was not found", 404, nil)
+	}
+	if len(targets) == 0 {
+		return gatewayError("unsupported_feature", "model route does not support streaming", 400, nil)
 	}
 	ctx, cancelProjectLimit := projectStreamContext(ctx, principal.Project)
 	defer cancelProjectLimit()
-	// Before a single byte is written, so a repeat is an ordinary HTTP refusal
-	// rather than an error event inside a stream the caller has already been
-	// told is starting.
-	ctx, claim, err := s.admitInferenceIdempotency(ctx, principal, targets, publicModel, canonical)
-	if err != nil {
-		return err
-	}
-	defer claim.settleInto(context.WithoutCancel(ctx), &streamErr)
+	idempotencyAdmitted := false
+	fingerprintRequest := canonical
+	defer func() {
+		if streamErr != nil && !idempotencyAdmitted {
+			if repeat := s.inferenceRepeatRefusal(ctx, principal, publicModel, fingerprintRequest); repeat != nil {
+				streamErr = repeat
+			}
+		}
+	}()
 	candidates := targets
 	targets = filterSemanticCapabilities(targets, canonical.Requirements)
 	targets = filterGenerateProfileCompatibility(targets, canonical)
@@ -2596,14 +2635,36 @@ func (s *Service) generateStream(
 	if len(targets) == 0 {
 		return gatewayError("token_limit_exceeded", "request exceeds the model deployment token limits", 400, nil)
 	}
+	configuredCount := len(targets)
+	var failures generationFailures
+	now := s.now()
+	var blocked map[string]routegate.Refusal
+	targets, blocked = s.routes.FilterWithRefusals(targets, now)
+	for targetID, refusal := range blocked {
+		failures.record(targetID, refusal, now)
+	}
+	if len(targets) == 0 {
+		return failures.suspendedError(configuredCount, now)
+	}
+	targets = s.registry.OrderEligibleCandidates(publicModel, targets)
+	// Before a single byte is written, so a repeat is an ordinary HTTP refusal
+	// rather than an error event inside a stream the caller has already been
+	// told is starting.
+	idempotencyAdmitted = true
+	ctx, claim, err := s.admitInferenceIdempotency(ctx, principal, targets, publicModel, fingerprintRequest)
+	if err != nil {
+		return err
+	}
+	defer claim.settleInto(context.WithoutCancel(ctx), &streamErr)
 	run, err := s.beginRequestRun(ctx, principal, publicModel, targets, totalTokens, inputTokens, outputTokens, canonical, admitFullRequest)
 	if err != nil {
 		return err
 	}
 	defer run.close()
 	requestID := run.requestID
-	var lastErr error
+	var lastErr, lastOtherErr error
 	totalAttempts := 0
+	allDispatchesRateLimited := true
 	emitted := false
 	for targetIndex, target := range targets {
 		for targetTry := 0; targetTry < s.maxAttemptsPerTarget && totalAttempts < s.maxAttempts; targetTry++ {
@@ -2612,7 +2673,16 @@ func (s *Service) generateStream(
 				break
 			}
 			if totalAttempts > 0 {
-				if err := s.waitRetry(ctx, totalAttempts-1, lastErr); err != nil {
+				var previous error
+				if targetTry > 0 {
+					var upstream *provider.Error
+					_, rateLimited := definitiveRateLimit(lastErr, target)
+					if rateLimited || (errors.As(lastErr, &upstream) && upstream.RetryAfter > s.retryMaxDelay) {
+						break
+					}
+					previous = lastErr
+				}
+				if err := s.waitRetry(ctx, totalAttempts-1, previous); err != nil {
 					lastErr = err
 					break
 				}
@@ -2630,6 +2700,12 @@ func (s *Service) generateStream(
 					return s.exhaustedAttemptsError(err)
 				}
 				lastErr = err
+				var suspended *routegate.SuspendedError
+				if errors.As(err, &suspended) {
+					failures.record(target.ID, suspended.Refusal, s.now())
+				} else {
+					lastOtherErr = err
+				}
 				break
 			}
 			totalAttempts++
@@ -2674,7 +2750,7 @@ func (s *Service) generateStream(
 				for _, safeChunk := range chunks {
 					safeChunk.Model = publicModel
 					if err := emit(safeChunk); err != nil {
-						return err
+						return downstreamWriteError{err: err}
 					}
 
 					attemptEmitted = true
@@ -2693,13 +2769,16 @@ func (s *Service) generateStream(
 						break
 					}
 					safeChunk.Model = publicModel
-					providerErr = emit(safeChunk)
-					if providerErr == nil {
-
-						attemptEmitted = true
-						emitted = true
+					if emitErr := emit(safeChunk); emitErr != nil {
+						providerErr = downstreamWriteError{err: emitErr}
+						break
 					}
+					attemptEmitted = true
+					emitted = true
 				}
+			}
+			if providerErr != nil && errors.Is(context.Cause(ctx), errProjectStreamDurationExceeded) {
+				attempt.projectDeadlineExceeded = true
 			}
 			settlement := streamSettlement(
 				semanticUsage, providerErr, attemptEmitted, inputTokens, outputTokens,
@@ -2724,6 +2803,19 @@ func (s *Service) generateStream(
 				return nil
 			}
 			lastErr = providerErr
+			upstream, rateLimited := definitiveRateLimit(providerErr, target)
+			allDispatchesRateLimited = allDispatchesRateLimited && rateLimited && !emitted
+			if rateLimited && !emitted {
+				now := s.now()
+				refusal := routegate.Refusal{Kind: routegate.RefusalRateLimited, RetryAfter: min(upstream.RetryAfter, routegate.MaxUpstreamRetryAfter)}
+				if blocked, ok := s.routes.Blocked(target, now); ok && (upstream.RetryAfter > 0 || blocked.Kind != routegate.RefusalRateLimited) {
+					refusal = blocked
+				}
+				failures.record(target.ID, refusal, now)
+			} else {
+				lastOtherErr = providerErr
+				failures.record(target.ID, routegate.Refusal{}, time.Time{})
+			}
 			// `emitted` first, and it is not a performance shortcut: once the
 			// client has seen response bytes, no failure whatsoever moves this
 			// request to another upstream. Everything after it is the same walk
@@ -2753,7 +2845,31 @@ func (s *Service) generateStream(
 	if err := run.finalize("provider_error"); err != nil {
 		return gatewayError("accounting_unavailable", "request accounting could not be finalized", 503, err)
 	}
-	return s.exhaustedAttemptsError(lastErr)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if retryAfter, allRateLimited := failures.allRateLimited(configuredCount, s.now()); allRateLimited {
+		if claim != nil && totalAttempts > 0 && allDispatchesRateLimited {
+			claim.retryableRefused = true
+		}
+		return upstreamRateLimitError(retryAfter)
+	}
+	var upstream *provider.Error
+	if errors.Is(lastErr, routegate.ErrSuspended) || (errors.As(lastErr, &upstream) && upstream.Class == provider.ErrorRateLimit) {
+		if lastOtherErr != nil {
+			return s.exhaustedAttemptsError(lastOtherErr)
+		}
+		if refusal, ok := failures.otherSuspension(s.now()); ok {
+			return suspendedAliasError(refusal)
+		}
+	}
+	failure := s.exhaustedAttemptsError(lastErr)
+	var mapped *Error
+	if claim != nil && totalAttempts > 0 && allDispatchesRateLimited &&
+		errors.As(failure, &mapped) && mapped.Code == "provider_rate_limit" {
+		claim.retryableRefused = true
+	}
+	return failure
 }
 
 func (s *Service) Embeddings(
@@ -2761,21 +2877,29 @@ func (s *Service) Embeddings(
 	plaintextKey string,
 	request openaiapi.EmbeddingRequest,
 ) (_ openaiapi.EmbeddingResponse, embeddingErr error) {
-	principal, targets, err := s.resolveRequest(
-		ctx, plaintextKey, request.Model, provider.OperationEmbeddings,
-		"model route does not support embeddings",
-	)
+	principal, err := s.authorizeRequest(ctx, plaintextKey, request.Model)
 	if err != nil {
 		return openaiapi.EmbeddingResponse{}, err
+	}
+	targets, exists := s.registry.ResolveConfiguredCandidatesFor(request.Model, provider.OperationEmbeddings)
+	if !exists {
+		return openaiapi.EmbeddingResponse{}, gatewayError("model_not_found", "model route was not found", 404, nil)
+	}
+	if len(targets) == 0 {
+		return openaiapi.EmbeddingResponse{}, gatewayError("unsupported_feature", "model route does not support embeddings", 400, nil)
 	}
 	// Fingerprinted on the request as the caller sent it, before redaction: two
 	// bodies that differ only in what a policy rewrites are still two different
 	// requests, and a key reused across them has to be refused.
-	ctx, claim, err := s.admitInferenceIdempotency(ctx, principal, targets, request.Model, request)
-	if err != nil {
-		return openaiapi.EmbeddingResponse{}, err
-	}
-	defer claim.settleInto(context.WithoutCancel(ctx), &embeddingErr)
+	idempotencyAdmitted := false
+	fingerprintRequest := request
+	defer func() {
+		if embeddingErr != nil && !idempotencyAdmitted {
+			if repeat := s.inferenceRepeatRefusal(ctx, principal, request.Model, fingerprintRequest); repeat != nil {
+				embeddingErr = repeat
+			}
+		}
+	}()
 	request, err = s.redactor.ProcessInboundEmbedding(
 		principal.Project.RedactionPolicyID, request,
 	)
@@ -2799,17 +2923,36 @@ func (s *Service) Embeddings(
 	if len(targets) == 0 {
 		return openaiapi.EmbeddingResponse{}, gatewayError("token_limit_exceeded", "request exceeds the model deployment token limits", 400, nil)
 	}
+	configuredCount := len(targets)
+	var failures generationFailures
+	now := s.now()
+	var blocked map[string]routegate.Refusal
+	targets, blocked = s.routes.FilterWithRefusals(targets, now)
+	for targetID, refusal := range blocked {
+		failures.record(targetID, refusal, now)
+	}
+	if len(targets) == 0 {
+		return openaiapi.EmbeddingResponse{}, failures.suspendedError(configuredCount, now)
+	}
+	targets = s.registry.OrderEligibleCandidates(request.Model, targets)
 	for i := range targets {
 		targets[i].OrdinaryInputEstimate = true
 	}
+	idempotencyAdmitted = true
+	ctx, claim, err := s.admitInferenceIdempotency(ctx, principal, targets, request.Model, fingerprintRequest)
+	if err != nil {
+		return openaiapi.EmbeddingResponse{}, err
+	}
+	defer claim.settleInto(context.WithoutCancel(ctx), &embeddingErr)
 	run, err := s.beginRequestRun(ctx, principal, request.Model, targets, inputTokens, inputTokens, 0, request, admitFullRequest)
 	if err != nil {
 		return openaiapi.EmbeddingResponse{}, err
 	}
 	defer run.close()
 	requestID := run.requestID
-	var lastErr error
+	var lastErr, lastOtherErr error
 	attemptCount := 0
+	allDispatchesRateLimited := true
 	for targetIndex, target := range targets {
 		for targetTry := 0; targetTry < s.maxAttemptsPerTarget && attemptCount < s.maxAttempts; targetTry++ {
 			if ctx.Err() != nil {
@@ -2817,7 +2960,16 @@ func (s *Service) Embeddings(
 				break
 			}
 			if attemptCount > 0 {
-				if err := s.waitRetry(ctx, attemptCount-1, lastErr); err != nil {
+				var previous error
+				if targetTry > 0 {
+					var upstream *provider.Error
+					_, rateLimited := definitiveRateLimit(lastErr, target)
+					if rateLimited || (errors.As(lastErr, &upstream) && upstream.RetryAfter > s.retryMaxDelay) {
+						break
+					}
+					previous = lastErr
+				}
+				if err := s.waitRetry(ctx, attemptCount-1, previous); err != nil {
 					lastErr = err
 					break
 				}
@@ -2835,6 +2987,12 @@ func (s *Service) Embeddings(
 					return openaiapi.EmbeddingResponse{}, s.exhaustedAttemptsError(err)
 				}
 				lastErr = err
+				var suspended *routegate.SuspendedError
+				if errors.As(err, &suspended) {
+					failures.record(target.ID, suspended.Refusal, s.now())
+				} else {
+					lastOtherErr = err
+				}
 				break
 			}
 			attemptCount++
@@ -2871,6 +3029,19 @@ func (s *Service) Embeddings(
 				return response, nil
 			}
 			lastErr = providerErr
+			upstream, rateLimited := definitiveRateLimit(providerErr, target)
+			allDispatchesRateLimited = allDispatchesRateLimited && rateLimited
+			if rateLimited {
+				now := s.now()
+				refusal := routegate.Refusal{Kind: routegate.RefusalRateLimited, RetryAfter: min(upstream.RetryAfter, routegate.MaxUpstreamRetryAfter)}
+				if blocked, ok := s.routes.Blocked(target, now); ok && (upstream.RetryAfter > 0 || blocked.Kind != routegate.RefusalRateLimited) {
+					refusal = blocked
+				}
+				failures.record(target.ID, refusal, now)
+			} else {
+				lastOtherErr = providerErr
+				failures.record(target.ID, routegate.Refusal{}, time.Time{})
+			}
 			if !walkOn(providerErr, attempt) {
 				if err := run.finalize("provider_error"); err != nil {
 					return openaiapi.EmbeddingResponse{}, gatewayError(
@@ -2889,7 +3060,31 @@ func (s *Service) Embeddings(
 			"accounting_unavailable", "request accounting could not be finalized", 503, err,
 		)
 	}
-	return openaiapi.EmbeddingResponse{}, s.exhaustedAttemptsError(lastErr)
+	if ctx.Err() != nil {
+		return openaiapi.EmbeddingResponse{}, ctx.Err()
+	}
+	if retryAfter, allRateLimited := failures.allRateLimited(configuredCount, s.now()); allRateLimited {
+		if claim != nil && attemptCount > 0 && allDispatchesRateLimited {
+			claim.retryableRefused = true
+		}
+		return openaiapi.EmbeddingResponse{}, upstreamRateLimitError(retryAfter)
+	}
+	var upstream *provider.Error
+	if errors.Is(lastErr, routegate.ErrSuspended) || (errors.As(lastErr, &upstream) && upstream.Class == provider.ErrorRateLimit) {
+		if lastOtherErr != nil {
+			return openaiapi.EmbeddingResponse{}, s.exhaustedAttemptsError(lastOtherErr)
+		}
+		if refusal, ok := failures.otherSuspension(s.now()); ok {
+			return openaiapi.EmbeddingResponse{}, suspendedAliasError(refusal)
+		}
+	}
+	failure := s.exhaustedAttemptsError(lastErr)
+	var mapped *Error
+	if claim != nil && attemptCount > 0 && allDispatchesRateLimited &&
+		errors.As(failure, &mapped) && mapped.Code == "provider_rate_limit" {
+		claim.retryableRefused = true
+	}
+	return openaiapi.EmbeddingResponse{}, failure
 }
 
 func accumulateTPMTokens(total int64, settlement budget.Settlement) int64 {
@@ -2953,6 +3148,16 @@ func estimateReservation(inputTokens, outputTokens int64, target provider.Target
 // Ambiguous still stops the walk, unchanged. A 5xx that may already be billing
 // must not be duplicated somewhere else, whatever else is known about it.
 func walkOn(providerErr error, attempt *activeAttempt) bool {
+	if errors.Is(providerErr, redaction.ErrPolicyRejected) {
+		return false
+	}
+	var writeErr downstreamWriteError
+	if errors.As(providerErr, &writeErr) {
+		return false
+	}
+	if attempt != nil && attempt.projectDeadlineExceeded {
+		return false
+	}
 	if retryable(providerErr) {
 		return true
 	}
@@ -3805,6 +4010,9 @@ func (s *Service) mapLimitError(err error) error {
 	case errors.Is(err, limiter.ErrRPM):
 		s.rejections.rpm.Add(1)
 		mapped = gatewayError("rate_limit_exceeded", "project RPM limit exceeded", 429, err)
+	case errors.Is(err, limiter.ErrTPMRequestTooLarge):
+		s.rejections.tpm.Add(1)
+		mapped = gatewayError("token_limit_exceeded", "estimated request tokens exceed the project TPM ceiling", 400, err)
 	case errors.Is(err, limiter.ErrTPM):
 		s.rejections.tpm.Add(1)
 		mapped = gatewayError("token_rate_limit_exceeded", "project TPM limit exceeded", 429, err)

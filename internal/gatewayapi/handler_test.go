@@ -804,3 +804,65 @@ func TestMessagesCurrentVersionAndRemovedParameters(t *testing.T) {
 		}
 	}
 }
+
+type trackingBody struct {
+	reader *strings.Reader
+	reads  int
+}
+
+func (b *trackingBody) Read(p []byte) (int, error) {
+	b.reads++
+	return b.reader.Read(p)
+}
+
+func (b *trackingBody) Close() error { return nil }
+
+func TestGuardOpenAIConflictingXAPIKeyCannotBypassAuthOrProjectMaxBytes(t *testing.T) {
+	service := &fakeService{}
+	handler, err := NewWithOptions(service, Options{
+		MaxRequestBytes: 4096,
+		AuthorizeKey: func(key string) (int64, error) {
+			if key == "gw_valid" {
+				return 128, nil
+			}
+			return 0, errors.New("unknown key")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	guarded := handler.GuardOpenAI(http.HandlerFunc(handler.ChatCompletions))
+
+	t.Run("forged bearer with conflicting x-api-key stops before body read", func(t *testing.T) {
+		body := &trackingBody{reader: strings.NewReader(`{"model":"chat","messages":[{"role":"user","content":"` + strings.Repeat("a", 512) + `"}]}`)}
+		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", body)
+		request.Header.Set("Authorization", "Bearer gw_forged")
+		request.Header.Set("x-api-key", "dummy")
+		response := httptest.NewRecorder()
+		guarded.ServeHTTP(response, request)
+		if response.Code != http.StatusUnauthorized {
+			t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+		}
+		if body.reads != 0 {
+			t.Fatalf("pre-body auth guard allowed %d body reads", body.reads)
+		}
+		if service.calls != 0 {
+			t.Fatalf("service.calls=%d, want 0", service.calls)
+		}
+	})
+
+	t.Run("valid bearer with conflicting x-api-key still enforces project max_request_bytes", func(t *testing.T) {
+		payload := `{"model":"chat","messages":[{"role":"user","content":"` + strings.Repeat("a", 512) + `"}]}`
+		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+		request.Header.Set("Authorization", "Bearer gw_valid")
+		request.Header.Set("x-api-key", "dummy")
+		response := httptest.NewRecorder()
+		guarded.ServeHTTP(response, request)
+		if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "request_too_large") {
+			t.Fatalf("expected request_too_large, got status=%d body=%s", response.Code, response.Body.String())
+		}
+		if service.calls != 0 {
+			t.Fatalf("oversized request reached service: calls=%d", service.calls)
+		}
+	})
+}

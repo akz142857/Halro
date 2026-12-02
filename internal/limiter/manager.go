@@ -2,6 +2,7 @@ package limiter
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -9,9 +10,13 @@ import (
 )
 
 var (
-	ErrRPM         = errors.New("requests per minute limit exceeded")
-	ErrTPM         = errors.New("tokens per minute limit exceeded")
-	ErrConcurrency = errors.New("concurrency limit exceeded")
+	ErrRPM = errors.New("requests per minute limit exceeded")
+	ErrTPM = errors.New("tokens per minute limit exceeded")
+	// ErrTPMRequestTooLarge wraps ErrTPM and indicates that a single request's
+	// estimated token volume exceeds project.TPM, so waiting for bucket refill
+	// can never admit it (the bucket is capped at project.TPM).
+	ErrTPMRequestTooLarge = fmt.Errorf("%w: request exceeds project TPM ceiling", ErrTPM)
+	ErrConcurrency        = errors.New("concurrency limit exceeded")
 )
 
 type Error struct {
@@ -111,6 +116,9 @@ func (m *Manager) admit(project domain.Project, estimatedTokens int64, now time.
 		return nil, &Error{
 			Kind: ErrRPM, RetryAfter: refillWait(1-state.rpm.tokens, project.RPM),
 		}
+	}
+	if want.execution && project.TPM > 0 && estimatedTokens > project.TPM {
+		return nil, &Error{Kind: ErrTPMRequestTooLarge}
 	}
 	if want.execution && project.TPM > 0 && state.tpm.tokens < float64(estimatedTokens) {
 		return nil, &Error{

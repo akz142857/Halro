@@ -428,8 +428,8 @@ export const api = {
   project: (id: string) => request<Project>(`/projects/${encodeURIComponent(id)}`),
   createProject: (value: unknown, idempotencyKey: string) =>
     request<Project>("/projects", { ...json("POST", value), headers: { "Idempotency-Key": idempotencyKey } }),
-  updateProject: (id: string, value: unknown, etag: string) =>
-    request<Project>(`/projects/${encodeURIComponent(id)}`, json("PUT", value), etag),
+  updateProject: (id: string, value: object, etag: string, reauth: Reauth) =>
+    request<Project>(`/projects/${encodeURIComponent(id)}`, json("PUT", { ...value, ...stepUpBody(reauth) }), etag),
   deleteProject: (id: string, etag: string, reauth: Reauth) =>
     request<void>(`/projects/${encodeURIComponent(id)}`, json("DELETE", stepUpBody(reauth)), etag),
   unblockProject: (id: string, reauth: Reauth) =>
@@ -457,10 +457,11 @@ export const api = {
     keyID: string,
     value: { name: string; enabled: boolean; expires_at?: string; scopes?: GatewayScope[] },
     revision: number,
+    reauth: Reauth,
   ) =>
     request<GatewayKey>(
       `/projects/${encodeURIComponent(projectID)}/keys/${encodeURIComponent(keyID)}`,
-      json("PUT", value),
+      json("PUT", { ...value, ...stepUpBody(reauth) }),
       `"${revision}"`,
     ),
   deleteKey: (projectID: string, keyID: string, revision: number, reauth: Reauth) =>

@@ -400,6 +400,7 @@ func (h *Handler) fileAction(w http.ResponseWriter, r *http.Request, action stri
 			return
 		}
 		w.Header().Set("Content-Type", result.ContentType)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		_, _ = w.Write(result.Data)
 	case "delete":
 		result, err := h.inferenceResources.DeleteFile(ctx, key, resourceID)

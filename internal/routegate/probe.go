@@ -35,9 +35,7 @@ func (g *Gate) ObserveProbe(deploymentID string, probe DeploymentProbe, now time
 		return
 	}
 	scope := Scope{Kind: ScopeDeployment, Key: deploymentID}
-	defer g.flush()
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	defer g.unlockAndFlushIfQueued(g.lockForMutation())
 	if g.probes == nil {
 		g.probes = make(map[string]DeploymentProbe)
 	}
@@ -83,9 +81,7 @@ func (g *Gate) RetainDeployments(deploymentIDs []string) {
 	for _, id := range deploymentIDs {
 		live[id] = struct{}{}
 	}
-	defer g.flush()
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	defer g.unlockAndFlushIfQueued(g.lockForMutation())
 	for id := range g.probes {
 		if _, ok := live[id]; !ok {
 			delete(g.probes, id)

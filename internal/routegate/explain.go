@@ -67,9 +67,7 @@ func (k RefusalKind) severity() int {
 // It does not claim a half-open slot. A target can recover only after all of
 // its blocking scopes clear, and an occupied probe slot has no known end time.
 func (g *Gate) Blocked(target provider.Target, now time.Time) (Refusal, bool) {
-	defer g.flush()
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	defer g.unlockAndFlushIfQueued(g.lockForMutation())
 	blocked := g.blockingScopes(target, now)
 	return g.refusalForScopesLocked(blocked, now), len(blocked) != 0
 }

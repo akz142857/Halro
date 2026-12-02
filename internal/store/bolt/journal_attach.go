@@ -52,10 +52,37 @@ func (s *Store) MetadataJournalPath() string {
 // must be called after AttachMetadataJournal and before the runtime admits
 // writes. Standalone never calls it.
 func (s *Store) SetMetadataJournalAfterDurable(callback func(metadatajournal.DurableBatch) (uint64, error), waitConfirmed func(context.Context, uint64) error) error {
+	s.journalMu.Lock()
+	defer s.journalMu.Unlock()
 	if s.journal == nil {
 		return ErrJournalUnavailable
 	}
-	return s.journal.SetAfterDurable(callback, waitConfirmed)
+	if err := s.journal.SetAfterDurable(callback, waitConfirmed); err != nil {
+		return err
+	}
+	s.journalAfterDurable = callback
+	s.journalWaitConfirmed = waitConfirmed
+	return nil
+}
+
+func (s *Store) waitJournalConfirmed(ctx context.Context, receipt metadatajournal.AppendReceipt) error {
+	s.journalMu.RLock()
+	journal := s.journal
+	waitConfirmed := s.journalWaitConfirmed
+	s.journalMu.RUnlock()
+	if journal == nil {
+		if waitConfirmed != nil && receipt.ReplicationIndex > 0 {
+			return waitConfirmed(ctx, receipt.ReplicationIndex)
+		}
+		return nil
+	}
+	return journal.WaitConfirmed(ctx, receipt)
+}
+
+func (s *Store) canBatchMetadataWrite() bool {
+	s.journalMu.RLock()
+	defer s.journalMu.RUnlock()
+	return s.journal != nil && !s.journal.HasReplication()
 }
 
 // AttachMetadataJournal installs the journal and brings the projection level
@@ -509,6 +536,12 @@ func (s *Store) writeJournalPosition(epoch, sequence uint64) error {
 
 // MetadataJournalState reports where the journal stands, for diagnostics.
 func (s *Store) MetadataJournalState() (JournalState, error) {
+	s.journalMu.RLock()
+	defer s.journalMu.RUnlock()
+	return s.metadataJournalStateLocked()
+}
+
+func (s *Store) metadataJournalStateLocked() (JournalState, error) {
 	state := JournalState{Path: s.MetadataJournalPath()}
 	stored, err := s.journalPosition()
 	if err != nil {
@@ -535,6 +568,8 @@ func (s *Store) TrimMetadataJournal(throughSequence uint64) (JournalState, error
 	if s.replica {
 		return JournalState{}, errors.New("replica metadata projection refuses local journal trim")
 	}
+	s.journalMu.Lock()
+	defer s.journalMu.Unlock()
 	if s.journal == nil {
 		return JournalState{}, ErrJournalUnavailable
 	}
@@ -549,19 +584,29 @@ func (s *Store) TrimMetadataJournal(throughSequence uint64) (JournalState, error
 	}
 	path := s.MetadataJournalPath()
 	key := s.journalKey
-	if err := s.journal.Close(); err != nil {
-		return JournalState{}, err
-	}
-	s.journal = nil
+	// Rewrite and atomically publish the trimmed journal while holding
+	// journalMu so no concurrent writer can append frames or race s.journal.
+	// Keep the existing handle open until Trim succeeds so a failed trim never
+	// bricks subsequent writes by leaving s.journal nil.
 	if _, err := metadatajournal.Trim(path, key, throughSequence); err != nil {
 		return JournalState{}, err
 	}
-	log, err := metadatajournal.Open(path, key)
+	next, err := metadatajournal.Open(path, key)
 	if err != nil {
 		return JournalState{}, err
 	}
-	s.journal = log
-	return s.MetadataJournalState()
+	if s.journalAfterDurable != nil || s.journalWaitConfirmed != nil {
+		if err := next.SetAfterDurable(s.journalAfterDurable, s.journalWaitConfirmed); err != nil {
+			_ = next.Close()
+			return JournalState{}, err
+		}
+	}
+	previous := s.journal
+	s.journal = next
+	if err := previous.Close(); err != nil {
+		return JournalState{}, err
+	}
+	return s.metadataJournalStateLocked()
 }
 
 // PutMetadataJournalHMACEnvelope stores the wrapped journal key. Like the

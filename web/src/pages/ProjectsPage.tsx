@@ -1,7 +1,7 @@
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useForm } from "react-hook-form";
+import { Controller, useForm } from "react-hook-form";
 import { z } from "zod";
 import { api } from "../api";
 import {
@@ -20,6 +20,7 @@ import {
   ResourceToolbar,
   StatusDot,
   useReauthReadiness,
+  useStepUpPrompt,
   type ResourceStatusFilter,
   type ReauthValues,
 } from "../components";
@@ -295,13 +296,23 @@ function ProjectDetail({ project }: { project: Project }) {
       notify({ tone: "success", title: t("projects.notifyDeleted"), description: project.name });
     },
   });
+  const enableStepUp = useStepUpPrompt();
+  const { ready: enableReauthReady } = useReauthReadiness(enableStepUp.values, enableStepUp.asked);
   const toggleStatus = useMutation({
-    mutationFn: () => api.updateProject(project.id, projectUpdateBody(project, !project.enabled), `"${project.revision}"`),
+    mutationFn: (reauth: ReauthValues) =>
+      api.updateProject(project.id, projectUpdateBody(project, !project.enabled), `"${project.revision}"`, reauth),
     onSuccess: () => {
+      enableStepUp.reset();
       queryClient.invalidateQueries({ queryKey: ["projects"] });
       notify({ tone: "success", title: t(project.enabled ? "projects.notifyDisabled" : "projects.notifyEnabled"), description: project.name });
     },
   });
+  const enableProject = (reauth: ReauthValues) => {
+    enableStepUp.begin();
+    toggleStatus.mutate(reauth, {
+      onError: (error) => { enableStepUp.absorb(error); },
+    });
+  };
   return (
     <section className="detail-panel project-detail" aria-labelledby="selected-project-name">
       <header className="detail-title">
@@ -324,7 +335,8 @@ function ProjectDetail({ project }: { project: Project }) {
                 ? t(keys.hasNextPage ? "projects.disableConfirmMoreKeys" : "projects.disableConfirm", { name: project.name, count: keyItems.length })
                 : t("projects.disableConfirmAllKeys", { name: project.name })}
               disabled={toggleStatus.isPending}
-              onConfirm={() => toggleStatus.mutateAsync()}
+              requireStepUp
+              onConfirm={(reauth) => toggleStatus.mutateAsync(reauth)}
             />}
             <ConfirmButton
               label={t("projects.deleteProject")}
@@ -349,14 +361,35 @@ function ProjectDetail({ project }: { project: Project }) {
             {routableAliases && <span>{t("projects.routableModelCount", { count: routableAliases.size })}</span>}
           </div>
         </div>
-        {callState === "disabled" && <button className="button primary" disabled={readOnly || toggleStatus.isPending} onClick={() => toggleStatus.mutate()}>{toggleStatus.isPending ? t("common.working") : t("projects.enableProject")}</button>}
+        {callState === "disabled" && <button className="button primary" disabled={readOnly || toggleStatus.isPending} onClick={() => enableProject(enableStepUp.values)}>{toggleStatus.isPending ? t("common.working") : t("projects.enableProject")}</button>}
         {callState === "missingModels" && <button className="button primary" disabled={readOnly} onClick={() => setEditing(true)}>{t("projects.authorizeModels")}</button>}
         {(callState === "missingRoutes" || callState === "missingTargets") && <Link className="button primary" href="/admin/routes">{t("projects.viewModelRoutes")}</Link>}
         {callState === "routesUnknown" && <button className="button secondary" disabled={routes.isFetching || deployments.isFetching} onClick={() => { void routes.refetch(); void deployments.refetch(); }}>{t("common.retry")}</button>}
         {callState === "keysUnknown" && <button className="button secondary" disabled={keys.isFetching} onClick={() => void keys.refetch()}>{t("common.retry")}</button>}
       </section>
-      {toggleStatus.isError && <ErrorState error={toggleStatus.error} />}
+      {toggleStatus.isError && !isStepUpPrompt(toggleStatus.error) && !enableStepUp.asked && <ErrorState error={toggleStatus.error} />}
       {remove.isError && !isStepUpPrompt(remove.error) && <ErrorState error={remove.error} />}
+      {enableStepUp.asked && (
+        <Modal
+          title={t("projects.enableProject")}
+          dirty={Boolean(enableStepUp.values.currentPassword)}
+          closeDisabled={toggleStatus.isPending}
+          onClose={() => { enableStepUp.reset(); toggleStatus.reset(); }}
+        >
+          <form onSubmit={(event) => {
+            event.preventDefault();
+            if (toggleStatus.isPending || !enableReauthReady) return;
+            enableProject(enableStepUp.values);
+          }}>
+            <ReauthFields values={enableStepUp.values} onChange={enableStepUp.setValues} description={t("auth.stepUpSecurityControl")} />
+            {toggleStatus.isError && !enableStepUp.probing && <ErrorState error={toggleStatus.error} />}
+            <div className="form-actions">
+              <button type="button" className="button ghost" disabled={toggleStatus.isPending} onClick={() => { enableStepUp.reset(); toggleStatus.reset(); }}>{t("common.cancel")}</button>
+              <button className="button primary" disabled={toggleStatus.isPending || !enableReauthReady}>{toggleStatus.isPending ? t("common.working") : t("projects.enableProject")}</button>
+            </div>
+          </form>
+        </Modal>
+      )}
 
       <section className="project-keys" aria-labelledby="project-keys-title">
         <header className="section-header">
@@ -449,14 +482,18 @@ function KeyRow({ project, value }: { project: Project; value: GatewayKey }) {
   const queryClient = useQueryClient();
   const refresh = () => queryClient.invalidateQueries({ queryKey: ["project-keys", project.id] });
   const { notify } = useNotify();
+  const enableStepUp = useStepUpPrompt();
+  const { ready: enableReauthReady } = useReauthReadiness(enableStepUp.values, enableStepUp.asked);
   const mutation = useMutation({
-    mutationFn: () => api.updateKey(
+    mutationFn: (reauth: ReauthValues) => api.updateKey(
       project.id,
       value.id,
       { name: value.name, enabled: !value.enabled, scopes: gatewayKeyScopes(value), ...(value.expires_at ? { expires_at: value.expires_at } : {}) },
       value.revision,
+      reauth,
     ),
     onSuccess: () => {
+      enableStepUp.reset();
       refresh();
       notify({ tone: "success", title: t(value.enabled ? "projects.notifyKeyDisabled" : "projects.notifyKeyEnabled"), description: value.name });
     },
@@ -464,6 +501,12 @@ function KeyRow({ project, value }: { project: Project; value: GatewayKey }) {
     // reason. A second copy in the notification column says less and, on the
     // confirm-gated path, appears above a modal whose Tab trap cannot reach it.
   });
+  const enableKey = (reauth: ReauthValues) => {
+    enableStepUp.begin();
+    mutation.mutate(reauth, {
+      onError: (error) => { enableStepUp.absorb(error); },
+    });
+  };
   const remove = useMutation({
     mutationFn: (reauth: ReauthValues) => api.deleteKey(project.id, value.id, value.revision, reauth),
     onSuccess: () => {
@@ -493,7 +536,9 @@ function KeyRow({ project, value }: { project: Project; value: GatewayKey }) {
           </small>
         </div>
         <div className="row-actions">
-          {value.enabled ? <ConfirmButton className="button ghost" label={t("common.disable")} title={t("projects.keyDisableTitle")} confirmLabel={t("projects.keyDisableConfirm", { name: value.name })} disabled={mutation.isPending} onConfirm={() => mutation.mutateAsync()} /> : <button className="button ghost" disabled={readOnly || mutation.isPending} onClick={() => mutation.mutate()}>{mutation.isPending ? t("common.working") : t("common.enable")}</button>}
+          {value.enabled
+            ? <ConfirmButton className="button ghost" label={t("common.disable")} title={t("projects.keyDisableTitle")} confirmLabel={t("projects.keyDisableConfirm", { name: value.name })} disabled={mutation.isPending} requireStepUp onConfirm={(reauth) => mutation.mutateAsync(reauth)} />
+            : <button className="button ghost" disabled={readOnly || mutation.isPending} onClick={() => enableKey(enableStepUp.values)}>{mutation.isPending ? t("common.working") : t("common.enable")}</button>}
           <ConfirmButton
             label={t("common.delete")}
             confirmLabel={t("projects.keyDeleteConfirm", { name: value.name })}
@@ -505,8 +550,29 @@ function KeyRow({ project, value }: { project: Project; value: GatewayKey }) {
       </div>
       {/* A revocation that silently failed leaves a live credential the operator believes
           is gone, so both key mutations report their errors in place. */}
-      {mutation.isError && <ErrorState error={mutation.error} />}
+      {mutation.isError && !isStepUpPrompt(mutation.error) && !enableStepUp.asked && <ErrorState error={mutation.error} />}
       {remove.isError && !isStepUpPrompt(remove.error) && <ErrorState error={remove.error} />}
+      {enableStepUp.asked && (
+        <Modal
+          title={t("common.enable")}
+          dirty={Boolean(enableStepUp.values.currentPassword)}
+          closeDisabled={mutation.isPending}
+          onClose={() => { enableStepUp.reset(); mutation.reset(); }}
+        >
+          <form onSubmit={(event) => {
+            event.preventDefault();
+            if (mutation.isPending || !enableReauthReady) return;
+            enableKey(enableStepUp.values);
+          }}>
+            <ReauthFields values={enableStepUp.values} onChange={enableStepUp.setValues} description={t("auth.stepUpSecurityControl")} />
+            {mutation.isError && !enableStepUp.probing && <ErrorState error={mutation.error} />}
+            <div className="form-actions">
+              <button type="button" className="button ghost" disabled={mutation.isPending} onClick={() => { enableStepUp.reset(); mutation.reset(); }}>{t("common.cancel")}</button>
+              <button className="button primary" disabled={mutation.isPending || !enableReauthReady}>{mutation.isPending ? t("common.working") : t("common.enable")}</button>
+            </div>
+          </form>
+        </Modal>
+      )}
     </>
   );
 }
@@ -577,6 +643,7 @@ function ProjectForm({ current, onClose }: { current?: Project; onClose: () => v
   // presented as a complete one.
   const targetStateUnknown = availableDeployments.isError;
   const {
+    control,
     register,
     handleSubmit,
     watch,
@@ -622,6 +689,52 @@ function ProjectForm({ current, onClose }: { current?: Project; onClose: () => v
     `${watch("runDefaultTTLHours")} / ${watch("runMaxTTLHours")} h`,
     t("projects.runCapacitySummary", { runs: watch("runMaxActive"), units: watch("runMaxOpenWorkUnits") }),
   ].join(" · ") : t("common.disabled");
+  const tokenGuardOptions = useMemo(() => {
+    const items = policies.data?.items ?? [];
+    const options = items
+      .filter((policy) => policy.enabled)
+      .map((policy) => ({
+        id: policy.id,
+        label: `${policy.name} · ${policy.action === "temporary_block" ? t("policies.temporaryBlock") : policy.action === "alert" ? t("policies.alert") : t("policies.observe")}`,
+      }));
+    const boundID = current?.token_guard_policy_id ?? "";
+    if (boundID && !options.some((item) => item.id === boundID)) {
+      const bound = items.find((policy) => policy.id === boundID);
+      options.unshift({
+        id: boundID,
+        label: bound
+          ? `${bound.name} · ${t("common.disabled")}`
+          : policies.isPending
+            ? `${boundID} · ${t("common.loadingShort")}`
+            : boundID,
+      });
+    }
+    return options;
+  }, [policies.data?.items, policies.isPending, current?.token_guard_policy_id, t]);
+  const redactionOptions = useMemo(() => {
+    const items = redactionPolicies.data?.items ?? [];
+    const options = items
+      .filter((policy) => policy.enabled)
+      .map((policy) => ({
+        id: policy.id,
+        label: `${policy.name} · ${policy.mode === "strict" ? t("redaction.strictBadge") : policy.mode === "bounded_stream" ? t("redaction.boundedBadge") : t("redaction.detectStreamBadge")}`,
+      }));
+    const boundID = current?.redaction_policy_id ?? "";
+    if (boundID && !options.some((item) => item.id === boundID)) {
+      const bound = items.find((policy) => policy.id === boundID);
+      options.unshift({
+        id: boundID,
+        label: bound
+          ? `${bound.name} · ${t("common.disabled")}`
+          : redactionPolicies.isPending
+            ? `${boundID} · ${t("common.loadingShort")}`
+            : boundID,
+      });
+    }
+    return options;
+  }, [redactionPolicies.data?.items, redactionPolicies.isPending, current?.redaction_policy_id, t]);
+  const stepUp = useStepUpPrompt();
+  const { ready: reauthReady } = useReauthReadiness(stepUp.values, Boolean(current) && stepUp.asked);
   const { notify } = useNotify();
   // One key per open form: a retry after a lost response reaches the same
   // record instead of creating a second one, while a deliberate second create
@@ -665,9 +778,11 @@ function ProjectForm({ current, onClose }: { current?: Project; onClose: () => v
       },
       };
       return current
-        ? api.updateProject(current.id, body, `"${current.revision}"`)
+        ? api.updateProject(current.id, body, `"${current.revision}"`, stepUp.values)
         : api.createProject(body, idempotencyKey.current);
     },
+    onMutate: () => { if (current) stepUp.begin(); },
+    onError: (error) => { if (current) stepUp.absorb(error); },
     onSuccess: (_result, value) => {
       queryClient.invalidateQueries({ queryKey: ["projects"] });
       notify({ tone: "success", title: t(current ? "projects.notifyUpdated" : "projects.notifyCreated"), description: value.name });
@@ -682,7 +797,7 @@ function ProjectForm({ current, onClose }: { current?: Project; onClose: () => v
         className="project-form"
         onSubmit={handleSubmit((value) => {
           // Enter inside a field submits natively, bypassing the disabled button.
-          if (mutation.isPending) return;
+          if (mutation.isPending || !reauthReady) return;
           mutation.mutate(value);
         })}
       >
@@ -772,12 +887,35 @@ function ProjectForm({ current, onClose }: { current?: Project; onClose: () => v
         </DisclosureSection>
         <DisclosureSection title={t("projects.securityControls")} summary={[watch("tokenGuardPolicyID") ? policies.data?.items.find((policy) => policy.id === watch("tokenGuardPolicyID"))?.name || watch("tokenGuardPolicyID") : "", watch("redactionPolicyID") ? redactionPolicies.data?.items.find((policy) => policy.id === watch("redactionPolicyID"))?.name || watch("redactionPolicyID") : "", watch("cidrs")].filter(Boolean).join(" · ") || t("projects.noBinding")} invalid={Boolean(errors.cidrs)}>
           <div className="form-grid">
-            <Field label={t("projects.tokenGuardPolicy")}><select {...register("tokenGuardPolicyID")}><option value="">{t("projects.noBinding")}</option>{policies.data?.items.filter((policy) => policy.enabled).map((policy) => <option value={policy.id} key={policy.id}>{policy.name} · {policy.action === "temporary_block" ? t("policies.temporaryBlock") : policy.action === "alert" ? t("policies.alert") : t("policies.observe")}</option>)}</select></Field>
-            <Field label={t("projects.redactionPolicy")}><select {...register("redactionPolicyID")}><option value="">{t("projects.noBinding")}</option>{redactionPolicies.data?.items.filter((policy) => policy.enabled).map((policy) => <option value={policy.id} key={policy.id}>{policy.name} · {policy.mode === "strict" ? t("redaction.strictBadge") : policy.mode === "bounded_stream" ? t("redaction.boundedBadge") : t("redaction.detectStreamBadge")}</option>)}</select></Field>
+            <Controller
+              control={control}
+              name="tokenGuardPolicyID"
+              render={({ field }) => (
+                <Field label={t("projects.tokenGuardPolicy")}>
+                  <select {...field}>
+                    <option value="">{t("projects.noBinding")}</option>
+                    {tokenGuardOptions.map((option) => <option value={option.id} key={option.id}>{option.label}</option>)}
+                  </select>
+                </Field>
+              )}
+            />
+            <Controller
+              control={control}
+              name="redactionPolicyID"
+              render={({ field }) => (
+                <Field label={t("projects.redactionPolicy")}>
+                  <select {...field}>
+                    <option value="">{t("projects.noBinding")}</option>
+                    {redactionOptions.map((option) => <option value={option.id} key={option.id}>{option.label}</option>)}
+                  </select>
+                </Field>
+              )}
+            />
             <Field label={t("projects.allowedCIDR")} hint={t("projects.cidrHint")} error={errors.cidrs?.message}><textarea autoComplete="off" rows={3} placeholder={t("projects.cidrPlaceholder")} {...register("cidrs")} /></Field>
           </div>
         </DisclosureSection>
-        {mutation.isError && <ErrorState error={mutation.error} />}
+        {mutation.isError && !stepUp.probing && <ErrorState error={mutation.error} />}
+        {current && stepUp.asked && <ReauthFields values={stepUp.values} onChange={stepUp.setValues} description={t("auth.stepUpSecurityControl")} />}
         <div className="form-actions sticky-form-actions">
           <div className="form-footer-state">
             <label className="form-footer-enable">
@@ -786,7 +924,7 @@ function ProjectForm({ current, onClose }: { current?: Project; onClose: () => v
             </label>
           </div>
           <button type="button" className="button ghost" disabled={mutation.isPending} onClick={onClose}>{t("common.cancel")}</button>
-          <button className="button primary" disabled={mutation.isPending}>{mutation.isPending ? t("common.working") : current ? t("projects.saveApplied") : t("projects.createSubmit")}</button>
+          <button className="button primary" disabled={mutation.isPending || !reauthReady}>{mutation.isPending ? t("common.working") : current ? t("projects.saveApplied") : t("projects.createSubmit")}</button>
         </div>
       </form>
     </Modal>

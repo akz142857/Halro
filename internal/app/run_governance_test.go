@@ -498,6 +498,7 @@ func TestLegacyAdminUpdatesPreserveRunGovernanceAndGatewayScopes(t *testing.T) {
 		"deferred_responses":          project.DeferredResponses, "max_deferred_queue": project.MaxDeferredQueue,
 		"allowed_cidrs": []string{}, "redaction_policy_id": project.RedactionPolicyID,
 		"token_guard_policy_id": project.TokenGuardPolicyID,
+		"current_password":      stepUpTestPassword,
 	}
 	updated := performAdminMutation(t, runtime, cookie, csrf, http.MethodPut,
 		"/admin/api/v1/projects/"+project.ID, `"`+strconv.FormatUint(project.Revision, 10)+`"`, body)
@@ -551,6 +552,7 @@ func TestAdminCannotDisableRunGovernanceWhileARunIsActive(t *testing.T) {
 		"max_stream_duration_seconds": int64(project.MaxStreamDuration.Seconds()), "deferred_responses": project.DeferredResponses,
 		"max_deferred_queue": project.MaxDeferredQueue, "allowed_cidrs": []string{}, "redaction_policy_id": project.RedactionPolicyID,
 		"token_guard_policy_id": project.TokenGuardPolicyID, "run_governance": domain.RunGovernanceConfig{},
+		"current_password": stepUpTestPassword,
 	}
 	response := performAdminMutation(t, runtime, cookie, csrf, http.MethodPut, "/admin/api/v1/projects/"+project.ID,
 		`"`+strconv.FormatUint(project.Revision, 10)+`"`, body)

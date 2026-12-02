@@ -1025,10 +1025,17 @@ func (m *Manager) reserveAttemptDetailed(
 	if err := m.admitForRun(key, dailyBudgetMicrosUSD, spec.ReservationMicrosUSD, counted, request.WorkUnitID, request.RunID, m.localNow()); err != nil {
 		return Attempt{}, err
 	}
+	admittedHeld := false
 	if counted || request.RunID != "" {
-		// Released on every path out of here, so a reservation that never became
-		// durable does not hold budget headroom for the rest of the period.
-		defer m.releaseAdmittedForRun(key, spec.ReservationMicrosUSD, request.RunID)
+		admittedHeld = true
+		// Released as soon as the reservation is applied locally (or on any
+		// failure before that), so neither a failed write nor HA confirmation
+		// latency holds transient admission headroom or blocks CloseRun.
+		defer func() {
+			if admittedHeld {
+				m.releaseAdmittedForRun(key, spec.ReservationMicrosUSD, request.RunID)
+			}
+		}()
 	}
 	var reservationValue *int64
 	if spec.Mode != ledger.LeaseModeUnknownAllowed {
@@ -1072,11 +1079,27 @@ func (m *Manager) reserveAttemptDetailed(
 		TokenGuardPricingViewDigest: spec.TokenGuardPricingViewDigest,
 	}
 	request.Period.Stamp(&reserved)
-	record, err := m.appendApplyRecord(ctx, reserved)
+	record, receipt, err := m.appendApplyLocal(ctx, reserved)
 	if err != nil {
 		return Attempt{}, err
 	}
+	if admittedHeld {
+		m.releaseAdmittedForRun(key, spec.ReservationMicrosUSD, request.RunID)
+		admittedHeld = false
+	}
 	attempt.ReservationSequence = record.Sequence
+	if err := m.log.WaitConfirmed(ctx, receipt); err != nil {
+		// The reservation is already durable and applied locally, while no
+		// Provider I/O has started. Settle it locally with zero cost so the
+		// project/run balance and pending lease are not leaked until restart.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		settleErr := m.Settle(cleanupCtx, attempt, Settlement{
+			Outcome:      "reservation_unconfirmed",
+			FailurePhase: "accounting",
+		})
+		cancel()
+		return Attempt{}, errors.Join(err, settleErr)
+	}
 	return attempt, nil
 }
 
@@ -1472,17 +1495,31 @@ func (m *Manager) applyFailure() error {
 }
 
 func (m *Manager) appendApplyRecord(ctx context.Context, event ledger.Event) (ledger.Record, error) {
+	record, receipt, err := m.appendApplyLocal(ctx, event)
+	if err != nil {
+		return ledger.Record{}, err
+	}
+	// The local state must observe ReservationCreated/AttemptStarted before the
+	// request waits for a Replica. Waiting inside the Ledger writer would hold
+	// its lock and serialize unrelated appends behind network latency.
+	if err := m.log.WaitConfirmed(ctx, receipt); err != nil {
+		return ledger.Record{}, err
+	}
+	return record, nil
+}
+
+func (m *Manager) appendApplyLocal(ctx context.Context, event ledger.Event) (ledger.Record, ledger.AppendReceipt, error) {
 	// A failed apply is terminal: the state machine advances in sequence order
 	// and can never get past the event it choked on. Appending anyway would
 	// fsync a record that will never be applied, and leave it in the log for
 	// replay to choke on again at the next start — with a longer tail of
 	// unappliable records behind it every time. Refuse before the write.
 	if err := m.applyFailure(); err != nil {
-		return ledger.Record{}, err
+		return ledger.Record{}, ledger.AppendReceipt{}, err
 	}
 	receipt, err := m.log.AppendWithReceipt(ctx, event)
 	if err != nil {
-		return ledger.Record{}, err
+		return ledger.Record{}, ledger.AppendReceipt{}, err
 	}
 	record := ledger.Record{
 		Generation: receipt.Watermark.Generation,
@@ -1497,7 +1534,7 @@ func (m *Manager) appendApplyRecord(ctx context.Context, event ledger.Event) (le
 	if m.applyErr != nil {
 		err := m.applyErr
 		m.applyMu.Unlock()
-		return ledger.Record{}, err
+		return ledger.Record{}, ledger.AppendReceipt{}, err
 	}
 	if err := m.state.Apply(record); err != nil {
 		m.applyErr = fmt.Errorf("apply durable accounting event: %w", err)
@@ -1507,7 +1544,7 @@ func (m *Manager) appendApplyRecord(ctx context.Context, event ledger.Event) (le
 		// ledger's status. Leaving that healthy while this manager can no
 		// longer apply anything would give two answers to one question.
 		m.log.Status().MarkUnavailable()
-		return ledger.Record{}, fmt.Errorf("apply durable accounting event: %w", err)
+		return ledger.Record{}, ledger.AppendReceipt{}, fmt.Errorf("apply durable accounting event: %w", err)
 	}
 	m.observerMu.RLock()
 	observers := slices.Clone(m.observers)
@@ -1520,13 +1557,7 @@ func (m *Manager) appendApplyRecord(ctx context.Context, event ledger.Event) (le
 	if event.CompleteResourceRequest {
 		m.openRequests.release(event.RequestID)
 	}
-	// The local state must observe ReservationCreated/AttemptStarted before the
-	// request waits for a Replica. Waiting inside the Ledger writer would hold
-	// its lock and serialize unrelated appends behind network latency.
-	if err := m.log.WaitConfirmed(ctx, receipt); err != nil {
-		return ledger.Record{}, err
-	}
-	return record, nil
+	return record, receipt, nil
 }
 
 // billedTokens is the split the settlement is priced on. Every tier is

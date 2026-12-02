@@ -40,10 +40,10 @@ func (s *Store) update(fn func(*Tx) error) error {
 
 func (s *Store) updateContext(ctx context.Context, fn func(*Tx) error) error {
 	receipt, requiresConfirmation, err := s.updateAll([]func(*Tx) error{fn})
-	if err != nil || !requiresConfirmation || s.journal == nil {
+	if err != nil || !requiresConfirmation {
 		return err
 	}
-	return s.journal.WaitConfirmed(ctx, receipt)
+	return s.waitJournalConfirmed(ctx, receipt)
 }
 
 // updateAll runs several callbacks in one transaction and one frame. It is the
@@ -53,6 +53,8 @@ func (s *Store) updateAll(callbacks []func(*Tx) error) (metadatajournal.AppendRe
 	if len(callbacks) == 0 {
 		return metadatajournal.AppendReceipt{}, false, nil
 	}
+	s.journalMu.RLock()
+	defer s.journalMu.RUnlock()
 	tx, err := s.db.Begin(true)
 	if err != nil {
 		return metadatajournal.AppendReceipt{}, false, err
@@ -243,8 +245,8 @@ func (s *Store) commitBatch(queued []*batchCall) {
 			}
 		}
 		receipt, requiresConfirmation, err := s.updateAll(callbacks)
-		if err == nil && requiresConfirmation && s.journal != nil {
-			err = s.journal.WaitConfirmed(context.Background(), receipt)
+		if err == nil && requiresConfirmation {
+			err = s.waitJournalConfirmed(context.Background(), receipt)
 		}
 		if err == nil {
 			s.batchTransactions.Add(1)

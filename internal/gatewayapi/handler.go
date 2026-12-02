@@ -1029,7 +1029,9 @@ func (h *Handler) limitBySource(next http.Handler, deny func(http.ResponseWriter
 }
 
 func (h *Handler) GuardOpenAI(next http.Handler) http.Handler {
-	return h.guardKey(next, func(writer http.ResponseWriter, _ *http.Request) {
+	return h.guardKey(next, func(header http.Header) (string, bool) {
+		return bearerToken(header.Get("Authorization"))
+	}, func(writer http.ResponseWriter, _ *http.Request) {
 		writer.Header().Set("WWW-Authenticate", `Bearer realm="halro"`)
 		writeError(writer, http.StatusUnauthorized, "invalid_api_key", "invalid API key", nil)
 	})
@@ -1050,13 +1052,13 @@ func (h *Handler) WithSourceIPOpenAI(next http.Handler) http.Handler {
 // GuardAnthropic is GuardOpenAI for the endpoint that answers in Anthropic's
 // envelope. A caller's SDK has to be able to parse the refusal.
 func (h *Handler) GuardAnthropic(next http.Handler) http.Handler {
-	return h.guardKey(next, func(writer http.ResponseWriter, request *http.Request) {
+	return h.guardKey(next, anthropicGatewayKey, func(writer http.ResponseWriter, request *http.Request) {
 		writeAnthropicError(writer, http.StatusUnauthorized, "authentication_error",
 			"invalid API key", request.Header.Get("X-Request-Id"))
 	})
 }
 
-func (h *Handler) guardKey(next http.Handler, deny http.HandlerFunc) http.Handler {
+func (h *Handler) guardKey(next http.Handler, extractKey func(http.Header) (string, bool), deny http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if h.authorizeKey == nil {
 			next.ServeHTTP(writer, request)
@@ -1066,7 +1068,7 @@ func (h *Handler) guardKey(next http.Handler, deny http.HandlerFunc) http.Handle
 		// missing one falls through so the endpoint keeps ownership of that
 		// response, and anything this guard cannot settle is left to the
 		// authoritative check behind it.
-		key, present := anthropicGatewayKey(request.Header)
+		key, present := extractKey(request.Header)
 		if !present {
 			next.ServeHTTP(writer, request)
 			return

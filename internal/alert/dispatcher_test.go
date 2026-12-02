@@ -1,6 +1,7 @@
 package alert
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -353,5 +354,91 @@ func TestCloseInterruptsRetryBackoff(t *testing.T) {
 	}
 	if delivered := attempts.Load(); delivered != 1 {
 		t.Fatalf("the backoff was not cut short: attempts=%d", delivered)
+	}
+}
+
+func TestCloseContextCancelsBlackholedQueuePromptly(t *testing.T) {
+	started := make(chan struct{}, 2)
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-request.Context().Done()
+		return nil, request.Context().Err()
+	})}
+	endpointURL, _ := url.Parse("https://hooks.example/blackhole")
+	endpoint, err := NewEndpoint("webhook_blackhole", endpointURL, "", nil, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispatcher, err := New(Config{
+		QueueCapacity: 32, Workers: 2, Timeout: 10 * time.Second, MaxAttempts: 3,
+		BaseDelay: time.Second, MaxDelay: 2 * time.Second, DedupCooldown: time.Minute,
+	}, []Endpoint{endpoint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispatcher.Start()
+	for index := range 32 {
+		if !dispatcher.Submit(Event{ID: fmt.Sprintf("evt_%d", index), Type: "test", Timestamp: time.Now()}) {
+			t.Fatalf("failed to submit event %d", index)
+		}
+	}
+	<-started
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	begin := time.Now()
+	dispatcher.CloseContext(ctx)
+	if elapsed := time.Since(begin); elapsed > time.Second {
+		t.Fatalf("CloseContext blocked for %v on blackholed webhook", elapsed)
+	}
+}
+
+func TestRetiredEndpointCloseDoesNotRaceInFlightDeliverySecret(t *testing.T) {
+	inFlight := make(chan struct{}, 1)
+	release := make(chan struct{})
+	seenSecret := make(chan string, 1)
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		select {
+		case inFlight <- struct{}{}:
+		default:
+		}
+		<-release
+		seenSecret <- request.Header.Get("Authorization")
+		return &http.Response{
+			StatusCode: http.StatusNoContent,
+			Body:       io.NopCloser(strings.NewReader("")),
+			Header:     make(http.Header),
+			Request:    request,
+		}, nil
+	})}
+	endpointURL, _ := url.Parse("https://hooks.example/secret-race")
+	endpoint, err := NewEndpoint("webhook_secret", endpointURL, "Authorization", []byte("top-secret-token"), client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispatcher, err := New(Config{
+		QueueCapacity: 4, Workers: 1, Timeout: 2 * time.Second, MaxAttempts: 2,
+		BaseDelay: time.Millisecond, MaxDelay: 2 * time.Millisecond, DedupCooldown: time.Minute,
+	}, []Endpoint{endpoint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dispatcher.Start()
+	if !dispatcher.Submit(Event{ID: "evt_secret", Type: "test", Timestamp: time.Now()}) {
+		t.Fatal("event was not queued")
+	}
+	<-inFlight
+	// Immediately retire and clear the old endpoint while delivery is active.
+	retired := dispatcher.ReplaceEndpoints(nil)
+	for index := range retired {
+		retired[index].Close()
+	}
+	close(release)
+	dispatcher.Close()
+	if got := <-seenSecret; got != "top-secret-token" {
+		t.Fatalf("in-flight delivery observed corrupted secret %q", got)
 	}
 }

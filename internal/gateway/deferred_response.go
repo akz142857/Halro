@@ -401,7 +401,22 @@ func (s *Service) SubmitDeferredResponse(
 	if err != nil {
 		return openaiapi.Response{}, gatewayError("invalid_request_error", "request cannot be represented safely", 400, err)
 	}
-	target, err := s.pinDeferredTarget(targets, canonical)
+	inputTokens := estimateGenerateInputTokens(canonical.EstimatedInputBytes(), canonical)
+	if principal.Project.MaxInputTokens > 0 && inputTokens > principal.Project.MaxInputTokens {
+		return openaiapi.Response{}, gatewayError("token_limit_exceeded", "estimated input tokens exceed the project limit", 400, nil)
+	}
+	outputTokens, err := requestedOutputTokens(canonical, principal.Project.MaxOutputTokens)
+	if err != nil {
+		return openaiapi.Response{}, err
+	}
+	totalTokens, err := addTokens(inputTokens, outputTokens)
+	if err != nil {
+		return openaiapi.Response{}, gatewayError("token_limit_exceeded", "requested token count is too large", 400, err)
+	}
+	if principal.Project.TPM > 0 && totalTokens > principal.Project.TPM {
+		return openaiapi.Response{}, gatewayError("token_limit_exceeded", "estimated request tokens exceed the project TPM ceiling", 400, nil)
+	}
+	target, err := s.pinDeferredTarget(targets, canonical, inputTokens, outputTokens)
 	if err != nil {
 		return openaiapi.Response{}, err
 	}
@@ -467,7 +482,11 @@ func (s *Service) SubmitDeferredResponse(
 // the same filters the synchronous path applies. Choosing here rather than at
 // execution is what makes the pin meaningful: a request is accepted only if a
 // route could serve it at the moment the caller asked.
-func (s *Service) pinDeferredTarget(targets []provider.Target, canonical semantic.GenerateRequest) (provider.Target, error) {
+func (s *Service) pinDeferredTarget(
+	targets []provider.Target,
+	canonical semantic.GenerateRequest,
+	inputTokens, outputTokens int64,
+) (provider.Target, error) {
 	candidates := targets
 	targets = filterSemanticCapabilities(targets, canonical.Requirements)
 	targets = filterGenerateProfileCompatibility(targets, canonical)
@@ -478,6 +497,10 @@ func (s *Service) pinDeferredTarget(targets []provider.Target, canonical semanti
 			"model route does not support the requested chat capabilities",
 			unservableReasons(candidates, canonical, provider.OperationChat),
 		)
+	}
+	targets = filterTokenCapabilities(targets, inputTokens, outputTokens)
+	if len(targets) == 0 {
+		return provider.Target{}, gatewayError("token_limit_exceeded", "request exceeds the model deployment token limits", 400, nil)
 	}
 	return targets[0], nil
 }

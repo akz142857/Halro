@@ -166,10 +166,25 @@ func (g *Gate) dropLocked(scope Scope) {
 	}
 }
 
+// lockForMutation acquires g.mu and records the pending-write watermark so
+// unlockAndFlushIfQueued only acquires g.persist.mu when this call actually
+// queued a durable suspension change. Non-mutating hot-path calls (Filter,
+// Admit, ObserveSuccess, Blocked) never contend on g.persist.mu or double-lock
+// g.mu when nothing changed.
+func (g *Gate) lockForMutation() int {
+	g.mu.Lock()
+	return len(g.pending)
+}
+
+func (g *Gate) unlockAndFlushIfQueued(before int) {
+	shouldFlush := len(g.pending) > before
+	g.mu.Unlock()
+	if shouldFlush {
+		g.flush()
+	}
+}
+
 // flush performs the queued writes with the admission mutex released.
-//
-// Called through a deferred call registered before the one that unlocks, so it
-// runs after it, holding no lock of its own on entry.
 func (g *Gate) flush() {
 	g.persist.mu.Lock()
 	defer g.persist.mu.Unlock()
@@ -257,9 +272,7 @@ func (g *Gate) ClearDurable(scope Scope, remove func() error) error {
 // gate would have nothing to end it with, so it would be a suspension only a
 // human could clear, created by a version change nobody was told about.
 func (g *Gate) Restore(suspensions []domain.RouteSuspension) {
-	defer g.flush()
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	defer g.unlockAndFlushIfQueued(g.lockForMutation())
 	for _, stored := range suspensions {
 		scope := Scope{Kind: ScopeKind(stored.ScopeKind), Key: stored.ScopeKey}
 		policy, known := g.policies[provider.FailureReason(stored.Reason)]

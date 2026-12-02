@@ -21,6 +21,7 @@ import (
 	"github.com/akz142857/Halro/internal/idempotency"
 	"github.com/akz142857/Halro/internal/openaiapi"
 	"github.com/akz142857/Halro/internal/provider"
+	"github.com/akz142857/Halro/internal/redaction"
 )
 
 type InferenceResourcesResourceStore interface {
@@ -649,7 +650,33 @@ func (s *Service) downloadUpstreamFile(ctx context.Context, principal auth.AuthR
 	if err != nil {
 		return provider.FileContent{}, err
 	}
+	redacted, redactErr := s.redactOutboundFileContent(principal.Project.RedactionPolicyID, content.Data)
+	if redactErr != nil {
+		if errors.Is(redactErr, redaction.ErrPolicyUnavailable) {
+			return provider.FileContent{}, gatewayError("redaction_policy_unavailable", "redaction policy is unavailable", 503, redactErr)
+		}
+		return provider.FileContent{}, gatewayError("sensitive_data_detected", "file content contains material this project may not receive", 502, redactErr)
+	}
+	content.Data = redacted
 	return content, nil
+}
+
+func (s *Service) redactOutboundFileContent(policyID string, data []byte) ([]byte, error) {
+	if len(data) == 0 || s.redactor == nil {
+		return data, nil
+	}
+	redacted, err := s.redactBatchResults(policyID, data)
+	if err == nil {
+		return redacted, nil
+	}
+	if errors.Is(err, redaction.ErrPolicyRejected) || errors.Is(err, redaction.ErrPolicyUnavailable) {
+		return nil, err
+	}
+	text, textErr := s.redactor.ProcessText(policyID, "outbound", string(data))
+	if textErr != nil {
+		return nil, textErr
+	}
+	return []byte(text), nil
 }
 
 func (s *Service) redactFileObject(policyID string, result *provider.FileObject) error {

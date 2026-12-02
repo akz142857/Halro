@@ -485,7 +485,7 @@ describe("projects page", () => {
       allowed_cidrs: ["10.0.0.0/8"],
       redaction_policy_id: "rp_1",
       token_guard_policy_id: "tgp_1",
-    }, '"1"'));
+    }, '"1"', { currentPassword: "", totpCode: "" }));
   });
 
   // A project that had deferred responses turned on must still have them turned
@@ -517,6 +517,7 @@ describe("projects page", () => {
       "prj_1",
       expect.objectContaining({ deferred_responses: true, max_deferred_queue: 250 }),
       '"1"',
+      { currentPassword: "", totpCode: "" },
     ));
   });
 
@@ -964,5 +965,136 @@ describe("projects page", () => {
     expect(block.open).toBe(true);
     expect(within(block).getByText("词元防护策略")).toBeVisible();
     expect(within(block).getByRole("button", { name: "重置词元防护状态" })).toBeVisible();
+  });
+
+  // Regression for 261202-F-04: editing a project asks for step-up credentials
+  // on demand when the server responds 401 recent_reauth_required, then retries
+  // with the supplied password.
+  it("prompts for step-up re-authentication when saving a project edit requires it", async () => {
+    const current = project({ name: "Inference", allowed_models: ["chat"] });
+    vi.mocked(api.projectsPage).mockResolvedValue({ items: [current], next_cursor: "" } as never);
+    vi.mocked(api.routes).mockResolvedValue({ next_cursor: "", items: [
+      { id: "rt_1", public_model: "chat", deployment_id: "dep_1", enabled: true, revision: 1 },
+    ] } as never);
+    vi.mocked(api.deployments).mockResolvedValue({ next_cursor: "", items: [deployment("dep_1")] } as never);
+    const update = vi.spyOn(api, "updateProject")
+      .mockRejectedValueOnce(new ApiError(401, "recent re-authentication required", "recent_reauth_required"))
+      .mockResolvedValueOnce({ ...current, name: "Inference Renamed" } as never);
+
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "编辑项目" }));
+    fireEvent.change(screen.getByLabelText("名称"), { target: { value: "Inference Renamed" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存并应用" }));
+
+    const passwordInput = await screen.findByLabelText(/当前密码/);
+    expect(passwordInput).toBeVisible();
+    fireEvent.change(passwordInput, { target: { value: "correct horse battery staple" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存并应用" }));
+
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    expect(update).toHaveBeenLastCalledWith(
+      "prj_1",
+      expect.objectContaining({ name: "Inference Renamed" }),
+      '"1"',
+      { currentPassword: "correct horse battery staple", totpCode: "" },
+    );
+  });
+
+  // Regression for 261202-F-14: opening Edit Project on a cold cache while
+  // Token Guard and Redaction policy queries are still pending — and tabbing or
+  // blurring through those selects to edit Allowed CIDRs — must never silently
+  // clear live bound policies.
+  it("preserves live bound policies across cold-cache async load and blur", async () => {
+    const current = project({
+      allowed_models: ["chat"],
+      token_guard_policy_id: "tgp_1",
+      redaction_policy_id: "rp_1",
+    });
+    vi.mocked(api.projectsPage).mockResolvedValue({ items: [current], next_cursor: "" } as never);
+    vi.mocked(api.routes).mockResolvedValue({ next_cursor: "", items: [
+      { id: "rt_1", public_model: "chat", deployment_id: "dep_1", enabled: true, revision: 1 },
+    ] } as never);
+    vi.mocked(api.deployments).mockResolvedValue({ next_cursor: "", items: [deployment("dep_1")] } as never);
+
+    let resolveGuard!: (value: unknown) => void;
+    let resolveRedaction!: (value: unknown) => void;
+    vi.mocked(api.tokenGuardPolicies).mockImplementation(() => new Promise((resolve) => { resolveGuard = resolve; }) as never);
+    vi.mocked(api.redactionPolicies).mockImplementation(() => new Promise((resolve) => { resolveRedaction = resolve; }) as never);
+    const update = vi.spyOn(api, "updateProject").mockResolvedValue(current as never);
+
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "编辑项目" }));
+
+    const dialog = screen.getByRole("dialog");
+    const guardSelect = within(dialog).getByLabelText("词元防护策略") as HTMLSelectElement;
+    const redactionSelect = within(dialog).getByLabelText("脱敏策略") as HTMLSelectElement;
+
+    // Even before queries resolve, controlled selects retain the bound IDs.
+    expect(guardSelect.value).toBe("tgp_1");
+    expect(redactionSelect.value).toBe("rp_1");
+
+    // Simulate keyboard Tab-through (focus + blur) before queries settle.
+    fireEvent.focus(guardSelect);
+    fireEvent.blur(guardSelect);
+    fireEvent.focus(redactionSelect);
+    fireEvent.blur(redactionSelect);
+
+    // Resolve policy lists after blur.
+    await act(async () => {
+      resolveGuard({ items: [tokenGuardPolicy], next_cursor: "" });
+      resolveRedaction({ items: [redactionPolicy], next_cursor: "" });
+    });
+    expect(guardSelect.value).toBe("tgp_1");
+    expect(redactionSelect.value).toBe("rp_1");
+
+    fireEvent.change(within(dialog).getByLabelText(/允许的 CIDR/), { target: { value: "10.0.0.0/8" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存并应用" }));
+
+    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    expect(update.mock.calls[0][1]).toMatchObject({
+      token_guard_policy_id: "tgp_1",
+      redaction_policy_id: "rp_1",
+      allowed_cidrs: ["10.0.0.0/8"],
+    });
+  });
+
+  // Regression for 261202-F-14: a bound policy that has been disabled must remain
+  // visible and selected in the Edit Project form (labeled disabled) rather than
+  // silently dropping to "No binding".
+  it("retains a disabled bound policy as a visible selected option", async () => {
+    const current = project({
+      allowed_models: ["chat"],
+      token_guard_policy_id: "tgp_disabled",
+      redaction_policy_id: "rp_disabled",
+    });
+    vi.mocked(api.projectsPage).mockResolvedValue({ items: [current], next_cursor: "" } as never);
+    vi.mocked(api.routes).mockResolvedValue({ next_cursor: "", items: [
+      { id: "rt_1", public_model: "chat", deployment_id: "dep_1", enabled: true, revision: 1 },
+    ] } as never);
+    vi.mocked(api.deployments).mockResolvedValue({ next_cursor: "", items: [deployment("dep_1")] } as never);
+    vi.mocked(api.tokenGuardPolicies).mockResolvedValue({
+      items: [{ ...tokenGuardPolicy, id: "tgp_disabled", name: "Legacy Guard", enabled: false }],
+      next_cursor: "",
+    } as never);
+    vi.mocked(api.redactionPolicies).mockResolvedValue({
+      items: [{ ...redactionPolicy, id: "rp_disabled", name: "Legacy DLP", enabled: false }],
+      next_cursor: "",
+    } as never);
+
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "编辑项目" }));
+
+    const dialog = screen.getByRole("dialog");
+    const guardSelect = within(dialog).getByLabelText("词元防护策略") as HTMLSelectElement;
+    const redactionSelect = within(dialog).getByLabelText("脱敏策略") as HTMLSelectElement;
+
+    await waitFor(() => {
+      expect(guardSelect.value).toBe("tgp_disabled");
+      expect(guardSelect.selectedOptions[0]?.textContent).toContain("Legacy Guard");
+      expect(guardSelect.selectedOptions[0]?.textContent).toContain("已禁用");
+      expect(redactionSelect.value).toBe("rp_disabled");
+      expect(redactionSelect.selectedOptions[0]?.textContent).toContain("Legacy DLP");
+      expect(redactionSelect.selectedOptions[0]?.textContent).toContain("已禁用");
+    });
   });
 });

@@ -27,6 +27,11 @@ const metadataJournalTrimThresholdBytes = int64(16) << 20
 // bbolt already holds everything the applied frames described, so the applied
 // sequence is the cut.
 func (r *Runtime) trimMetadataJournal() {
+	if r.replication != nil {
+		// HA trim requires a slowest-eligible-member catch-up floor (§11.2);
+		// fail closed rather than trimming frames a lagging Replica still needs.
+		return
+	}
 	state, err := r.store.MetadataJournalState()
 	if err != nil {
 		r.logger.Warn("metadata journal state unreadable", "error", err)

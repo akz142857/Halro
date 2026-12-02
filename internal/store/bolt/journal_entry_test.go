@@ -3,10 +3,12 @@ package bolt
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -807,5 +809,116 @@ func TestTheJournalIsRefusedWithoutAnAttach(t *testing.T) {
 		ObservedAt: time.Now().UTC(), Indefinite: true,
 	}); err != nil {
 		t.Fatalf("a node-derived write needed a journal: %v", err)
+	}
+}
+
+func TestTrimPreservesReplicationHooksAndFailureSafety(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metadata.db")
+	store := openJournalledStore(t, path)
+	var afterDurableCalls atomic.Int64
+	var waitConfirmedCalls atomic.Int64
+	if err := store.SetMetadataJournalAfterDurable(
+		func(metadatajournal.DurableBatch) (uint64, error) {
+			return uint64(afterDurableCalls.Add(1)), nil
+		},
+		func(context.Context, uint64) error {
+			waitConfirmedCalls.Add(1)
+			return nil
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	prj, err := store.PutProject(context.Background(), domain.Project{
+		ID: "prj_ha", Name: "ha", Enabled: true,
+	}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PutProject(context.Background(), domain.Project{
+		ID: "prj_ha_2", Name: "ha2", Enabled: true,
+	}, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PutProject(context.Background(), domain.Project{
+		ID: "prj_ha_3", Name: "ha3", Enabled: true,
+	}, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	applied := appliedSequence(t, store)
+	if _, err := store.TrimMetadataJournal(applied - 1); err != nil {
+		t.Fatalf("first trim failed: %v", err)
+	}
+	// A failing trim (regressing below TrimmedThrough > 0) must NOT leave the
+	// journal closed or nil.
+	if _, err := store.TrimMetadataJournal(applied - 2); err == nil {
+		t.Fatal("expected regressive trim to fail")
+	}
+	beforeDurable := afterDurableCalls.Load()
+	beforeWait := waitConfirmedCalls.Load()
+	// Authority-withdrawing update (disabling an existing project) must still
+	// invoke BOTH afterDurable and waitConfirmed after the trim + failed trim.
+	prj.Enabled = false
+	if _, err := store.PutProject(context.Background(), prj, prj.Revision, nil); err != nil {
+		t.Fatalf("write after trim failed: %v", err)
+	}
+	if afterDurableCalls.Load() != beforeDurable+1 {
+		t.Fatalf("afterDurable calls after trim: got %d, want %d", afterDurableCalls.Load(), beforeDurable+1)
+	}
+	if waitConfirmedCalls.Load() != beforeWait+1 {
+		t.Fatalf("waitConfirmed calls after trim: got %d, want %d", waitConfirmedCalls.Load(), beforeWait+1)
+	}
+}
+
+func TestTrimConcurrentWithWritesHasNoRace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metadata.db")
+	store := openJournalledStore(t, path)
+	for index := range 10 {
+		if _, err := store.PutProject(context.Background(), domain.Project{
+			ID: fmt.Sprintf("prj_seed_%d", index), Name: "seed", Enabled: true,
+		}, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+	stop := make(chan struct{})
+	for worker := range 4 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := store.PutProject(context.Background(), domain.Project{
+					ID: fmt.Sprintf("prj_w%d_%d", worker, i), Name: "w", Enabled: true,
+				}, 0, nil); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}(worker)
+	}
+	for range 3 {
+		state, err := store.MetadataJournalState()
+		if err != nil {
+			errCh <- err
+			break
+		}
+		if state.Applied > state.TrimmedThrough {
+			if _, err := store.TrimMetadataJournal(state.Applied); err != nil {
+				errCh <- err
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(stop)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent trim/write failed: %v", err)
 	}
 }

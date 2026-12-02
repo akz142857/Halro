@@ -1351,6 +1351,12 @@ func (r *Runtime) credentialFromInput(
 		if current == nil {
 			return domain.Credential{}, errors.New("provider secret is required")
 		}
+		// Never silently re-bind a write-only credential to a different
+		// endpoint or provider audience without the operator re-entering the
+		// secret (matching prepareAlertWebhook's audience-binding invariant).
+		if audience != current.Audience || input.Type != current.Type {
+			return domain.Credential{}, errors.New("changing the credential endpoint requires the secret to be entered again")
+		}
 		plaintext, err = r.vault.DecryptCredential(
 			current.ID, string(current.Type), current.Audience, current.Ciphertext,
 		)

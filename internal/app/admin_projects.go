@@ -108,9 +108,18 @@ func (r *Runtime) updateAdminProject(writer http.ResponseWriter, request *http.R
 	if !ok {
 		return
 	}
-	var input projectInput
+	var input struct {
+		projectInput
+		stepUpMaterial
+	}
 	if err := decodeAdminJSON(request, &input); err != nil {
 		adminBadRequestCode(writer, "invalid_request", "invalid request")
+		return
+	}
+	// Editing a Project can raise budgets/RPM/TPM to unlimited, detach DLP or
+	// Token Guard policies, wipe AllowedCIDRs, or widen AllowedModels — the
+	// same security-boundary change as editing those policies directly.
+	if !r.requireStepUpMaterial(writer, request, input.stepUpMaterial) {
 		return
 	}
 	// validateProjectReferences reads routes, so the topology coordinator is held
@@ -351,6 +360,15 @@ func (r *Runtime) updateAdminProjectKey(writer http.ResponseWriter, request *htt
 	var input gatewayKeyInput
 	if err := decodeAdminJSON(request, &input); err != nil || strings.TrimSpace(input.Name) == "" {
 		adminBadRequestCode(writer, "invalid_request", "invalid request")
+		return
+	}
+	// Updating a Gateway Key can re-enable a disabled key, extend its expiry,
+	// or escalate its scopes (e.g. adding run:manage / inference), so it carries
+	// the same step-up boundary as minting or deleting a key.
+	if !r.requireStepUpMaterial(writer, request, stepUpMaterial{
+		CurrentPassword: input.CurrentPassword,
+		TOTPCode:        input.TOTPCode,
+	}) {
 		return
 	}
 	r.adminProjectMu.Lock()

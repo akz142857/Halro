@@ -48,12 +48,25 @@ func NewEndpoint(id string, endpointURL *url.URL, headerName string, secret []by
 	}, nil
 }
 
-func (e *Endpoint) Close() {
+func (e Endpoint) clone() Endpoint {
+	copied := e
+	copied.secret = bytes.Clone(e.secret)
+	return copied
+}
+
+func (e *Endpoint) clearSecret() {
 	if e == nil {
 		return
 	}
 	clear(e.secret)
 	e.secret = nil
+}
+
+func (e *Endpoint) Close() {
+	if e == nil {
+		return
+	}
+	e.clearSecret()
 	e.client.CloseIdleConnections()
 }
 
@@ -86,7 +99,9 @@ type Dispatcher struct {
 	// shutdown is closed by Close before it waits for workers, so a delivery
 	// sitting in its retry backoff gives up instead of holding shutdown for the
 	// rest of its budget.
-	shutdown chan struct{}
+	shutdown       chan struct{}
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
 	// deliverySlots is the fan-out bound; a token is held for the whole of one
 	// endpoint delivery, retries included.
 	deliverySlots chan struct{}
@@ -171,8 +186,8 @@ func (d *Dispatcher) TestEndpoint(id string, event Event) (DeliveryResult, error
 	var selected *Endpoint
 	for index := range d.endpoints {
 		if d.endpoints[index].ID == id {
-			copy := d.endpoints[index]
-			selected = &copy
+			copied := d.endpoints[index].clone()
+			selected = &copied
 			break
 		}
 	}
@@ -181,7 +196,8 @@ func (d *Dispatcher) TestEndpoint(id string, event Event) (DeliveryResult, error
 		return DeliveryResult{Outcome: "failure", Reason: "endpoint_inactive"},
 			errors.New("alert endpoint is not active")
 	}
-	result := d.deliver(event, selected)
+	defer selected.clearSecret()
+	result := d.deliver(context.Background(), event, selected)
 	d.recordDeliveryState(result)
 	d.notify(result)
 	if result.Outcome != "success" {
@@ -199,13 +215,16 @@ func New(config Config, endpoints []Endpoint) (*Dispatcher, error) {
 	if config.MaxConcurrentDeliveries < 1 {
 		config.MaxConcurrentDeliveries = defaultMaxConcurrentDeliveries
 	}
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	return &Dispatcher{
 		config: config, endpoints: endpoints,
-		queue:         make(chan Event, config.QueueCapacity),
-		shutdown:      make(chan struct{}),
-		deliverySlots: make(chan struct{}, config.MaxConcurrentDeliveries),
-		lastSent:      make(map[string]time.Time),
-		unhealthy:     make(map[string]bool),
+		queue:          make(chan Event, config.QueueCapacity),
+		shutdown:       make(chan struct{}),
+		shutdownCtx:    shutdownCtx,
+		shutdownCancel: shutdownCancel,
+		deliverySlots:  make(chan struct{}, config.MaxConcurrentDeliveries),
+		lastSent:       make(map[string]time.Time),
+		unhealthy:      make(map[string]bool),
 	}, nil
 }
 
@@ -259,12 +278,32 @@ func (d *Dispatcher) SubmitWithResult(event Event) SubmissionResult {
 }
 
 func (d *Dispatcher) Close() {
+	// Allow one in-flight attempt timeout to settle naturally (avoiding a tie
+	// with attempt 0's own d.config.Timeout), while still bounding shutdown on
+	// a backed-up blackholed queue to ~1 attempt instead of the full queue.
+	ctx, cancel := context.WithTimeout(context.Background(), d.config.Timeout+50*time.Millisecond)
+	defer cancel()
+	d.CloseContext(ctx)
+}
+
+// CloseContext stops accepting alerts, interrupts retry backoffs immediately,
+// and bounds in-flight and queued draining to ctx so a blackholed webhook
+// cannot stall process shutdown past its drain budget.
+func (d *Dispatcher) CloseContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	d.closeOnce.Do(func() {
 		d.submitMu.Lock()
 		d.closed = true
 		close(d.queue)
 		d.submitMu.Unlock()
 		close(d.shutdown)
+		stopWatch := context.AfterFunc(ctx, d.shutdownCancel)
+		defer func() {
+			stopWatch()
+			d.shutdownCancel()
+		}()
 		d.wait.Wait()
 		d.endpointsMu.Lock()
 		endpoints := d.endpoints
@@ -357,22 +396,40 @@ func (d *Dispatcher) recordDeliveryState(result DeliveryResult) {
 func (d *Dispatcher) worker() {
 	defer d.wait.Done()
 	for event := range d.queue {
+		if d.shutdownCtx.Err() != nil {
+			return
+		}
 		d.endpointsMu.RLock()
-		endpoints := append([]Endpoint(nil), d.endpoints...)
+		endpoints := make([]Endpoint, len(d.endpoints))
+		for index := range d.endpoints {
+			endpoints[index] = d.endpoints[index].clone()
+		}
 		d.endpointsMu.RUnlock()
 		// Fan out rather than looping: delivered serially, one endpoint that stalls until
 		// its retry budget expires holds up every healthy endpoint behind it and blocks
 		// this worker from draining the queue, so real alerts get dropped on overflow.
 		var fanOut sync.WaitGroup
+		aborted := false
 		for index := range endpoints {
-			fanOut.Add(1)
 			// Acquired before the goroutine starts, so a saturated dispatcher
 			// makes this worker wait rather than pile up goroutines that will.
-			d.deliverySlots <- struct{}{}
-			go func(endpoint *Endpoint) {
+			select {
+			case d.deliverySlots <- struct{}{}:
+			case <-d.shutdownCtx.Done():
+				for rest := index; rest < len(endpoints); rest++ {
+					endpoints[rest].clearSecret()
+				}
+				aborted = true
+			}
+			if aborted {
+				break
+			}
+			fanOut.Add(1)
+			go func(endpoint Endpoint) {
 				defer fanOut.Done()
 				defer func() { <-d.deliverySlots }()
-				result := d.deliver(event, endpoint)
+				defer endpoint.clearSecret()
+				result := d.deliver(d.shutdownCtx, event, &endpoint)
 				d.recordDeliveryState(result)
 				if result.Outcome == "success" {
 					d.delivered.Add(1)
@@ -380,13 +437,16 @@ func (d *Dispatcher) worker() {
 					d.failed.Add(1)
 				}
 				d.notify(result)
-			}(&endpoints[index])
+			}(endpoints[index])
 		}
 		fanOut.Wait()
+		if aborted {
+			return
+		}
 	}
 }
 
-func (d *Dispatcher) deliver(event Event, endpoint *Endpoint) DeliveryResult {
+func (d *Dispatcher) deliver(parentCtx context.Context, event Event, endpoint *Endpoint) DeliveryResult {
 	result := DeliveryResult{
 		EventID: event.ID, EventType: event.Type, ProjectID: event.ProjectID,
 		EndpointID: endpoint.ID, Outcome: "failure", Reason: "retry_exhausted",
@@ -399,8 +459,14 @@ func (d *Dispatcher) deliver(event Event, endpoint *Endpoint) DeliveryResult {
 	}
 	started := time.Now()
 	for attempt := 0; attempt < d.config.MaxAttempts; attempt++ {
+		if parentCtx.Err() != nil {
+			result.Reason = "retry_interrupted"
+			result.OccurredAt = time.Now().UTC()
+			result.LatencyMillis = time.Since(started).Milliseconds()
+			return result
+		}
 		result.Attempts = attempt + 1
-		ctx, cancel := context.WithTimeout(context.Background(), d.config.Timeout)
+		ctx, cancel := context.WithTimeout(parentCtx, d.config.Timeout)
 		request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.URL.String(), bytes.NewReader(payload))
 		if err == nil {
 			request.Header.Set("Content-Type", "application/json")
@@ -414,6 +480,9 @@ func (d *Dispatcher) deliver(event Event, endpoint *Endpoint) DeliveryResult {
 				// Separated from retry_exhausted so an unreachable host reads differently
 				// from an endpoint that answered and kept failing.
 				result.Reason = "transport_error"
+				if parentCtx.Err() != nil {
+					result.Reason = "retry_interrupted"
+				}
 			}
 			if response != nil {
 				body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
@@ -441,6 +510,12 @@ func (d *Dispatcher) deliver(event Event, endpoint *Endpoint) DeliveryResult {
 			}
 		}
 		cancel()
+		if parentCtx.Err() != nil {
+			result.Reason = "retry_interrupted"
+			result.OccurredAt = time.Now().UTC()
+			result.LatencyMillis = time.Since(started).Milliseconds()
+			return result
+		}
 		if attempt+1 < d.config.MaxAttempts && !d.sleepJitter(d.config.BaseDelay, d.config.MaxDelay, attempt) {
 			result.Reason = "retry_interrupted"
 			result.OccurredAt = time.Now().UTC()

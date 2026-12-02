@@ -678,3 +678,71 @@ func TestALateShortHintKeepsALongSuspensionsRow(t *testing.T) {
 		t.Fatalf("restart at t0+7m admitted a suspension the upstream asked to last 10m: %v", err)
 	}
 }
+
+type blockingSuspensionStore struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingSuspensionStore) PutRouteSuspension(_ context.Context, _ domain.RouteSuspension) error {
+	select {
+	case s.started <- struct{}{}:
+	default:
+	}
+	<-s.release
+	return nil
+}
+
+func (s *blockingSuspensionStore) DeleteRouteSuspension(_ context.Context, _, _ string) error {
+	return nil
+}
+
+func TestHotPathDoesNotBlockBehindSlowPersistence(t *testing.T) {
+	store := &blockingSuspensionStore{
+		started: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	gate := gateWithStore(store)
+	bad := targetOn("route_bad", "dep_bad", "cred_bad", "model-bad", "provider_bad", 1)
+	healthy := targetOn("route_ok", "dep_ok", "cred_ok", "model-ok", "provider_ok", 1)
+
+	donePersist := make(chan struct{})
+	go func() {
+		defer close(donePersist)
+		gate.Observe(bad, Observation{Reason: provider.FailureReasonInvalidCredential, Status: 401}, base)
+	}()
+	<-store.started
+
+	doneHotPath := make(chan error, 1)
+	go func() {
+		admitted, _ := gate.FilterWithRefusals([]provider.Target{healthy}, base)
+		if len(admitted) != 1 {
+			doneHotPath <- errors.New("healthy target was not admitted by FilterWithRefusals")
+			return
+		}
+		if _, blocked := gate.Blocked(healthy, base); blocked {
+			doneHotPath <- errors.New("healthy target reported blocked")
+			return
+		}
+		lease, err := gate.Admit(healthy, base)
+		if err != nil {
+			doneHotPath <- err
+			return
+		}
+		lease.Done(nil, base)
+		doneHotPath <- nil
+	}()
+
+	select {
+	case err := <-doneHotPath:
+		if err != nil {
+			close(store.release)
+			t.Fatal(err)
+		}
+	case <-time.After(250 * time.Millisecond):
+		close(store.release)
+		t.Fatal("hot-path Filter/Blocked/Admit/ObserveSuccess blocked behind slow suspension persistence")
+	}
+	close(store.release)
+	<-donePersist
+}

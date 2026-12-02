@@ -170,6 +170,7 @@ type inferenceResourcesAdapter struct {
 	getFileErr    error
 	deleteErr     error
 	file          provider.FileObject
+	fileContent   provider.FileContent
 	batch         provider.BatchObject
 	transcript    provider.TranscriptionResult
 	transcribeErr error
@@ -215,7 +216,7 @@ func (a *inferenceResourcesAdapter) GetFile(context.Context, string, string) (pr
 	return a.file, a.getFileErr
 }
 func (a *inferenceResourcesAdapter) DownloadFile(context.Context, string, string) (provider.FileContent, error) {
-	return provider.FileContent{}, nil
+	return a.fileContent, nil
 }
 func (a *inferenceResourcesAdapter) DeleteFile(_ context.Context, _, id string) (provider.FileDeleteResult, error) {
 	a.deleteCalls++
@@ -1152,4 +1153,61 @@ func (s *inferenceResourcesMemoryStore) all() []domain.ProviderResource {
 		records = append(records, resource)
 	}
 	return records
+}
+
+func TestUpstreamBatchFileDownloadAppliesOutboundRedaction(t *testing.T) {
+	policy := domain.RedactionPolicy{
+		ID: "redaction_batch_out", Name: "Batch Outbound PII", Enabled: true, Mode: "strict",
+		Rules: []domain.RedactionRule{
+			{
+				ID: "phone", Name: "Phone", Kind: "builtin", Builtin: "china_phone",
+				Scopes: []string{"outbound"}, Action: "mask", Enabled: true,
+			},
+			{
+				ID: "email", Name: "Email", Kind: "builtin", Builtin: "email",
+				Scopes: []string{"outbound"}, Action: "reject", Enabled: true,
+			},
+		},
+	}
+	adapter := &inferenceResourcesAdapter{providerType: string(domain.ProviderOpenAI)}
+	f := newInferenceResourcesServiceFixture(t, domain.ProfileOpenAIMediaResources, adapter, inferenceResourcesTargetFor("resources", adapter), []domain.RedactionPolicy{policy})
+	defer f.close()
+	now := time.Now()
+	upstreamFile := domain.ProviderResource{
+		ID: "file-batch-out", Kind: domain.ResourceFile, ProjectID: f.project.ID,
+		ProviderID: "inferenceResources-provider", DeploymentID: "inferenceResources-deployment",
+		PublicModel: "resources", ProfileID: domain.ProfileOpenAIMediaResources, Region: "us-east-1",
+		UpstreamID: "file-upstream-out-1", CreationStatus: "completed", Status: "processed",
+		CreatedAt: now.Add(-time.Minute), UpdatedAt: now, ExpiresAt: now.Add(time.Hour), Revision: 1,
+	}
+	f.store.resources[upstreamFile.ID] = upstreamFile
+
+	t.Run("masks project outbound PII and scrubs mandatory secrets in upstream JSONL batch output", func(t *testing.T) {
+		adapter.fileContent = provider.FileContent{
+			Data:        []byte(`{"custom_id":"r1","response":{"body":{"choices":[{"message":{"content":"call 13900139000 key sk-1234567890abcdef1234567890"}}]}}}` + "\n"),
+			ContentType: "application/jsonl",
+		}
+		got, err := f.service.DownloadFile(context.Background(), f.plaintext, upstreamFile.ID)
+		if err != nil {
+			t.Fatalf("DownloadFile failed: %v", err)
+		}
+		if strings.Contains(string(got.Data), "13900139000") || !strings.Contains(string(got.Data), "••••9000") {
+			t.Fatalf("upstream batch file download PII was not masked: %s", got.Data)
+		}
+		if strings.Contains(string(got.Data), "sk-1234567890abcdef1234567890") || !strings.Contains(string(got.Data), "[REDACTED]") {
+			t.Fatalf("upstream batch file download secret was not scrubbed: %s", got.Data)
+		}
+	})
+
+	t.Run("rejects upstream batch output matching outbound reject rule", func(t *testing.T) {
+		adapter.fileContent = provider.FileContent{
+			Data:        []byte(`{"custom_id":"r2","response":{"body":{"choices":[{"message":{"content":"email alice@example.com"}}]}}}` + "\n"),
+			ContentType: "application/jsonl",
+		}
+		_, err := f.service.DownloadFile(context.Background(), f.plaintext, upstreamFile.ID)
+		var gatewayErr *Error
+		if !errors.As(err, &gatewayErr) || gatewayErr.Code != "sensitive_data_detected" || gatewayErr.HTTPStatus != 502 {
+			t.Fatalf("expected 502 sensitive_data_detected, got err=%v", err)
+		}
+	})
 }

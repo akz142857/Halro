@@ -295,6 +295,19 @@ func (run *requestRun) writeCapture(outcome string) {
 	if run.capturedGatewayRequest == nil && run.capturedRequest == nil && run.capturedResponse == nil {
 		return
 	}
+	gatewayRequest := encodeCaptured(run.capturedGatewayRequest)
+	if len(gatewayRequest) > 0 && run.service.redactor != nil {
+		// Inbound redaction ran on the canonical request, not on the raw HTTP
+		// payload kept in context. Redact the captured gateway request before
+		// it touches disk so mask/replace DLP policies cannot be bypassed via
+		// failure captures (which are readable by read_only admins).
+		redacted, err := run.service.redactor.ProcessJSON(run.principal.Project.RedactionPolicyID, "inbound", gatewayRequest)
+		if err != nil {
+			gatewayRequest = nil
+		} else {
+			gatewayRequest = redacted
+		}
+	}
 	descriptor := run.terminalDescriptor(outcome)
 	record := failurecapture.Record{
 		RequestID:                run.requestID,
@@ -310,7 +323,7 @@ func (run *requestRun) writeCapture(outcome string) {
 		Retryable:                descriptor.Retryable,
 		Ambiguous:                descriptor.Ambiguous,
 		FailureSemanticsRecorded: descriptor.FailureSemanticsRecorded,
-		GatewayRequest:           encodeCaptured(run.capturedGatewayRequest),
+		GatewayRequest:           gatewayRequest,
 		Request:                  encodeCaptured(run.capturedRequest),
 		Response:                 encodeCaptured(run.capturedResponse),
 	}

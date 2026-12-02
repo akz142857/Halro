@@ -193,9 +193,7 @@ func (g *Gate) observeReporting(target provider.Target, observation Observation,
 	if !ok {
 		return false
 	}
-	defer g.flush()
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	defer g.unlockAndFlushIfQueued(g.lockForMutation())
 	return g.observeLocked(scope, policy, observation, now, target.CredentialRevision)
 }
 
@@ -292,9 +290,7 @@ func (g *Gate) observeLocked(
 // only the narrowest would leave a credential suspended by an earlier refusal
 // while requests using it are visibly succeeding.
 func (g *Gate) ObserveSuccess(target provider.Target, now time.Time) {
-	defer g.flush()
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	defer g.unlockAndFlushIfQueued(g.lockForMutation())
 	for _, scope := range scopesOf(target) {
 		g.dropLocked(scope)
 	}
@@ -380,9 +376,7 @@ func (g *Gate) filter(targets []provider.Target, now time.Time, captureRefusals 
 	if len(targets) == 0 {
 		return targets, nil
 	}
-	defer g.flush()
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	defer g.unlockAndFlushIfQueued(g.lockForMutation())
 	admitted := make([]provider.Target, 0, len(targets))
 	var refusals map[string]Refusal
 	for _, target := range targets {
@@ -412,9 +406,7 @@ type Lease struct {
 // Admit is the last check before an upstream call, and the one that claims a
 // probe slot. It returns ErrSuspended for a target the gate will not serve.
 func (g *Gate) Admit(target provider.Target, now time.Time) (*Lease, error) {
-	defer g.flush()
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	defer g.unlockAndFlushIfQueued(g.lockForMutation())
 	var claimed []Scope
 	scopes := scopesOf(target)
 	for index, scope := range scopes {
@@ -493,9 +485,7 @@ func (g *Gate) observeClaimed(claimed []Scope, target provider.Target, observati
 		return
 	}
 	reported, _, reportable := g.scopeAndPolicy(observation, target)
-	defer g.flush()
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	defer g.unlockAndFlushIfQueued(g.lockForMutation())
 	for _, scope := range claimed {
 		if reportable && scope == reported {
 			continue
@@ -642,9 +632,7 @@ func (g *Gate) Counts(now time.Time) SuspensionCounts {
 // already triggers. So replacing the secret really is the whole of the fix, in
 // the way the runbook says it is.
 func (g *Gate) ForgetOutdatedCredentials(revisions map[string]uint64) {
-	defer g.flush()
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	defer g.unlockAndFlushIfQueued(g.lockForMutation())
 	for scope, state := range g.scopes {
 		credentialID := ""
 		switch scope.Kind {

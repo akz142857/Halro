@@ -10,9 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akz142857/Halro/internal/auth"
 	"github.com/akz142857/Halro/internal/domain"
 	"github.com/akz142857/Halro/internal/failurecapture"
+	"github.com/akz142857/Halro/internal/openaiapi"
 	"github.com/akz142857/Halro/internal/provider"
+	"github.com/akz142857/Halro/internal/redaction"
 	"github.com/akz142857/Halro/internal/requestmeta"
 	"github.com/akz142857/Halro/internal/semantic"
 )
@@ -401,5 +404,54 @@ func TestFailureCaptureIsByteBoundedBeforeItWaitsInTheQueue(t *testing.T) {
 	defer cancel()
 	if err := f.service.ShutdownFailureCapture(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFailureCaptureRedactsInboundGatewayRequestPII(t *testing.T) {
+	f := newFixture(t, 1_000_000)
+	defer f.close()
+	capture := withCapture(t, &f)
+	policy := domain.RedactionPolicy{
+		ID: "redaction_capture", Name: "PII", Enabled: true, Mode: "strict",
+		Rules: []domain.RedactionRule{{
+			ID: "phone", Name: "Phone", Kind: "builtin", Builtin: "china_phone",
+			Scopes: []string{"inbound"}, Action: "mask", Enabled: true,
+		}},
+	}
+	engine, err := redaction.New([]domain.RedactionPolicy{policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.service.redactor = engine
+	f.project.RedactionPolicyID = policy.ID
+	plaintext, key, err := auth.GenerateGatewayKey(f.project.ID, "capture-redaction", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.auth.Refresh(context.Background(), source{
+		keys: []domain.GatewayKey{key}, projects: []domain.Project{f.project},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.adapter.err = &provider.Error{
+		Class: provider.ErrorBadRequest, Retryable: false, StatusCode: 400,
+		Message: "provider rejected request",
+	}
+
+	inbound := chatRequest()
+	inbound.Messages[0].Content = openaiapi.TextContent("contact 13800138000 right away")
+	ctx := requestmeta.WithInboundRequest(context.Background(), inbound)
+	if _, err := f.service.Chat(ctx, plaintext, inbound); err == nil {
+		t.Fatal("expected provider failure")
+	}
+	if len(capture.records) != 1 {
+		t.Fatalf("got %d captures, want 1", len(capture.records))
+	}
+	record := capture.records[0]
+	if strings.Contains(string(record.GatewayRequest), "13800138000") || strings.Contains(string(record.Request), "13800138000") {
+		t.Fatalf("raw PII leaked into failure capture: gateway_request=%s request=%s", record.GatewayRequest, record.Request)
+	}
+	if !strings.Contains(string(record.GatewayRequest), "••••8000") {
+		t.Fatalf("expected masked phone in captured gateway_request: %s", record.GatewayRequest)
 	}
 }

@@ -412,8 +412,10 @@ func (s *Store) PutProviderResource(ctx context.Context, resource domain.Provide
 	if err := resource.Validate(); err != nil {
 		return domain.ProviderResource{}, err
 	}
-	write := s.update
-	batched := resource.Kind == domain.ResourceInferenceCall && s.journal != nil && !s.journal.HasReplication()
+	write := func(fn func(*Tx) error) error {
+		return s.updateContext(ctx, fn)
+	}
+	batched := resource.Kind == domain.ResourceInferenceCall && s.canBatchMetadataWrite()
 	if batched {
 		// Independent requests can share a durable commit for their claims.
 		// In a replicated group, keep each dispatch confirmation independent

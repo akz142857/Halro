@@ -69,3 +69,106 @@ func TestUnblockingAProjectRequiresStepUp(t *testing.T) {
 		t.Fatalf("unblocking with the correct password status=%d, want 200", status)
 	}
 }
+
+// Regression for 261202-F-04: updating a Project (which can strip Redaction or
+// Token Guard bindings, wipe AllowedCIDRs, or raise budgets to unlimited) and
+// updating a Gateway Key (which can re-enable disabled keys, extend expiry, or
+// escalate scopes) must both enforce step-up re-authentication.
+func TestUpdatingProjectAndGatewayKeyRequiresStepUp(t *testing.T) {
+	t.Run("update_project", func(t *testing.T) {
+		runtime, session := stepUpTestRuntime(t)
+		project := createStepUpProject(t, runtime, session)
+
+		update := func(body map[string]any) *httptest.ResponseRecorder {
+			request := adminMutationRequest(t, http.MethodPut,
+				"/admin/api/v1/projects/"+project, session, body)
+			request.Header.Set("If-Match", `"1"`)
+			response := httptest.NewRecorder()
+			runtime.adminRouter().ServeHTTP(response, request)
+			return response
+		}
+		payload := map[string]any{
+			"name":                    "Project Edited",
+			"enabled":                 true,
+			"allowed_models":          []string{},
+			"rpm":                     0,
+			"tpm":                     0,
+			"max_concurrency":         0,
+			"daily_budget_micros_usd": 0,
+		}
+		res := update(payload)
+		if res.Code != http.StatusUnauthorized {
+			t.Fatalf("project update without step-up status=%d body=%s, want 401", res.Code, res.Body.String())
+		}
+		var errBody struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(res.Body.Bytes(), &errBody) != nil || errBody.Code != "recent_reauth_required" {
+			t.Fatalf("expected recent_reauth_required, got body=%s", res.Body.String())
+		}
+
+		payload["current_password"] = "wrong password"
+		if res := update(payload); res.Code != http.StatusUnauthorized {
+			t.Fatalf("project update with wrong password status=%d, want 401", res.Code)
+		}
+
+		payload["current_password"] = stepUpTestPassword
+		if res := update(payload); res.Code != http.StatusOK {
+			t.Fatalf("project update with valid step-up status=%d body=%s, want 200", res.Code, res.Body.String())
+		}
+	})
+
+	t.Run("update_gateway_key", func(t *testing.T) {
+		runtime, session := stepUpTestRuntime(t)
+		project := createStepUpProject(t, runtime, session)
+
+		// Mint key with step-up, then start a fresh non-elevated session so the
+		// key update cannot inherit the mint's elevation window.
+		mintReq := adminMutationRequest(t, http.MethodPost,
+			"/admin/api/v1/projects/"+project+"/keys", session,
+			map[string]any{"name": "k1", "current_password": stepUpTestPassword})
+		mintReq.Header.Set("Idempotency-Key", "idem-key-stepup")
+		mintRes := httptest.NewRecorder()
+		runtime.adminRouter().ServeHTTP(mintRes, mintReq)
+		if mintRes.Code != http.StatusCreated {
+			t.Fatalf("mint key status=%d body=%s", mintRes.Code, mintRes.Body.String())
+		}
+		var created struct {
+			Metadata struct {
+				ID string `json:"id"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal(mintRes.Body.Bytes(), &created); err != nil || created.Metadata.ID == "" {
+			t.Fatalf("decode minted key: %v body=%s", err, mintRes.Body.String())
+		}
+
+		freshSession := loginTestAdmin(t, runtime, "admin", stepUpTestPassword)
+		updateKey := func(body map[string]any) *httptest.ResponseRecorder {
+			request := adminMutationRequest(t, http.MethodPut,
+				"/admin/api/v1/projects/"+project+"/keys/"+created.Metadata.ID, freshSession, body)
+			request.Header.Set("If-Match", `"1"`)
+			response := httptest.NewRecorder()
+			runtime.adminRouter().ServeHTTP(response, request)
+			return response
+		}
+
+		res := updateKey(map[string]any{"name": "k1", "enabled": true, "scopes": []string{"inference", "discovery"}})
+		if res.Code != http.StatusUnauthorized {
+			t.Fatalf("key update without step-up status=%d body=%s, want 401", res.Code, res.Body.String())
+		}
+		var errBody struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(res.Body.Bytes(), &errBody) != nil || errBody.Code != "recent_reauth_required" {
+			t.Fatalf("expected recent_reauth_required, got body=%s", res.Body.String())
+		}
+
+		res = updateKey(map[string]any{
+			"name": "k1", "enabled": true, "scopes": []string{"inference", "discovery"},
+			"current_password": stepUpTestPassword,
+		})
+		if res.Code != http.StatusOK {
+			t.Fatalf("key update with valid step-up status=%d body=%s, want 200", res.Code, res.Body.String())
+		}
+	})
+}

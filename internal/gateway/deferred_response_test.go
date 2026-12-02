@@ -896,3 +896,73 @@ func TestAnUncollectedAnswerStopsBeingReadableAtItsTTLNotAtTheNextSweep(t *testi
 		t.Fatalf("an expired answer nobody had collected answered %v", err)
 	}
 }
+
+// Regression for 261202-F-08: SubmitDeferredResponse must reject requests whose
+// token demand exceeds Project.TPM, MaxInputTokens, or MaxOutputTokens upfront,
+// and an already-queued record whose Project.TPM is later reduced below its
+// token demand must fail terminally instead of requeuing forever.
+func TestDeferredResponseRejectsAndFailsOverTPMRequestsWithoutInfiniteRequeue(t *testing.T) {
+	now := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
+	f := newDeferredFixtureAt(t, func() time.Time { return now }, func(project *domain.Project) {
+		project.TPM = 100
+		project.MaxInputTokens = 80
+		project.MaxOutputTokens = 60
+	})
+
+	// 1. Over-TPM submission is refused upfront with 400 token_limit_exceeded.
+	overTPM := int64(50)
+	_, err := f.service.SubmitDeferredResponse(context.Background(), f.plaintext, "", openaiapi.ResponseRequest{
+		Model:           "chat",
+		Background:      true,
+		Input:           json.RawMessage(`"` + strings.Repeat("a", 240) + `"`),
+		MaxOutputTokens: &overTPM,
+	})
+	var failure *Error
+	if !errors.As(err, &failure) || failure.Code != "token_limit_exceeded" || failure.HTTPStatus != 400 {
+		t.Fatalf("over-TPM submission error = %#v, want 400 token_limit_exceeded", err)
+	}
+	if pending, countErr := f.store.CountPendingDeferredResponses(context.Background(), f.project.ID); countErr != nil || pending != 0 {
+		t.Fatalf("over-TPM submission left pending records: pending=%d err=%v", pending, countErr)
+	}
+
+	// 2. Over-MaxOutputTokens submission is refused upfront.
+	tooMuchOut := int64(61)
+	_, err = f.service.SubmitDeferredResponse(context.Background(), f.plaintext, "", openaiapi.ResponseRequest{
+		Model:           "chat",
+		Background:      true,
+		Input:           json.RawMessage(`"hi"`),
+		MaxOutputTokens: &tooMuchOut,
+	})
+	if !errors.As(err, &failure) || failure.Code != "token_limit_exceeded" || failure.HTTPStatus != 400 {
+		t.Fatalf("over-MaxOutputTokens submission error = %#v, want 400 token_limit_exceeded", err)
+	}
+
+	// 3. Valid submission succeeds while TPM=100; if operator then lowers TPM
+	// below the queued request's token requirement, worker must fail it
+	// terminally (not requeue it in a 24h loop).
+	validOut := int64(50)
+	submitted, err := f.service.SubmitDeferredResponse(context.Background(), f.plaintext, "", openaiapi.ResponseRequest{
+		Model:           "chat",
+		Background:      true,
+		Input:           json.RawMessage(`"hello"`),
+		MaxOutputTokens: &validOut,
+	})
+	if err != nil {
+		t.Fatalf("valid deferred submission failed: %v", err)
+	}
+
+	f.project.TPM = 10
+	if err := f.service.auth.Refresh(context.Background(), source{
+		keys: []domain.GatewayKey{f.key}, projects: []domain.Project{f.project},
+	}); err != nil {
+		t.Fatalf("refresh auth with lowered TPM: %v", err)
+	}
+
+	if requeued := f.service.runDeferredResponse(context.Background(), f.record(t, submitted.ID)); requeued {
+		t.Fatal("over-TPM queued deferred response was requeued instead of failing terminally")
+	}
+	after := f.record(t, submitted.ID)
+	if after.Status != domain.DeferredFailed || after.ErrorCode != "token_limit_exceeded" {
+		t.Fatalf("after status=%q error_code=%q, want failed/token_limit_exceeded", after.Status, after.ErrorCode)
+	}
+}

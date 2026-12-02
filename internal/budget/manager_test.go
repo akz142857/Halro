@@ -103,6 +103,48 @@ func TestRequiredAccountingEventsWaitOnlyAfterLocalApply(t *testing.T) {
 	}
 }
 
+func TestReserveLeaseWaitConfirmedFailureReleasesLocalReservation(t *testing.T) {
+	state := ledger.NewState()
+	confirmErr := errors.New("replica disconnected")
+	log, err := ledger.OpenWithOptions(filepath.Join(t.TempDir(), "usage.wal"), ledger.NewStatus(), ledger.Options{
+		ChainKey: testChainKey, MaxBatch: 1,
+		AfterDurable: func(batch ledger.DurableBatch) (uint64, error) {
+			return batch.LastSequence, nil
+		},
+		WaitConfirmed: func(_ context.Context, _ uint64) error {
+			return confirmErr
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	manager, err := New(log, state, mustResolver(t, "UTC"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.now = func() time.Time { return time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC) }
+	request, err := manager.BeginRequest(context.Background(), "project_ha_leak", "req_ha_leak")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = manager.ReserveLeaseDetailed(context.Background(), request, 100, LeaseSpec{
+		Mode: ledger.LeaseModeMetered, ReservationMicrosUSD: 80,
+		PriceSnapshot:               testPriceSnapshot(t, domain.BillingModeMetered),
+		TokenGuardPricingViewDigest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	}, AttemptMetadata{})
+	if !errors.Is(err, confirmErr) {
+		t.Fatalf("expected confirmation error %v, got %v", confirmErr, err)
+	}
+	if pending := state.PendingReservations(); pending != 0 {
+		t.Fatalf("local pending reservations leaked after WaitConfirmed failure: %d", pending)
+	}
+	balance := state.Balance(request.ProjectID, request.Period.ID, request.Period.TimezoneVersion)
+	if balance.ReservedMicrosUSD != 0 || balance.CommittedMicrosUSD != 0 {
+		t.Fatalf("budget balance leaked after WaitConfirmed failure: %#v", balance)
+	}
+}
+
 func testPriceSnapshot(t testing.TB, mode domain.BillingMode) *domain.PriceSnapshot {
 	t.Helper()
 	now := time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC)

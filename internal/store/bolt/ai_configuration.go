@@ -62,8 +62,8 @@ func (s *Store) PublishProjectAlias(ctx context.Context, route domain.Route, pro
 	if err != nil {
 		return false, err
 	}
-	if requiresConfirmation && s.journal != nil {
-		return true, s.journal.WaitConfirmed(ctx, receipt)
+	if requiresConfirmation {
+		return true, s.waitJournalConfirmed(ctx, receipt)
 	}
 	return true, nil
 }

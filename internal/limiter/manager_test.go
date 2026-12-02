@@ -234,3 +234,36 @@ func TestAcquireDoesNotConsumeRPMWhenTPMRefuses(t *testing.T) {
 	}
 	lease.Release()
 }
+
+// Regression for 261202-F-08: a request whose estimated token count exceeds
+// project.TPM can never fit into the bucket (which caps at project.TPM), so it
+// must report ErrTPMRequestTooLarge with zero RetryAfter rather than a
+// retryable TPM backoff.
+func TestAcquireDistinguishesSingleRequestExceedingTPMCeiling(t *testing.T) {
+	manager := New()
+	project := domain.Project{ID: "p", TPM: 50}
+	now := time.Now()
+
+	_, err := manager.Acquire(project, 51, now)
+	var limitErr *Error
+	if !errors.As(err, &limitErr) || !errors.Is(err, ErrTPMRequestTooLarge) || !errors.Is(err, ErrTPM) {
+		t.Fatalf("error = %v, want ErrTPMRequestTooLarge wrapping ErrTPM", err)
+	}
+	if limitErr.RetryAfter != 0 {
+		t.Fatalf("RetryAfter = %v, want 0 for non-retryable over-TPM request", limitErr.RetryAfter)
+	}
+
+	lease, err := manager.Acquire(project, 40, now)
+	if err != nil {
+		t.Fatalf("first valid acquire failed: %v", err)
+	}
+	lease.Release()
+
+	_, err = manager.Acquire(project, 20, now)
+	if !errors.As(err, &limitErr) || !errors.Is(err, ErrTPM) || errors.Is(err, ErrTPMRequestTooLarge) {
+		t.Fatalf("transient TPM exhaustion error = %v, want plain ErrTPM", err)
+	}
+	if limitErr.RetryAfter <= 0 {
+		t.Fatalf("transient TPM exhaustion RetryAfter = %v, want > 0", limitErr.RetryAfter)
+	}
+}
