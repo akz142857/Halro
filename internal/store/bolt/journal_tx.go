@@ -256,6 +256,7 @@ func metadataOpRequiresConfirmation(kind metadatajournal.OpKind, path []string, 
 	if kind == metadatajournal.OpDelete {
 		switch bucket {
 		case string(bucketCredentials), string(bucketGatewayKeys), string(bucketGatewayKeyHash),
+			string(bucketProviders), string(bucketDeployments), string(bucketRoutes),
 			string(bucketAdminUsers), string(bucketAdminSessions), string(bucketAdminMFAAuthenticators),
 			string(bucketAdminMFARecoveryCodes), string(bucketAdminMFAChallenges):
 			return true
@@ -281,6 +282,19 @@ func metadataOpRequiresConfirmation(kind metadatajournal.OpKind, path []string, 
 			DeletedAt any  `json:"deleted_at"`
 		}
 		return json.Unmarshal(value, &record) == nil && (!record.Enabled || record.DeletedAt != nil || len(previous) != 0)
+	case string(bucketProviders), string(bucketRoutes):
+		var record struct {
+			Enabled   bool `json:"enabled"`
+			DeletedAt any  `json:"deleted_at"`
+		}
+		return json.Unmarshal(value, &record) == nil && (!record.Enabled || record.DeletedAt != nil)
+	case string(bucketDeployments):
+		var record struct {
+			Enabled            bool `json:"enabled"`
+			DeletedAt          any  `json:"deleted_at"`
+			PricingQuarantined bool `json:"pricing_quarantined"`
+		}
+		return json.Unmarshal(value, &record) == nil && (!record.Enabled || record.DeletedAt != nil || record.PricingQuarantined)
 	case string(bucketTokenGuardPolicies), string(bucketRedactionPolicies):
 		// These records are authorization filters. A field-by-field partial
 		// order is brittle: adding a rule, lowering a limit, enabling a policy

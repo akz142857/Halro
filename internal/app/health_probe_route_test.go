@@ -147,4 +147,32 @@ func TestActiveProbeRefusesAModelTheRouteDoesNotServe(t *testing.T) {
 	if calls := adapter.calls.Load(); calls != 1 {
 		t.Fatalf("a model this route serves was probed %d times, want 1", calls)
 	}
+
+	// A shutdown context cancelled mid-probe must not mark a healthy deployment unhealthy.
+	shutdownCtx, cancel := context.WithCancel(context.Background())
+	failingAdapter := &cancelledProbeAdapter{cancel: cancel}
+	failRegistry := provider.NewRegistry()
+	for _, binding := range instance.Bindings {
+		if !binding.Enabled {
+			continue
+		}
+		if err := failRegistry.RegisterBindingAdapter(instance.ID, binding.ID, failingAdapter); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtime.providers.Replace(failRegistry)
+	runtime.probeDeployments(shutdownCtx)
+	if probe, ok := runtime.routes.DeploymentProbes()[deployment.ID]; !ok || !probe.Healthy {
+		t.Fatalf("shutdown-cancelled probe overwrote healthy state: ok=%t probe=%+v", ok, probe)
+	}
+}
+
+type cancelledProbeAdapter struct {
+	canaryAdapter
+	cancel context.CancelFunc
+}
+
+func (a *cancelledProbeAdapter) Probe(ctx context.Context, _ string) error {
+	a.cancel()
+	return ctx.Err()
 }

@@ -2,11 +2,15 @@ package app
 
 import (
 	"context"
+	"sync"
 	"time"
 
+	"github.com/akz142857/Halro/internal/domain"
 	"github.com/akz142857/Halro/internal/provider"
 	"github.com/akz142857/Halro/internal/routegate"
 )
+
+const maxConcurrentActiveProbes = 8
 
 func (r *Runtime) runActiveDeploymentProbes(ctx context.Context) {
 	timer := time.NewTimer(r.healthProbeInterval())
@@ -42,54 +46,72 @@ func (r *Runtime) probeDeployments(ctx context.Context) {
 	// caught. Collected before the probes run and applied after, so a record
 	// written during this pass is not pruned by a list read before it.
 	live := make([]string, 0, len(deployments))
-	defer func() { r.routes.RetainDeployments(live) }()
+	targets := make([]domain.Deployment, 0, len(deployments))
 	for _, deployment := range deployments {
 		if !deployment.Enabled || deployment.DeletedAt != nil {
 			continue
 		}
 		live = append(live, deployment.ID)
-		instance, instanceErr := r.store.GetProvider(ctx, deployment.ProviderID)
-		if instanceErr != nil || !instance.Enabled || instance.DeletedAt != nil {
-			r.recordDeploymentProbe(deployment.ID, errProviderUnavailable)
-			continue
-		}
-		adapter, ok := adapterForDeployment(r.providers, instance, deployment)
-		if !ok {
-			r.recordDeploymentProbe(deployment.ID, errProviderUnavailable)
-			continue
-		}
-		prober, ok := adapter.(provider.Prober)
-		if !ok {
-			// Lack of an active probe endpoint must not disable an otherwise
-			// routable custom adapter; passive circuit health still applies.
-			continue
-		}
-		// Asked before the wire, like the manual connection test: a model this
-		// profile's route refuses is a deployment that cannot serve, and the
-		// probe endpoint cannot see that — on Bedrock Mantle the model list
-		// enumerates the account rather than the route, so it answers for a
-		// model the route will refuse. Without this the active probe keeps
-		// reporting healthy while every request the deployment serves is
-		// refused, which is exactly the disagreement a reader resolves in the
-		// wrong direction.
-		err := deploymentRouteRefusal(r.effectiveModelCatalog(), instance, deployment)
-		if err == nil {
-			probeCtx, cancel := context.WithTimeout(ctx, timeout)
-			err = prober.Probe(probeCtx, deployment.ProviderModel)
-			cancel()
-		}
-		failure := r.recordDeploymentProbe(deployment.ID, err)
-		if err != nil {
-			// The same field set a manual connection test logs, for the same
-			// reason. This loop used to log the classified error itself, whose
-			// message carries the upstream's sentence — so an upstream that
-			// echoed a credential back inside its refusal had it written to the
-			// log once per probe interval, forever.
-			r.logger.Warn("active deployment probe failed", append(
-				[]any{"deployment_id", deployment.ID, "provider_id", deployment.ProviderID},
-				probeFailureAttributes(failure)...)...)
-		}
+		targets = append(targets, deployment)
 	}
+	defer func() { r.routes.RetainDeployments(live) }()
+	sem := make(chan struct{}, maxConcurrentActiveProbes)
+	var wg sync.WaitGroup
+	for _, deployment := range targets {
+		if ctx.Err() != nil {
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break
+		}
+		wg.Add(1)
+		go func(deployment domain.Deployment) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if ctx.Err() != nil {
+				return
+			}
+			instance, instanceErr := r.store.GetProvider(ctx, deployment.ProviderID)
+			if instanceErr != nil || !instance.Enabled || instance.DeletedAt != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				r.recordDeploymentProbe(deployment.ID, errProviderUnavailable)
+				return
+			}
+			adapter, ok := adapterForDeployment(r.providers, instance, deployment)
+			if !ok {
+				r.recordDeploymentProbe(deployment.ID, errProviderUnavailable)
+				return
+			}
+			prober, ok := adapter.(provider.Prober)
+			if !ok {
+				// Lack of an active probe endpoint must not disable an otherwise
+				// routable custom adapter; passive circuit health still applies.
+				return
+			}
+			err := deploymentRouteRefusal(r.effectiveModelCatalog(), instance, deployment)
+			if err == nil {
+				probeCtx, cancel := context.WithTimeout(ctx, timeout)
+				err = prober.Probe(probeCtx, deployment.ProviderModel)
+				cancel()
+			}
+			if err != nil && ctx.Err() != nil {
+				// Shutdown or caller cancellation interrupted the probe; do not
+				// misattribute local shutdown as an upstream failure.
+				return
+			}
+			failure := r.recordDeploymentProbe(deployment.ID, err)
+			if err != nil {
+				r.logger.Warn("active deployment probe failed", append(
+					[]any{"deployment_id", deployment.ID, "provider_id", deployment.ProviderID},
+					probeFailureAttributes(failure)...)...)
+			}
+		}(deployment)
+	}
+	wg.Wait()
 }
 
 // errProviderUnavailable is the reason for the two cases that never reach a

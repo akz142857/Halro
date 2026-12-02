@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"testing"
+	"time"
 
 	"github.com/akz142857/Halro/internal/domain"
 )
@@ -82,5 +83,23 @@ func TestTurnOrderFollowsTheOldestWaitingSubmission(t *testing.T) {
 	order := interleaveByProject(append(queued("earliest", "e1"), pending...))
 	if order[0].ID != "e1" || order[1].ID != "s1" || order[2].ID != "f1" {
 		t.Fatalf("turn order = %v", order)
+	}
+}
+
+func TestDeferredProjectCooldownDoesNotBlockOtherProjects(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	engine := newDeferredEngine(&Service{now: func() time.Time { return now }}, 2)
+
+	engine.recordProjectBlocked("saturated")
+	if remaining := engine.projectCooldownRemaining("saturated", now); remaining <= 0 {
+		t.Fatalf("saturated project cooldown = %v, want > 0", remaining)
+	}
+	if remaining := engine.projectCooldownRemaining("healthy", now); remaining != 0 {
+		t.Fatalf("healthy project cooldown = %v, want 0 (isolated from saturated project)", remaining)
+	}
+
+	engine.clearProjectCooldown("saturated")
+	if remaining := engine.projectCooldownRemaining("saturated", now); remaining != 0 {
+		t.Fatalf("cleared project cooldown = %v, want 0", remaining)
 	}
 }

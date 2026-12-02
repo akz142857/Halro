@@ -164,7 +164,7 @@ type Manager struct {
 	resourceSettlementMu sync.Mutex
 	projectLocks         sync.Map
 	applyMu              sync.Mutex
-	applyCond            *sync.Cond
+	applyWaiters         map[uint64]chan struct{}
 	applyErr             error
 	observerMu           sync.RWMutex
 	log                  *ledger.Log
@@ -239,14 +239,14 @@ func NewWithOptions(
 		options.Now = time.Now
 	}
 	manager := &Manager{
-		log:     log,
-		state:   state,
-		periods: periods,
-		now:     options.Now,
+		log:          log,
+		state:        state,
+		periods:      periods,
+		now:          options.Now,
+		applyWaiters: make(map[uint64]chan struct{}),
 
 		hotStateLimit: options.MaxHotStateBytes,
 	}
-	manager.applyCond = sync.NewCond(&manager.applyMu)
 	return manager, nil
 }
 
@@ -1529,7 +1529,14 @@ func (m *Manager) appendApplyLocal(ctx context.Context, event ledger.Event) (led
 	}
 	m.applyMu.Lock()
 	for m.applyErr == nil && m.state.Watermark().Sequence+1 < record.Sequence {
-		m.applyCond.Wait()
+		ch, exists := m.applyWaiters[record.Sequence]
+		if !exists {
+			ch = make(chan struct{})
+			m.applyWaiters[record.Sequence] = ch
+		}
+		m.applyMu.Unlock()
+		<-ch
+		m.applyMu.Lock()
 	}
 	if m.applyErr != nil {
 		err := m.applyErr
@@ -1538,7 +1545,10 @@ func (m *Manager) appendApplyLocal(ctx context.Context, event ledger.Event) (led
 	}
 	if err := m.state.Apply(record); err != nil {
 		m.applyErr = fmt.Errorf("apply durable accounting event: %w", err)
-		m.applyCond.Broadcast()
+		for seq, ch := range m.applyWaiters {
+			close(ch)
+			delete(m.applyWaiters, seq)
+		}
 		m.applyMu.Unlock()
 		// Accounting is the gateway's fail-closed gate, and it reads the
 		// ledger's status. Leaving that healthy while this manager can no
@@ -1547,12 +1557,18 @@ func (m *Manager) appendApplyLocal(ctx context.Context, event ledger.Event) (led
 		return ledger.Record{}, ledger.AppendReceipt{}, fmt.Errorf("apply durable accounting event: %w", err)
 	}
 	m.observerMu.RLock()
-	observers := slices.Clone(m.observers)
+	var observers []func(ledger.Record)
+	if len(m.observers) > 0 {
+		observers = slices.Clone(m.observers)
+	}
 	m.observerMu.RUnlock()
 	for _, observer := range observers {
 		observer(record)
 	}
-	m.applyCond.Broadcast()
+	if next, ok := m.applyWaiters[record.Sequence+1]; ok {
+		delete(m.applyWaiters, record.Sequence+1)
+		close(next)
+	}
 	m.applyMu.Unlock()
 	if event.CompleteResourceRequest {
 		m.openRequests.release(event.RequestID)

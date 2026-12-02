@@ -72,11 +72,13 @@ export function Link({
   children,
   className,
   ariaCurrent,
+  "aria-label": ariaLabel,
 }: {
   href: string;
   children: ReactNode;
   className?: string;
   ariaCurrent?: "page";
+  "aria-label"?: string;
 }) {
   const onClick = (event: MouseEvent<HTMLAnchorElement>) => {
     if (
@@ -89,5 +91,5 @@ export function Link({
     event.preventDefault();
     navigate(href);
   };
-  return <a href={href} onClick={onClick} className={className} aria-current={ariaCurrent}>{children}</a>;
+  return <a href={href} onClick={onClick} className={className} aria-current={ariaCurrent} aria-label={ariaLabel}>{children}</a>;
 }

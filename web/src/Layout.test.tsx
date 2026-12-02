@@ -51,7 +51,7 @@ describe("Layout", () => {
     window.history.replaceState({}, "", "/admin/settings/security");
     renderLayout();
     setNavigationBlocked(true, "Save the one-time recovery codes before leaving.");
-    fireEvent.click(screen.getByRole("link", { name: /运行总览/ }));
+    fireEvent.click(screen.getByRole("link", { name: "运行总览" }));
     expect(screen.getByRole("alertdialog", { name: "离开当前页面？" })).toHaveTextContent("Save the one-time recovery codes before leaving.");
     fireEvent.click(screen.getByRole("button", { name: "留在此页" }));
     expect(window.location.pathname).toBe("/admin/settings/security");

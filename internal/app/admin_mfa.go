@@ -367,14 +367,25 @@ func (r *Runtime) cancelPendingAdminMFAAuthenticator(w http.ResponseWriter, req 
 }
 
 func (r *Runtime) verifyAnyTOTP(ctx context.Context, active []domain.AdminMFAAuthenticator, code string, now time.Time) (string, bool) {
+	r.adminLoginMu.Lock()
+	defer r.adminLoginMu.Unlock()
+	watermarks, err := readTOTPWatermarks(r.config)
+	if err != nil {
+		return "", false
+	}
 	for _, a := range active {
 		secret, err := r.vault.DecryptAdminMFA(a.ID, a.Username, a.SecretCiphertext)
 		if err != nil {
 			continue
 		}
-		step, ok := adminauth.VerifyTOTP(secret, code, now, a.LastAcceptedTimeStep)
+		floor := max(a.LastAcceptedTimeStep, watermarks[a.ID])
+		step, ok := adminauth.VerifyTOTP(secret, code, now, floor)
 		clear(secret)
 		if ok && r.store.AcceptAdminMFATimeStep(ctx, a.Username, a.ID, step, now) == nil {
+			if watermarks[a.ID] > 0 || r.replication != nil {
+				watermarks[a.ID] = step
+				_ = writeTOTPWatermarks(r.config, watermarks)
+			}
 			return a.ID, true
 		}
 	}

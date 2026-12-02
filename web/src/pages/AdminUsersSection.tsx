@@ -113,7 +113,7 @@ function CreateAdminUserModal({ onClose, onCreated }: { onClose: () => void; onC
         <button className="button primary" disabled={create.isPending || tooShort || !username.trim() || !reauthReady}>
           {create.isPending ? t("common.working") : t("adminUsers.createSubmit")}
         </button>
-        <button type="button" className="button ghost" disabled={create.isPending} onClick={onClose}>{t("common.cancel")}</button>
+        <button type="button" className="button ghost" disabled={create.isPending} data-modal-close>{t("common.cancel")}</button>
       </div>
     </form>
   </Modal>;
@@ -140,7 +140,7 @@ function DeleteAdminUserModal({ username, onClose, onDeleted }: { username: stri
         <button className="button danger" disabled={remove.isPending || !reauthReady}>
           {remove.isPending ? t("common.working") : t("common.delete")}
         </button>
-        <button type="button" className="button ghost" disabled={remove.isPending} onClick={onClose}>{t("common.cancel")}</button>
+        <button type="button" className="button ghost" disabled={remove.isPending} data-modal-close>{t("common.cancel")}</button>
       </div>
     </form>
   </Modal>;

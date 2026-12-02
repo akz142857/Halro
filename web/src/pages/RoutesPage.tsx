@@ -637,7 +637,7 @@ function RouteForm({ current, routes, deployments, onClose }: { current?: Route;
                 </span>
               </label>
             </div>
-            <button type="button" className="button ghost" onClick={onClose}>{t("common.cancel")}</button>
+            <button type="button" className="button ghost" data-modal-close>{t("common.cancel")}</button>
             <button className="button primary" disabled={mutation.isPending}>{current ? t("routes.save") : t("routes.createAndLoad")}</button>
           </div>
         </form>

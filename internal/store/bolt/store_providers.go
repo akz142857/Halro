@@ -232,7 +232,7 @@ func (s *Store) PutProvider(ctx context.Context, provider domain.ProviderInstanc
 	if err := ctx.Err(); err != nil {
 		return domain.ProviderInstance{}, err
 	}
-	err := s.update(func(tx *Tx) error {
+	err := s.updateContext(ctx, func(tx *Tx) error {
 		rawCredential := tx.Bucket(bucketCredentials).Get([]byte(provider.CredentialID))
 		if rawCredential == nil {
 			return fmt.Errorf("credential %q: %w", provider.CredentialID, ErrNotFound)
@@ -335,7 +335,7 @@ func (s *Store) PutRoute(ctx context.Context, route domain.Route, expectedRevisi
 	if err := ctx.Err(); err != nil {
 		return domain.Route{}, err
 	}
-	err := s.update(func(tx *Tx) error {
+	err := s.updateContext(ctx, func(tx *Tx) error {
 		rawDeployment := tx.Bucket(bucketDeployments).Get([]byte(route.DeploymentID))
 		if rawDeployment == nil {
 			return fmt.Errorf("deployment %q: %w", route.DeploymentID, ErrNotFound)
@@ -696,7 +696,7 @@ func (s *Store) ProviderResourceByIdempotency(ctx context.Context, projectID str
 }
 
 func (s *Store) DeleteProviderResource(ctx context.Context, projectID, id string) error {
-	return s.update(func(tx *Tx) error {
+	return s.updateContext(ctx, func(tx *Tx) error {
 		bucket := tx.Bucket(bucketProviderResources)
 		raw := bucket.Get([]byte(id))
 		if raw == nil {

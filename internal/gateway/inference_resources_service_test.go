@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -113,6 +114,16 @@ func (s *inferenceResourcesMemoryStore) DeleteProviderResource(_ context.Context
 	}
 	delete(s.resources, id)
 	return nil
+}
+
+func (s *inferenceResourcesMemoryStore) ListProviderResources(_ context.Context) ([]domain.ProviderResource, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]domain.ProviderResource, 0, len(s.resources))
+	for _, resource := range s.resources {
+		out = append(out, resource)
+	}
+	return out, nil
 }
 
 func (s *inferenceResourcesMemoryStore) ProviderResourceByIdempotency(_ context.Context, projectID string, kind domain.ProviderResourceKind, hash [32]byte) (domain.ProviderResource, bool, error) {
@@ -1210,4 +1221,34 @@ func TestUpstreamBatchFileDownloadAppliesOutboundRedaction(t *testing.T) {
 			t.Fatalf("expected 502 sensitive_data_detected, got err=%v", err)
 		}
 	})
+}
+
+func TestCreateFileEnforcesPerProjectQuota(t *testing.T) {
+	adapter := &inferenceResourcesAdapter{providerType: string(domain.ProviderOpenAI)}
+	f := newInferenceResourcesServiceFixture(t, domain.ProfileOpenAIMediaResources, adapter, inferenceResourcesTargetFor("resources", adapter), nil)
+	defer f.close()
+	now := time.Now().UTC()
+	for i := range maxFilesPerProject {
+		id := "file-quota-" + strconv.Itoa(i)
+		f.store.resources[id] = domain.ProviderResource{
+			ID: id, Kind: domain.ResourceFile, ProjectID: f.project.ID,
+			ProviderID: "inferenceResources-provider", DeploymentID: "inferenceResources-deployment",
+			PublicModel: "resources", ProfileID: domain.ProfileOpenAIMediaResources,
+			CreationStatus: "completed", Status: "processed", ObjectBytes: 128,
+			CreatedAt: now, UpdatedAt: now, ExpiresAt: now.Add(time.Hour), Revision: 1,
+		}
+	}
+	_, err := f.service.CreateFile(context.Background(), f.plaintext, "resources", "idem-quota-test-1", provider.FileCreateCall{
+		Purpose:     "batch",
+		Filename:    "extra.jsonl",
+		ContentType: "application/jsonl",
+		Data:        []byte(`{"custom_id":"q1"}` + "\n"),
+	})
+	var gatewayErr *Error
+	if !errors.As(err, &gatewayErr) || gatewayErr.HTTPStatus != 429 || gatewayErr.Code != "file_quota_exceeded" {
+		t.Fatalf("expected 429 file_quota_exceeded, got err=%v", err)
+	}
+	if adapter.fileCalls != 0 {
+		t.Fatalf("expected upstream not to be called when quota exceeded, got %d calls", adapter.fileCalls)
+	}
 }

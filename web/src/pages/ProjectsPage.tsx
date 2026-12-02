@@ -923,7 +923,7 @@ function ProjectForm({ current, onClose }: { current?: Project; onClose: () => v
               <span><strong>{t("projects.enable")}</strong>{!enabled && <small>{t("projects.disabledImpact")}</small>}</span>
             </label>
           </div>
-          <button type="button" className="button ghost" disabled={mutation.isPending} onClick={onClose}>{t("common.cancel")}</button>
+          <button type="button" className="button ghost" disabled={mutation.isPending} data-modal-close>{t("common.cancel")}</button>
           <button className="button primary" disabled={mutation.isPending || !reauthReady}>{mutation.isPending ? t("common.working") : current ? t("projects.saveApplied") : t("projects.createSubmit")}</button>
         </div>
       </form>

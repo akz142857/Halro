@@ -329,6 +329,54 @@ func (s *Service) ownedTarget(resource domain.ProviderResource) (provider.Target
 	return provider.Target{}, gatewayError("resource_owner_unavailable", "the recorded resource owner is unavailable", 409, nil)
 }
 
+const (
+	// Hard per-project and global quotas on POST /v1/files to bound local disk
+	// usage (30-day TTL, $0 local upload, 2x HA replication amplification).
+	maxFilesPerProject     = 1_000
+	maxFileBytesPerProject = 512 << 20
+	maxFilesGlobal         = 10_000
+	maxFileBytesGlobal     = 4 << 30
+)
+
+type providerResourceLister interface {
+	ListProviderResources(context.Context) ([]domain.ProviderResource, error)
+}
+
+func (s *Service) admitFileQuota(ctx context.Context, projectID string, nextBytes int64) error {
+	lister, ok := s.resources.(providerResourceLister)
+	if !ok {
+		return nil
+	}
+	records, err := lister.ListProviderResources(ctx)
+	if err != nil {
+		return gatewayError("resource_store_unavailable", "file quota could not be verified", 503, err)
+	}
+	now := s.now()
+	var projectCount, projectBytes int64
+	var globalCount, globalBytes int64
+	for _, rec := range records {
+		if rec.Kind != domain.ResourceFile {
+			continue
+		}
+		if !rec.ExpiresAt.IsZero() && !rec.ExpiresAt.After(now) {
+			continue
+		}
+		globalCount++
+		globalBytes += rec.ObjectBytes
+		if rec.ProjectID == projectID {
+			projectCount++
+			projectBytes += rec.ObjectBytes
+		}
+	}
+	if projectCount >= maxFilesPerProject || projectBytes+nextBytes > maxFileBytesPerProject {
+		return gatewayError("file_quota_exceeded", "project file storage quota exceeded", 429, nil)
+	}
+	if globalCount >= maxFilesGlobal || globalBytes+nextBytes > maxFileBytesGlobal {
+		return gatewayError("file_quota_exceeded", "instance file storage quota exceeded", 429, nil)
+	}
+	return nil
+}
+
 func (s *Service) CreateFile(ctx context.Context, key, route, idempotencyKey string, call provider.FileCreateCall) (provider.FileObject, error) {
 	principal, err := s.resourcePrincipal(ctx, key)
 	if err != nil {
@@ -406,6 +454,9 @@ func (s *Service) CreateFile(ctx context.Context, key, route, idempotencyKey str
 	externalID := existing.ID
 	expectedRevision := existing.Revision
 	if verdict != idempotencyReclaim {
+		if err := s.admitFileQuota(ctx, principal.Project.ID, int64(len(call.Data))); err != nil {
+			return provider.FileObject{}, err
+		}
 		externalID, err = id.New("file")
 		if err != nil {
 			return provider.FileObject{}, gatewayError("internal_error", "unable to create resource ID", 500, err)

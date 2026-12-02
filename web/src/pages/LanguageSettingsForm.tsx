@@ -25,6 +25,9 @@ export function PersonalLanguageForm({ ui, preferences }: { ui: InstanceUISettin
       await applyPreference(value, ui.default_locale);
       notify({ tone: "success", title: i18n.t("settings.preferenceSaved") });
     },
+    onError: () => {
+      setLocale(preferences.locale);
+    },
     onSettled: async () => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["preferences"] }),
@@ -73,9 +76,9 @@ export function InstanceLanguageForm({ ui, preferences }: { ui: InstanceUISettin
     <section className="panel settings-card language-settings">
       <header className="panel-header"><div><h3 id={languageLabel}>{t("settings.instanceLanguage")}</h3></div><span className="badge">{t("settings.allAdministrators")}</span></header>
       <p className="panel-description">{t("settings.instanceLanguageDescription")}</p>
-      <form className="settings-form compact-form" aria-busy={instanceMutation.isPending} onSubmit={(event) => { event.preventDefault(); instanceMutation.mutate(); }}>
+      <form className="settings-form compact-form" aria-busy={instanceMutation.isPending} onSubmit={(event) => { event.preventDefault(); if (readOnly || instanceMutation.isPending || !instanceChanged) return; instanceMutation.mutate(); }}>
         <div className="field">
-          <select aria-labelledby={languageLabel} value={defaultLocale} onChange={(event) => { instanceMutation.reset(); setDefaultLocale(event.target.value as SupportedLocale); }}>
+          <select aria-labelledby={languageLabel} value={defaultLocale} disabled={readOnly || instanceMutation.isPending} onChange={(event) => { instanceMutation.reset(); setDefaultLocale(event.target.value as SupportedLocale); }}>
             <option value="zh-CN">{t("common.localeZhCN")}</option>
             <option value="en-US">{t("common.localeEnUS")}</option>
           </select>

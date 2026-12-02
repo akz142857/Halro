@@ -9,6 +9,7 @@ import {
   ErrorState,
   Field,
   InlineTestControl,
+  isStepUpPrompt,
   Loading,
   Modal,
   OverflowMenu,
@@ -406,7 +407,9 @@ function DeploymentRow({
     if (stateError) notify({ tone: "error", title: t("common.requestFailed"), description: localizedError(t, stateError) });
   }, [stateError, notify, t]);
   useEffect(() => {
-    if (removeError) notify({ tone: "error", title: t("common.requestFailed"), description: localizedError(t, removeError) });
+    if (removeError && !isStepUpPrompt(removeError)) {
+      notify({ tone: "error", title: t("common.requestFailed"), description: localizedError(t, removeError) });
+    }
   }, [removeError, notify, t]);
   // Newest first, and cancelled versions stay out: they never took effect and
   // never will, so they are not part of what this deployment charged.
@@ -2696,7 +2699,7 @@ function DeploymentForm({
                 <small>{saveBlockers.map((blocker) => t(`deployments.saveBlockers.${blocker}`)).join(" · ")}</small>
               </div>}
             </div>
-            <button type="button" className="button ghost" onClick={onClose}>{t("common.cancel")}</button>
+            <button type="button" className="button ghost" data-modal-close>{t("common.cancel")}</button>
             <button className={`button ${impact?.blocking ? "danger" : "primary"}`} disabled={mutation.isPending || preflight.isPending || !formValid}>
               {preflight.isPending
                 ? t("deployments.checkingRouteImpact")

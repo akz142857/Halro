@@ -9,8 +9,10 @@ import (
 )
 
 const (
-	maxStreamChunkBytes   = 64 << 10
-	maxStreamPendingBytes = 128 << 10
+	maxStreamChunkBytes     = 64 << 10
+	maxStreamPendingBytes   = 128 << 10
+	maxStreamChoices        = 64
+	maxStreamToolsPerChoice = 256
 )
 
 // Stream incrementally redacts semantic Chat Completions chunks. It keeps a
@@ -90,7 +92,10 @@ func (s *Stream) Process(chunk openaiapi.ChatCompletionResponse) ([]openaiapi.Ch
 	var leading, trailing []openaiapi.ChatCompletionResponse
 	for choiceIndex := range chunk.Choices {
 		choice := &chunk.Choices[choiceIndex]
-		state := s.choice(choice.Index)
+		state, err := s.choice(choice.Index)
+		if err != nil {
+			return nil, err
+		}
 		state.base = responseBase(chunk)
 		message := choice.Delta
 		if message == nil {
@@ -204,6 +209,9 @@ func (s *Stream) processMessage(state *streamChoice, message *openaiapi.Message)
 		if call.Index != nil {
 			key = *call.Index
 		}
+		if _, exists := state.toolMeta[key]; !exists && len(state.toolMeta) >= maxStreamToolsPerChoice {
+			return errors.New("stream redaction tool call index limit exceeded")
+		}
 		state.toolMeta[key] = mergeToolMeta(state.toolMeta[key], *call)
 		if call.Function.Arguments == "" {
 			continue
@@ -234,15 +242,18 @@ func (s *Stream) processMessage(state *streamChoice, message *openaiapi.Message)
 	return nil
 }
 
-func (s *Stream) choice(index int) *streamChoice {
+func (s *Stream) choice(index int) (*streamChoice, error) {
 	state := s.choices[index]
 	if state == nil {
+		if len(s.choices) >= maxStreamChoices {
+			return nil, errors.New("stream redaction choice index limit exceeded")
+		}
 		state = &streamChoice{
 			tools: make(map[int]*rollingString), toolMeta: make(map[int]openaiapi.ToolCall),
 		}
 		s.choices[index] = state
 	}
-	return state
+	return state, nil
 }
 
 func (s *Stream) newRolling(tool bool) *rollingString {

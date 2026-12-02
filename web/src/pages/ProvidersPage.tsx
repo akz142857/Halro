@@ -549,7 +549,7 @@ function ProviderEgressProxyRow({ proxy, providers, onEdit }: { proxy: ProviderE
           onConfirm={(reauth) => deletion.mutateAsync(reauth)}
         />
       </div>
-      {deletion.isError && <div className="proxy-feedback"><ErrorState error={deletion.error} /></div>}
+      {deletion.isError && !isStepUpPrompt(deletion.error) && <div className="proxy-feedback"><ErrorState error={deletion.error} /></div>}
     </article>
   );
 }
@@ -1243,7 +1243,7 @@ function CredentialForm({
         {stepUp.asked && <ReauthFields values={stepUp.values} onChange={stepUp.setValues} description={t("auth.stepUpSecurityControl")} />}
         </div>
         <div className="form-actions sticky-form-actions">
-          <button type="button" className="button ghost" disabled={mutation.isPending} onClick={onClose}>{t("common.cancel")}</button>
+          <button type="button" className="button ghost" disabled={mutation.isPending} data-modal-close>{t("common.cancel")}</button>
           <button className="button primary" disabled={mutation.isPending || policyRefreshPending || policyRefreshFailed || fixedRegionMismatch || !reauthReady}>
             {current ? t("providers.rotateSecurely") : t("providers.saveEncrypted")}
           </button>
@@ -1684,7 +1684,7 @@ function ProviderForm({
                 </span>
               </label>
             </div>
-            <button type="button" className="button ghost" disabled={mutation.isPending} onClick={onClose}>{t("common.cancel")}</button>
+            <button type="button" className="button ghost" disabled={mutation.isPending} data-modal-close>{t("common.cancel")}</button>
             {/* Every refusal reason is reported by the submit path rather than
                 by a disabled button, which states nothing about why. */}
             <button className="button primary" disabled={mutation.isPending || policyRefreshPending || policyRefreshFailed || fixedRegionMismatch || !reauthReady}>{current ? t("providers.save") : t("providers.createAndLoad")}</button>

@@ -631,6 +631,7 @@ func (h *Handler) messagesNativeStream(writer http.ResponseWriter, request *http
 		return
 	}
 	start()
+	_ = http.NewResponseController(writer).SetWriteDeadline(time.Now().Add(h.writeTimeout))
 	failure := anthropicapi.StreamEvent{Type: "error", Error: &anthropicapi.ErrorDetail{Type: "api_error", Message: "stream terminated safely"}}
 	payload, _ := json.Marshal(failure)
 	_ = encoder.Write(sse.Event{Event: "error", Data: payload})
@@ -685,6 +686,7 @@ func (h *Handler) messagesStream(writer http.ResponseWriter, request *http.Reque
 		return
 	}
 	start()
+	_ = http.NewResponseController(writer).SetWriteDeadline(time.Now().Add(h.writeTimeout))
 	failure := anthropicapi.StreamEvent{Type: "error", Error: &anthropicapi.ErrorDetail{Type: "api_error", Message: "stream terminated safely"}}
 	payload, _ := json.Marshal(failure)
 	_ = encoder.Write(sse.Event{Event: "error", Data: payload})

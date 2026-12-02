@@ -107,6 +107,8 @@ func (e *Engine) inspectString(policyID, scope, value string) error {
 // a policy verdict. The inspector reports how many bytes of the original are
 // confirmed unchanged instead, and the caller holds each event until the text it
 // carries falls inside that confirmed span.
+const maxInspectChannels = 256
+
 type StreamInspector struct {
 	stream   *Stream
 	channels map[string]*inspectChannel
@@ -190,6 +192,9 @@ func (i *StreamInspector) Confirmed(channel string) int64 {
 func (i *StreamInspector) advance(channel string, tool bool, piece string, final bool) (int64, error) {
 	state, exists := i.channels[channel]
 	if !exists {
+		if len(i.channels) >= maxInspectChannels {
+			return 0, errors.New("stream redaction channel limit exceeded")
+		}
 		state = &inspectChannel{rolling: i.stream.newRolling(tool)}
 		i.channels[channel] = state
 	}

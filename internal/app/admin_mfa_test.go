@@ -341,3 +341,38 @@ func TestAdministratorsRequiredMFAPolicyExemptsReadOnlyAccounts(t *testing.T) {
 		t.Fatalf("read_only MFA disable status=%d body=%s", disable.Code, disable.Body.String())
 	}
 }
+
+func TestPrimaryTOTPRespectsClusterWatermarkFloor(t *testing.T) {
+	cfg := testConfig(t)
+	if err := Initialize(cfg); err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := Open(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+	if err := os.MkdirAll(cfg.ClusterDirectoryPath(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	secret := []byte("12345678901234567890")
+	ciphertext, err := runtime.vault.EncryptAdminMFA("mfa_promoted", "admin", secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	step := now.Unix() / adminauth.TOTPPeriod
+	// Record the TOTP step in the Replica watermark file as if a Replica consumed it
+	// immediately before promotion, while Bolt still has LastAcceptedTimeStep == 0.
+	if err := writeTOTPWatermarks(cfg, map[string]int64{"mfa_promoted": step}); err != nil {
+		t.Fatal(err)
+	}
+	active := []domain.AdminMFAAuthenticator{{
+		ID: "mfa_promoted", Username: "admin", Type: domain.AdminMFATypeTOTP,
+		SecretCiphertext: ciphertext, Status: domain.AdminMFAStatusActive,
+	}}
+	code := adminauth.TOTPCode(secret, step)
+	if _, ok := runtime.verifyAnyTOTP(context.Background(), active, code, now); ok {
+		t.Fatal("Primary accepted a TOTP step already consumed in cluster/totp-watermark")
+	}
+}

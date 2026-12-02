@@ -99,7 +99,7 @@ func (s *Store) CreateFirstAdmin(
 	if err := ctx.Err(); err != nil {
 		return domain.AdminUser{}, err
 	}
-	err := s.update(func(tx *Tx) error {
+	err := s.updateContext(ctx, func(tx *Tx) error {
 		bucket := tx.Bucket(bucketAdminUsers)
 		if bucket.Stats().KeyN != 0 {
 			return ErrAdminInitialized
@@ -134,7 +134,7 @@ func (s *Store) CreateFirstAdminWithAuditIntent(
 		return domain.AdminUser{}, AdminBootstrapCompletion{}, false, err
 	}
 	created := false
-	err := s.update(func(tx *Tx) error {
+	err := s.updateContext(ctx, func(tx *Tx) error {
 		meta := tx.Bucket(bucketMeta)
 		if raw := meta.Get(keyAdminBootstrapCompletion); raw != nil {
 			var stored AdminBootstrapCompletion
@@ -301,7 +301,7 @@ func (s *Store) PutAdminSession(ctx context.Context, session domain.AdminSession
 	if err != nil {
 		return err
 	}
-	return s.update(func(tx *Tx) error {
+	return s.updateContext(ctx, func(tx *Tx) error {
 		return tx.Bucket(bucketAdminSessions).Put(session.IDHash[:], encoded)
 	})
 }
@@ -407,7 +407,7 @@ func (s *Store) DeleteAdminSession(ctx context.Context, hash [32]byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.update(func(tx *Tx) error {
+	return s.updateContext(ctx, func(tx *Tx) error {
 		return tx.Bucket(bucketAdminSessions).Delete(hash[:])
 	})
 }
@@ -416,7 +416,7 @@ func (s *Store) DeleteAdminSessionsForUser(ctx context.Context, username string)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.update(func(tx *Tx) error {
+	return s.updateContext(ctx, func(tx *Tx) error {
 		bucket := tx.Bucket(bucketAdminSessions)
 		cursor := bucket.Cursor()
 		for key, raw := cursor.First(); key != nil; key, raw = cursor.Next() {
@@ -443,7 +443,7 @@ func (s *Store) InvalidateAdminAuthenticationForRestore(ctx context.Context) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.update(func(tx *Tx) error {
+	return s.updateContext(ctx, func(tx *Tx) error {
 		users := tx.Bucket(bucketAdminUsers)
 		cursor := users.Cursor()
 		for key, raw := cursor.First(); key != nil; key, raw = cursor.Next() {
@@ -523,7 +523,7 @@ func (s *Store) AcceptAdminMFATimeStep(ctx context.Context, username, id string,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.update(func(tx *Tx) error {
+	return s.updateContext(ctx, func(tx *Tx) error {
 		bucket := tx.Bucket(bucketAdminMFAAuthenticators)
 		key := []byte(adminMFAKey(username, id))
 		raw := bucket.Get(key)
@@ -641,7 +641,7 @@ func (s *Store) PutAdminMFAChallenge(ctx context.Context, value domain.AdminMFAC
 	if err := value.Validate(); err != nil {
 		return err
 	}
-	return s.update(func(tx *Tx) error {
+	return s.updateContext(ctx, func(tx *Tx) error {
 		bucket := tx.Bucket(bucketAdminMFAChallenges)
 		cursor := bucket.Cursor()
 		for key, existingRaw := cursor.First(); key != nil; key, existingRaw = cursor.Next() {
@@ -668,7 +668,7 @@ func (s *Store) PutAdminMFAChallenge(ctx context.Context, value domain.AdminMFAC
 
 func (s *Store) ClaimAdminMFAChallenge(ctx context.Context, hash [32]byte, now time.Time) (domain.AdminMFAChallenge, error) {
 	var value domain.AdminMFAChallenge
-	err := s.update(func(tx *Tx) error {
+	err := s.updateContext(ctx, func(tx *Tx) error {
 		bucket := tx.Bucket(bucketAdminMFAChallenges)
 		raw := bucket.Get(hash[:])
 		if raw == nil {
@@ -698,7 +698,7 @@ func (s *Store) ClaimAdminMFAChallenge(ctx context.Context, hash [32]byte, now t
 }
 
 func (s *Store) CompleteAdminMFAChallenge(ctx context.Context, hash [32]byte) error {
-	return s.update(func(tx *Tx) error {
+	return s.updateContext(ctx, func(tx *Tx) error {
 		bucket := tx.Bucket(bucketAdminMFAChallenges)
 		raw := bucket.Get(hash[:])
 		if raw == nil {
@@ -731,11 +731,11 @@ func (s *Store) GetAdminMFAChallenge(ctx context.Context, hash [32]byte) (domain
 }
 
 func (s *Store) DeleteAdminMFAChallenge(ctx context.Context, hash [32]byte) error {
-	return s.update(func(tx *Tx) error { return tx.Bucket(bucketAdminMFAChallenges).Delete(hash[:]) })
+	return s.updateContext(ctx, func(tx *Tx) error { return tx.Bucket(bucketAdminMFAChallenges).Delete(hash[:]) })
 }
 
 func (s *Store) FailAdminMFAChallenge(ctx context.Context, hash [32]byte) error {
-	return s.update(func(tx *Tx) error {
+	return s.updateContext(ctx, func(tx *Tx) error {
 		bucket := tx.Bucket(bucketAdminMFAChallenges)
 		raw := bucket.Get(hash[:])
 		if raw == nil {
@@ -762,7 +762,7 @@ func (s *Store) FailAdminMFAChallenge(ctx context.Context, hash [32]byte) error 
 }
 
 func (s *Store) ActivateAdminMFAAuthenticator(ctx context.Context, username, id string, step int64, now time.Time, limit int) error {
-	return s.update(func(tx *Tx) error {
+	return s.updateContext(ctx, func(tx *Tx) error {
 		bucket := tx.Bucket(bucketAdminMFAAuthenticators)
 		prefix := []byte(username + "\x00")
 		active := 0
@@ -928,7 +928,7 @@ func setPendingMFAAuditTx(tx *Tx, user *domain.AdminUser, intent domain.AdminMFA
 }
 
 func (s *Store) ClearPendingAdminMFAAudit(ctx context.Context, username, eventID string) error {
-	return s.update(func(tx *Tx) error {
+	return s.updateContext(ctx, func(tx *Tx) error {
 		bucket := tx.Bucket(bucketAdminUsers)
 		raw := bucket.Get([]byte(username))
 		if raw == nil {

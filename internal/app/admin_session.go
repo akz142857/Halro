@@ -235,7 +235,17 @@ func (r *Runtime) loginReplicaAdmin(writer http.ResponseWriter, request *http.Re
 		return
 	}
 	if len(active) > 0 {
+		now := r.clockNow()
+		if locked, _ := r.stepUpExhausted(user.Username, now); locked {
+			r.logReplicaAdminAuthenticationFailure(user.Username, "mfa_rate_limited")
+			writer.Header().Set("Retry-After", "60")
+			writeJSON(writer, http.StatusTooManyRequests, map[string]string{"error": "too many failed authentication attempts"})
+			return
+		}
 		if _, reason, ok := r.verifyReplicaTOTP(active, input.TOTPCode, time.Now()); !ok {
+			if reason != "mfa_watermark_unavailable" {
+				r.recordStepUpFailure(user.Username, now)
+			}
 			r.logReplicaAdminAuthenticationFailure(user.Username, reason)
 			writeJSON(writer, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
 			return

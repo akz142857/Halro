@@ -1857,9 +1857,19 @@ func gracefullyShutdownHTTPServers(
 	activeProviderAttempts func() uint64,
 	recordTruncatedAttempts func(uint64) error,
 ) []error {
+	errs := make([]error, len(servers))
+	var wg sync.WaitGroup
+	for i, server := range servers {
+		wg.Add(1)
+		go func(idx int, srv shutdownHTTPServer) {
+			defer wg.Done()
+			errs[idx] = srv.Shutdown(ctx)
+		}(i, server)
+	}
+	wg.Wait()
 	var shutdownErrors []error
-	for _, server := range servers {
-		if err := server.Shutdown(ctx); err != nil {
+	for _, err := range errs {
+		if err != nil {
 			shutdownErrors = append(shutdownErrors, err)
 		}
 	}

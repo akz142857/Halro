@@ -2,7 +2,8 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useNotify } from "../notifications";
-import { api } from "../api";
+import { ApiError, api } from "../api";
+import { localizedError } from "../i18n/errors";
 import { applyAppearance } from "../theme";
 import type { AdminPreferences, Appearance, LocalePreference } from "../types";
 
@@ -79,7 +80,7 @@ export function AppearanceForm({ preferences }: { preferences: AdminPreferences 
       })
       .catch((err) => {
         if (id !== seq.current && queued.current === null) return;
-        void rollback(err instanceof Error ? err.message : t("settings.appearance.error"), target);
+        void rollback(err instanceof ApiError ? localizedError(t, err) : t("settings.appearance.error"), target);
       });
   };
 

@@ -1,9 +1,13 @@
 package bolt
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/akz142857/Halro/internal/domain"
+	"github.com/akz142857/Halro/internal/metadatajournal"
 )
 
 // TestEveryBucketOnDiskIsClassified walks a real, fully migrated database
@@ -412,5 +416,90 @@ func TestEveryCrossClassRuleIsShapedLikeItsName(t *testing.T) {
 					rule.local, companion)
 			}
 		}
+	}
+}
+
+func TestMetadataOpRequiresConfirmationCoversProviderDeploymentRouteLifecycle(t *testing.T) {
+	mustJSON := func(v any) []byte {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	for _, tc := range []struct {
+		name  string
+		kind  metadatajournal.OpKind
+		path  []string
+		value []byte
+		want  bool
+	}{
+		{
+			name: "delete provider",
+			kind: metadatajournal.OpDelete,
+			path: []string{string(bucketProviders)},
+			want: true,
+		},
+		{
+			name:  "disable provider",
+			kind:  metadatajournal.OpPut,
+			path:  []string{string(bucketProviders)},
+			value: mustJSON(domain.ProviderInstance{ID: "p1", Enabled: false}),
+			want:  true,
+		},
+		{
+			name:  "enabled provider update",
+			kind:  metadatajournal.OpPut,
+			path:  []string{string(bucketProviders)},
+			value: mustJSON(domain.ProviderInstance{ID: "p1", Enabled: true}),
+			want:  false,
+		},
+		{
+			name: "delete deployment",
+			kind: metadatajournal.OpDelete,
+			path: []string{string(bucketDeployments)},
+			want: true,
+		},
+		{
+			name:  "quarantine deployment pricing",
+			kind:  metadatajournal.OpPut,
+			path:  []string{string(bucketDeployments)},
+			value: mustJSON(domain.Deployment{ID: "d1", Enabled: true, PricingQuarantined: true}),
+			want:  true,
+		},
+		{
+			name:  "enabled healthy deployment",
+			kind:  metadatajournal.OpPut,
+			path:  []string{string(bucketDeployments)},
+			value: mustJSON(domain.Deployment{ID: "d1", Enabled: true}),
+			want:  false,
+		},
+		{
+			name: "delete route",
+			kind: metadatajournal.OpDelete,
+			path: []string{string(bucketRoutes)},
+			want: true,
+		},
+		{
+			name:  "disable route",
+			kind:  metadatajournal.OpPut,
+			path:  []string{string(bucketRoutes)},
+			value: mustJSON(domain.Route{ID: "r1", Enabled: false}),
+			want:  true,
+		},
+		{
+			name:  "enabled route",
+			kind:  metadatajournal.OpPut,
+			path:  []string{string(bucketRoutes)},
+			value: mustJSON(domain.Route{ID: "r1", Enabled: true}),
+			want:  false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := metadataOpRequiresConfirmation(tc.kind, tc.path, nil, tc.value); got != tc.want {
+				t.Fatalf("metadataOpRequiresConfirmation(%s) = %t, want %t", tc.name, got, tc.want)
+			}
+		})
 	}
 }

@@ -3,6 +3,7 @@ package redaction
 import (
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -92,5 +93,21 @@ func TestStreamInspectorRefusesTextTheBaselineWouldRewrite(t *testing.T) {
 	// ends without it leaves exactly this case uninspected.
 	if _, err := inspector.Close("0:text_delta"); !errors.Is(err, ErrPolicyRejected) {
 		t.Fatalf("want the joined secret refused on close, got %v", err)
+	}
+}
+
+func TestStreamInspectorRejectsTooManyChannels(t *testing.T) {
+	engine := NewDefault()
+	inspector, err := engine.NewStreamInspector("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range maxInspectChannels {
+		if _, err := inspector.Push("ch:"+strconv.Itoa(i), false, "ok"); err != nil {
+			t.Fatalf("channel %d failed unexpectedly: %v", i, err)
+		}
+	}
+	if _, err := inspector.Push("ch:overflow", false, "ok"); err == nil || !strings.Contains(err.Error(), "channel limit") {
+		t.Fatalf("expected channel limit error past %d channels, got %v", maxInspectChannels, err)
 	}
 }

@@ -66,10 +66,11 @@ type deferredEngine struct {
 	// process shutting down both arrive as a cancelled worker context, and they
 	// owe the caller different answers.
 	runCtx context.Context
-	// blocked says a worker handed its record back to the queue because the
-	// Project was at a limit. It is what stops the dispatcher from spinning: the
-	// record really is ready to run, and nothing but time will change that.
-	blocked atomic.Bool
+	// Per-project admission cooldown: when one Project hits its TPM or
+	// concurrency limit, only that Project backs off; healthy Projects continue
+	// dispatching immediately instead of sharing a global 5s stall.
+	cooldownMu sync.Mutex
+	cooldowns  map[string]deferredProjectCooldown
 	// Counters for the two outcomes an operator cannot otherwise see. An expiry
 	// writes no ledger event and its record is reaped within the hour, so
 	// without this the only trace of a submission that waited out its TTL is a
@@ -109,15 +110,55 @@ func (s *Service) DeferredMetrics() DeferredMetrics {
 	}
 }
 
+type deferredProjectCooldown struct {
+	until   time.Time
+	backoff time.Duration
+}
+
 func newDeferredEngine(service *Service, workers int) *deferredEngine {
 	if workers <= 0 {
 		workers = deferredDefaultWorkers
 	}
 	return &deferredEngine{
-		service: service,
-		signal:  make(chan struct{}, 1),
-		slots:   make(chan struct{}, workers),
+		service:   service,
+		signal:    make(chan struct{}, 1),
+		slots:     make(chan struct{}, workers),
+		cooldowns: make(map[string]deferredProjectCooldown),
 	}
+}
+
+func (e *deferredEngine) recordProjectBlocked(projectID string) {
+	now := e.service.now()
+	e.cooldownMu.Lock()
+	entry := e.cooldowns[projectID]
+	if entry.backoff < deferredRetryFloor {
+		entry.backoff = deferredRetryFloor
+	} else {
+		entry.backoff = min(entry.backoff*2, deferredRetryCeiling)
+	}
+	entry.until = now.Add(entry.backoff)
+	e.cooldowns[projectID] = entry
+	e.cooldownMu.Unlock()
+}
+
+func (e *deferredEngine) clearProjectCooldown(projectID string) {
+	e.cooldownMu.Lock()
+	delete(e.cooldowns, projectID)
+	e.cooldownMu.Unlock()
+}
+
+func (e *deferredEngine) projectCooldownRemaining(projectID string, now time.Time) time.Duration {
+	e.cooldownMu.Lock()
+	entry, ok := e.cooldowns[projectID]
+	if ok && !now.Before(entry.until) {
+		delete(e.cooldowns, projectID)
+		ok = false
+	}
+	e.cooldownMu.Unlock()
+	if !ok {
+		return 0
+	}
+	return entry.until.Sub(now)
 }
 
 // nudge wakes the dispatcher without blocking. A signal already pending means
@@ -157,16 +198,17 @@ func (s *Service) RunDeferredResponses(ctx context.Context) {
 			default:
 			}
 		}
-		// Work left behind means the instance is at its worker ceiling or a
-		// Project is at its TPM or concurrency limit. Backing off keeps the
-		// dispatcher from scanning bbolt in a tight loop for as long as that
-		// lasts; a fresh submission still wakes it immediately through nudge.
-		left := engine.dispatch(ctx)
-		if engine.blocked.Swap(false) {
-			left = true
-		}
+		// Work left behind means either the worker pool is saturated or some
+		// Projects are cooling down after hitting their TPM/concurrency limits.
+		// Cooldown is tracked per Project so one saturated tenant never stalls
+		// healthy Projects behind a global 5s backoff.
+		left, nextWake := engine.dispatch(ctx)
 		if left {
-			backoff = min(backoff*2, deferredRetryCeiling)
+			if nextWake > 0 {
+				backoff = min(max(nextWake, deferredRetryFloor), deferredRetryCeiling)
+			} else {
+				backoff = min(backoff*2, deferredRetryCeiling)
+			}
 		} else {
 			backoff = deferredRetryFloor
 		}
@@ -222,18 +264,22 @@ func interleaveByProject(pending []domain.ProviderResource) []domain.ProviderRes
 	return interleaved
 }
 
-// dispatch starts what it can and reports whether anything was left waiting.
-func (e *deferredEngine) dispatch(ctx context.Context) bool {
+// dispatch starts what it can and reports whether anything was left waiting
+// (and, if waiting on per-project cooldowns, the earliest wakeup duration).
+func (e *deferredEngine) dispatch(ctx context.Context) (bool, time.Duration) {
 	pending, err := e.service.resources.PendingDeferredResponses(ctx, "")
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
 			e.service.logger.Error("deferred response queue could not be read", "error", err)
 		}
-		return false
+		return false, 0
 	}
+	now := e.service.now()
+	var earliestCooldown time.Duration
+	deferredByCooldown := false
 	for _, record := range interleaveByProject(pending) {
 		if ctx.Err() != nil {
-			return false
+			return false, 0
 		}
 		if _, busy := e.running.Load(record.ID); busy {
 			continue
@@ -242,7 +288,7 @@ func (e *deferredEngine) dispatch(ctx context.Context) bool {
 		// than left queued. ExpiryReapable refuses to reap anything that is not
 		// terminal — correctly, since a queued record is still work Halro owes —
 		// so nothing else would ever clear it.
-		if !record.ExpiresAt.After(e.service.now()) {
+		if !record.ExpiresAt.After(now) {
 			e.expired.Add(1)
 			if err := e.service.finishDeferred(ctx, record, domain.DeferredFailed, "deferred_response_expired",
 				"the request expired before it could be run", nil); err != nil {
@@ -253,10 +299,17 @@ func (e *deferredEngine) dispatch(ctx context.Context) bool {
 		if record.Status != domain.DeferredQueued {
 			continue
 		}
+		if wait := e.projectCooldownRemaining(record.ProjectID, now); wait > 0 {
+			deferredByCooldown = true
+			if earliestCooldown == 0 || wait < earliestCooldown {
+				earliestCooldown = wait
+			}
+			continue
+		}
 		select {
 		case e.slots <- struct{}{}:
 		default:
-			return true
+			return true, earliestCooldown
 		}
 		workerCtx, cancel := context.WithCancel(ctx)
 		e.running.Store(record.ID, cancel)
@@ -269,14 +322,13 @@ func (e *deferredEngine) dispatch(ctx context.Context) bool {
 				<-e.slots
 			}()
 			if e.service.runDeferredResponse(workerCtx, record) {
-				// Handed back to the queue because a limit was full. Waking the
-				// dispatcher now would pick the same record up again
-				// immediately and be refused again — a hot loop against bbolt
-				// and the limiter for as long as the Project stays at its
-				// ceiling. The timer retries instead, and backs off.
-				e.blocked.Store(true)
+				// Back off only this Project while nudging the dispatcher so a
+				// healthy Project can immediately reuse the freed worker slot.
+				e.recordProjectBlocked(record.ProjectID)
+				e.nudge()
 				return
 			}
+			e.clearProjectCooldown(record.ProjectID)
 			// A freed slot is only useful if something notices. Waking the
 			// dispatcher here is what turns the worker count into a moving
 			// pipeline rather than a batch that drains and then waits out the
@@ -284,7 +336,7 @@ func (e *deferredEngine) dispatch(ctx context.Context) bool {
 			e.nudge()
 		}(record)
 	}
-	return false
+	return deferredByCooldown, earliestCooldown
 }
 
 // recover decides what the previous process left behind.

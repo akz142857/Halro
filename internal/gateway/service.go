@@ -2386,12 +2386,18 @@ func (s *Service) inspectOutboundJSON(policyID string, payload json.RawMessage) 
 // of text it carries falls inside that confirmed span. Events therefore queue
 // briefly — bounded by the widest rule, not by the block — and an event whose
 // text turns out to need rewriting is never emitted at all.
+const (
+	maxNativeStreamQueueEvents = 1024
+	maxNativeStreamQueueBytes  = 4 << 20
+)
+
 type nativeStreamGate struct {
 	inspector           *redaction.StreamInspector
 	policyID            string
 	service             *Service
 	emit                func(anthropicapi.RawStreamEvent) error
 	queue               []gatedStreamEvent
+	queuedBytes         int64
 	pushed              map[string]int64
 	confirmed           map[string]int64
 	observedOutputBytes int64
@@ -2438,7 +2444,9 @@ func (g *nativeStreamGate) Accept(event anthropicapi.RawStreamEvent, payload jso
 		}
 		g.pushed[channel] += int64(len(text))
 		g.confirmed[channel] = confirmed
-		g.queue = append(g.queue, gatedStreamEvent{event: anthropicapi.RawStreamEvent{Type: event.Type, Data: payload}, channel: channel, need: g.pushed[channel]})
+		if err := g.enqueue(gatedStreamEvent{event: anthropicapi.RawStreamEvent{Type: event.Type, Data: payload}, channel: channel, need: g.pushed[channel]}); err != nil {
+			return err
+		}
 	default:
 		// Every event that is not incremental text arrives whole, so it gets the
 		// same raw-JSON walk the unary path uses. Without it a content_block_start
@@ -2455,9 +2463,25 @@ func (g *nativeStreamGate) Accept(event anthropicapi.RawStreamEvent, payload jso
 				return err
 			}
 		}
-		g.queue = append(g.queue, gatedStreamEvent{event: anthropicapi.RawStreamEvent{Type: event.Type, Data: payload}})
+		if err := g.enqueue(gatedStreamEvent{event: anthropicapi.RawStreamEvent{Type: event.Type, Data: payload}}); err != nil {
+			return err
+		}
 	}
 	return g.drain()
+}
+
+func (g *nativeStreamGate) enqueue(item gatedStreamEvent) error {
+	nextBytes := g.queuedBytes + int64(len(item.event.Data))
+	if len(g.queue) >= maxNativeStreamQueueEvents || nextBytes > maxNativeStreamQueueBytes {
+		return &provider.Error{
+			Class:     provider.ErrorMalformed,
+			Ambiguous: true,
+			Message:   "native stream exceeded outbound inspection buffer limit",
+		}
+	}
+	g.queue = append(g.queue, item)
+	g.queuedBytes = nextBytes
+	return nil
 }
 
 // Finish closes every open channel and releases what that confirms. A stream
@@ -2503,11 +2527,19 @@ func (g *nativeStreamGate) drain() error {
 		if head.channel != "" && g.confirmed[head.channel] < head.need {
 			return nil
 		}
+		g.queue[0] = gatedStreamEvent{}
 		g.queue = g.queue[1:]
+		g.queuedBytes -= int64(len(head.event.Data))
+		if g.queuedBytes < 0 {
+			g.queuedBytes = 0
+		}
 		if err := g.emit(head.event); err != nil {
 			return err
 		}
 		g.emitted = true
+	}
+	if len(g.queue) == 0 {
+		g.queue = g.queue[:0]
 	}
 	return nil
 }

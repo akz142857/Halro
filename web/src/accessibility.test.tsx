@@ -18,6 +18,7 @@ describe("admin accessibility baseline", () => {
       </QueryClientProvider>,
     );
     expect(screen.getByRole("link", { name: "跳到主要内容" })).toHaveAttribute("href", "#main-content");
+    expect(screen.getByRole("link", { name: "Halro 运行总览" })).toHaveAttribute("href", "/admin");
     expect(screen.getByRole("navigation", { name: "主导航" })).toBeVisible();
     expect(Array.from(screen.getByRole("navigation", { name: "主导航" }).querySelectorAll("a")).map((link) => link.textContent)).toEqual([
       "运行总览", "凭据与服务商", "模型部署", "模型路由", "安全策略", "项目与密钥", "开发者工作台", "用量与调用", "运行治理", "告警与审计", "集群状态", "设置与状态",
