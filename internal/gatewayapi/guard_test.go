@@ -135,8 +135,8 @@ func TestProjectCeilingRefusesThroughTheEndpointEnvelope(t *testing.T) {
 
 	handler.GuardOpenAI(http.HandlerFunc(handler.ChatCompletions)).ServeHTTP(response, request)
 
-	if response.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400 (%s)", response.Code, response.Body)
+	if response.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413 (%s)", response.Code, response.Body)
 	}
 	var envelope openaiapi.ErrorEnvelope
 	if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {

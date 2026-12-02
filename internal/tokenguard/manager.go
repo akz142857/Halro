@@ -821,12 +821,19 @@ func (m *Manager) PruneIdle(now time.Time, idleTTL time.Duration) int {
 
 func (m *Manager) pruneIdleLocked(now time.Time, idleTTL time.Duration) int {
 	cutoff := now.Add(-idleTTL)
+	// Subjects with an initialized EWMA baseline are kept longer than ephemeral
+	// idle subjects so active tenants keep their learned baseline across quiet
+	// periods, but still expire after 7 days of total inactivity so deleted or
+	// churned keys cannot leak memory forever.
+	baselineTTL := max(idleTTL*24, 7*24*time.Hour)
+	baselineCutoff := now.Add(-baselineTTL)
 	removed := 0
 	for key, current := range m.subjects {
 		current.mu.Lock()
 		m.expireBuckets(current, now)
-		idle := current.inFlight == 0 && current.status != StatusTemporarilyBlocked && current.violations == 0 &&
-			len(current.buckets) == 0 && !current.baseline.Initialized && !current.lastSeen.After(cutoff)
+		noActiveState := current.inFlight == 0 && current.status != StatusTemporarilyBlocked && current.violations == 0 && len(current.buckets) == 0
+		idle := noActiveState && ((!current.baseline.Initialized && !current.lastSeen.After(cutoff)) ||
+			(current.baseline.Initialized && !current.lastSeen.After(baselineCutoff)))
 		current.mu.Unlock()
 		if idle {
 			delete(m.subjects, key)

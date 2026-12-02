@@ -81,9 +81,7 @@ type Runtime struct {
 	// that did not land. It is the loud half of the signal the pending gauge
 	// gives quietly.
 	auditDeliveryFailures atomic.Uint64
-	auditBatchMu          sync.Mutex
-	auditBatchPending     []adminAuditRequest
-	auditBatchRunning     bool
+	auditBatch            adminAuditBatcher
 	gatewayHandlerOnce    sync.Once
 	gatewayHandlerValue   http.Handler
 	adminTopologyMu       sync.Mutex
@@ -1954,6 +1952,7 @@ func (r *Runtime) Close() error {
 		// whether the next start finds a clean directory.
 		r.logger.Info("closing runtime")
 		r.draining.Store(true)
+		r.closeAdminAuditBatches()
 		if r.replication != nil && r.replication.role == replication.RoleReplica {
 			r.stopBackgroundWork(context.Background())
 			// The same as a Standalone shutdown: what the collector applied

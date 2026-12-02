@@ -98,18 +98,12 @@ func (r *Runtime) sealLedgerGeneration() {
 	}
 }
 
-// compactLedgerSegments compresses one sealed generation per tick.
-//
-// One, not all: compaction competes with a process that is also serving
-// requests, and a backlog of generations should be worked off over several
-// ticks rather than in one long stall.
-//
-// The bar is that everything in the generation has reached both derivatives —
-// the Parquet archive and the durable usage checkpoint. Compaction does not
-// need it to be correct (the bytes are proven identical before anything points
-// at the compressed copy), but a generation past that bar is one an operator
-// can move off the box, and compacting in the same order makes "compressed"
-// and "safe to move" mean the same thing.
+const maxCompactSegmentsPerTick = 8
+
+// compactLedgerSegments compresses up to maxCompactSegmentsPerTick eligible
+// sealed generations per tick so high-throughput workloads (>24 req/s) do not
+// accumulate an unbounded backlog of uncompressed WAL generations while still
+// bounding per-tick CPU work.
 func (r *Runtime) compactLedgerSegments() {
 	seal := r.config.Ledger.Seal
 	if !seal.Enabled || !seal.Compress {
@@ -123,7 +117,11 @@ func (r *Runtime) compactLedgerSegments() {
 	if !ok {
 		return
 	}
+	compactedCount := 0
 	for _, segment := range segments {
+		if compactedCount >= maxCompactSegmentsPerTick {
+			return
+		}
 		if segment.Compressed || segment.LastSequence > through {
 			continue
 		}
@@ -133,9 +131,9 @@ func (r *Runtime) compactLedgerSegments() {
 				"generation", segment.Generation, "error", err)
 			return
 		}
+		compactedCount++
 		r.logger.Info("ledger generation compacted",
 			"generation", compacted.Generation, "bytes", compacted.Length, "file", compacted.File)
-		return
 	}
 }
 

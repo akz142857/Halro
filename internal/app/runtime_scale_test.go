@@ -103,8 +103,10 @@ const (
 	// 81: haWriteResponses. A fixed-size, low-cardinality set of Gateway HTTP
 	// outcome counters. The Gateway wrapper writes it and Metrics reads it;
 	// keeping it on Runtime gives both one process-wide observation.
-	runtimeFieldBudget = 81
-	runtimeMutexBudget = 10
+	// 79/9: auditBatch now groups the admin audit batching mutex, pending slice,
+	// running/closed flags, and shutdown WaitGroup into one adminAuditBatcher.
+	runtimeFieldBudget = 79
+	runtimeMutexBudget = 9
 )
 
 func TestRuntimeStaysWithinItsDeclaredBreadth(t *testing.T) {

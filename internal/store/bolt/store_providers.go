@@ -725,6 +725,66 @@ func (s *Store) DeleteProviderResource(ctx context.Context, projectID, id string
 	})
 }
 
+// ProviderResourceRef identifies a single persisted ProviderResource record.
+type ProviderResourceRef struct {
+	ProjectID string
+	ID        string
+}
+
+const providerResourceDeleteChunk = 500
+
+// DeleteProviderResourcesBatch deletes multiple ProviderResource records and
+// their matching idempotency index entries in chunked Bolt write transactions,
+// avoiding one fsync per expired record during TTL reaping.
+func (s *Store) DeleteProviderResourcesBatch(ctx context.Context, refs []ProviderResourceRef) (int, error) {
+	if len(refs) == 0 {
+		return 0, nil
+	}
+	deleted := 0
+	for start := 0; start < len(refs); start += providerResourceDeleteChunk {
+		if err := ctx.Err(); err != nil {
+			return deleted, err
+		}
+		end := min(start+providerResourceDeleteChunk, len(refs))
+		chunk := refs[start:end]
+		chunkDeleted := 0
+		if err := s.updateContext(ctx, func(tx *Tx) error {
+			bucket := tx.Bucket(bucketProviderResources)
+			index := tx.Bucket(bucketProviderResourceIdem)
+			for _, ref := range chunk {
+				raw := bucket.Get([]byte(ref.ID))
+				if raw == nil {
+					continue
+				}
+				var resource domain.ProviderResource
+				if err := json.Unmarshal(raw, &resource); err != nil {
+					return err
+				}
+				if resource.ProjectID != ref.ProjectID {
+					continue
+				}
+				if resource.IdempotencyKeyHash != ([32]byte{}) {
+					indexKey := providerResourceIdemKey(resource.ProjectID, resource.Kind, resource.IdempotencyKeyHash)
+					if holder := index.Get(indexKey); bytes.Equal(holder, []byte(ref.ID)) {
+						if err := index.Delete(indexKey); err != nil {
+							return err
+						}
+					}
+				}
+				if err := bucket.Delete([]byte(ref.ID)); err != nil {
+					return err
+				}
+				chunkDeleted++
+			}
+			return nil
+		}); err != nil {
+			return deleted, err
+		}
+		deleted += chunkDeleted
+	}
+	return deleted, nil
+}
+
 func (s *Store) ExpiredProviderResources(ctx context.Context, now time.Time) ([]domain.ProviderResource, error) {
 	var expired []domain.ProviderResource
 	err := s.view(func(tx *Tx) error {

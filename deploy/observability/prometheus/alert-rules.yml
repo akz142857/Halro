@@ -853,3 +853,38 @@ groups:
         annotations:
           summary: A Halro SIGHUP reload item is failing and the previous value is still in force
           runbook_url: /docs/observability/operations-runbook.md#halroreloadfailing
+      - alert: HalroUsageHistoryRowAuthFailure
+        expr: increase(halro_usage_history_row_auth_failures_total[15m]) > 0
+        for: 0m
+        labels: {severity: critical, service: halro, owner: security, category: accounting}
+        annotations:
+          summary: Halro detected Usage History row authentication failures
+          runbook_url: /docs/observability/operations-runbook.md#halrousagehistoryrowauthfailure
+      - alert: HalroUsageHistoryReconcileMismatch
+        expr: increase(halro_usage_history_reconcile_mismatches_total[15m]) > 0
+        for: 0m
+        labels: {severity: critical, service: halro, owner: sre, category: accounting}
+        annotations:
+          summary: Halro Usage History reconciliation diverged from the authoritative Ledger
+          runbook_url: /docs/observability/operations-runbook.md#halrousagehistoryreconcilemismatch
+      - alert: HalroPricingQuarantinedDeployment
+        expr: halro_pricing_quarantined_deployments > 0
+        for: 1m
+        labels: {severity: critical, service: halro, owner: sre, category: cost}
+        annotations:
+          summary: One or more Halro Deployments are quarantined due to pricing clock or restore anomaly
+          runbook_url: /docs/observability/operations-runbook.md#halropricingquarantineddeployment
+      - alert: HalroTokenGuardEventsDropped
+        expr: increase(halro_token_guard_events_dropped_total[15m]) > 0
+        for: 5m
+        labels: {severity: warning, service: halro, owner: security, category: security}
+        annotations:
+          summary: Halro dropped Token Guard security events before alert dispatch
+          runbook_url: /docs/observability/operations-runbook.md#halrotokenguardeventsdropped
+      - alert: HalroLedgerStateSnapshotFailing
+        expr: increase(halro_ledger_state_snapshot_failures_total[15m]) > 0
+        for: 5m
+        labels: {severity: warning, service: halro, owner: sre, category: accounting}
+        annotations:
+          summary: Halro failed to write Ledger accounting state snapshots
+          runbook_url: /docs/observability/operations-runbook.md#halroledgerstatesnapshotfailing

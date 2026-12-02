@@ -98,3 +98,42 @@ func TestKMSMasterKeyRotationRefusesRetainedProviderObjectBeforeMutation(t *test
 		t.Fatalf("retained provider object changed after refusal: %q %v", plaintext, err)
 	}
 }
+
+func TestPurgeRetainedCiphertextUnblocksEmergencyMasterKeyRotation(t *testing.T) {
+	cfg, newKeyFile, _, _, oldKey, oldAuditKey := rotationFixture(t)
+	defer clear(oldKey)
+	defer clear(oldAuditKey)
+	oldVault, err := vault.New(oldKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oldVault.Close()
+	captures, err := failurecapture.Open(oldVault, failurecapture.Options{
+		Root: filepath.Join(cfg.Storage.DataDir, "failures"), MaxBytes: 4096,
+		MaxRecordsPerDay: 10, Retain: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := captures.Put(failurecapture.Record{
+		RequestID: "req_emergency_purge", ProjectID: "project_emergency",
+		Outcome: "failed", Request: []byte(`{"prompt":"retained"}`),
+	}); err != nil || !ok {
+		t.Fatalf("put capture = %t, %v", ok, err)
+	}
+
+	if _, err := RotateMasterKey(context.Background(), cfg, newKeyFile); !errors.Is(err, errRetainedVaultCiphertext) {
+		t.Fatalf("expected retained ciphertext refusal before purge, got %v", err)
+	}
+
+	purged, err := PurgeRetainedCiphertext(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("PurgeRetainedCiphertext failed: %v", err)
+	}
+	if purged.FailureFilesRemoved == 0 {
+		t.Fatalf("expected failure files to be removed, got %+v", purged)
+	}
+	if _, err := RotateMasterKey(context.Background(), cfg, newKeyFile); err != nil {
+		t.Fatalf("RotateMasterKey failed after emergency purge: %v", err)
+	}
+}

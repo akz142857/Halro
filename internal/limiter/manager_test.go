@@ -169,6 +169,24 @@ func TestTPMReconcileRefundsUnusedCapacityAndChargesOverageDebt(t *testing.T) {
 		}
 		lease.Release()
 	})
+	t.Run("limit edit preserves negative overage debt", func(t *testing.T) {
+		manager := New()
+		project := domain.Project{ID: "debt", TPM: 10}
+		lease, err := manager.Acquire(project, 10, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Actual usage exceeded the bucket by 50 tokens -> tokens = -50.
+		if err := lease.Reconcile(60, now); err != nil {
+			t.Fatal(err)
+		}
+		lease.Release()
+		// Editing the limit must not wipe the -50 debt and allow immediate traffic.
+		edited := domain.Project{ID: "debt", TPM: 20}
+		if _, err := manager.Acquire(edited, 1, now); !errors.Is(err, ErrTPM) {
+			t.Fatalf("expected ErrTPM while negative debt remains after limit edit, got %v", err)
+		}
+	})
 }
 
 // The deferred tier charges RPM when a submission arrives and TPM plus

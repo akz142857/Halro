@@ -200,18 +200,33 @@ func refill(value *bucket, limit int64, now time.Time) {
 		value.last = now
 		return
 	}
-	if value.limit != limit || value.last.IsZero() {
+	if value.last.IsZero() {
 		value.limit = limit
 		value.tokens = float64(limit)
 		value.last = now
 		return
 	}
 	if now.Before(value.last) {
+		value.limit = limit
+		if value.tokens > float64(limit) {
+			value.tokens = float64(limit)
+		}
 		value.last = now
 		return
 	}
 	elapsed := now.Sub(value.last).Seconds()
-	value.tokens += elapsed * float64(limit) / 60
+	oldLimit := value.limit
+	rateLimit := oldLimit
+	if rateLimit <= 0 {
+		rateLimit = limit
+	}
+	value.tokens += elapsed * float64(rateLimit) / 60
+	// Raising a limit grants the added headroom when the bucket is non-negative,
+	// but never forgives negative overage debt accrued prior to the limit edit.
+	if limit > oldLimit && oldLimit > 0 && value.tokens >= 0 {
+		value.tokens += float64(limit - oldLimit)
+	}
+	value.limit = limit
 	if value.tokens > float64(limit) {
 		value.tokens = float64(limit)
 	}

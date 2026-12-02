@@ -928,3 +928,48 @@ func TestLedgerHotStateLimitIsDefaultedAndBounded(t *testing.T) {
 		}
 	}
 }
+
+func TestMinimalYAMLDefaultsAndSafetyBounds(t *testing.T) {
+	// F-38: minimal YAML omitting ledger.seal must keep sealing enabled.
+	decoded, err := Decode(strings.NewReader("server:\n  gateway_listen: 127.0.0.1:8080\n  admin_listen: 127.0.0.1:8081\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := decoded.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if !decoded.Ledger.Seal.Enabled || !decoded.Ledger.Seal.Compress {
+		t.Fatalf("minimal YAML disabled ledger sealing: %+v", decoded.Ledger.Seal)
+	}
+	if decoded.Admin.DeveloperWorkbench != "enabled" {
+		t.Fatalf("loopback admin listener workbench = %q, want enabled", decoded.Admin.DeveloperWorkbench)
+	}
+
+	// Explicit ledger.seal.enabled: false must still be respected.
+	disabledSeal, err := Decode(strings.NewReader("ledger:\n  seal:\n    enabled: false\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disabledSeal.Ledger.Seal.Enabled {
+		t.Fatal("explicit ledger.seal.enabled: false was overwritten")
+	}
+
+	// F-23: non-loopback Admin listener defaults developer_workbench to disabled.
+	exposed, err := Decode(strings.NewReader("server:\n  admin_listen: 0.0.0.0:8081\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := exposed.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if exposed.Admin.DeveloperWorkbench != "disabled" {
+		t.Fatalf("non-loopback admin listener workbench = %q, want disabled", exposed.Admin.DeveloperWorkbench)
+	}
+
+	// F-38: usage.console_window_days > MaxConsoleWindowDays must fail Validate.
+	tooWide := Default()
+	tooWide.Usage.ConsoleWindowDays = MaxConsoleWindowDays + 1
+	if err := tooWide.Validate(LoadOptions{}); err == nil || !strings.Contains(err.Error(), "console_window_days") {
+		t.Fatalf("console_window_days=%d err=%v, want validation error", tooWide.Usage.ConsoleWindowDays, err)
+	}
+}

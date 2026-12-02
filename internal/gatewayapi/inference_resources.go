@@ -62,7 +62,11 @@ func renderAsyncInvoke(value provider.AsyncInvokeObject) asyncInvokeResponse {
 
 func (h *Handler) inferenceResourcesJSON(writer http.ResponseWriter, request *http.Request, decode func(*json.Decoder) (any, error), invoke func(context.Context, string, any) (any, error)) {
 	writer.Header().Set("Cache-Control", "no-store")
-	request, ok := h.withSourceIP(writer, request)
+	request, ok := withOpenAIRequestID(writer, request)
+	if !ok {
+		return
+	}
+	request, ok = h.withSourceIP(writer, request)
 	if !ok {
 		return
 	}
@@ -79,8 +83,14 @@ func (h *Handler) inferenceResourcesJSON(writer http.ResponseWriter, request *ht
 	request.Body = http.MaxBytesReader(writer, request.Body, h.maxRequestBytes)
 	decoded, err := decode(json.NewDecoder(request.Body))
 	if err != nil {
+		status := http.StatusBadRequest
+		code := "invalid_request_error"
 		message, param := decodeProblem(err)
-		writeError(writer, 400, "invalid_request_error", message, param)
+		var maxBytesError *http.MaxBytesError
+		if errors.As(err, &maxBytesError) {
+			status, code, message, param = http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds the configured limit", nil
+		}
+		writeError(writer, status, code, message, param)
 		return
 	}
 	request = request.WithContext(requestmeta.WithInboundRequest(request.Context(), decoded))
@@ -130,11 +140,15 @@ func (h *Handler) CancelAsyncInvoke(w http.ResponseWriter, r *http.Request) {
 }
 func (h *Handler) asyncAction(w http.ResponseWriter, r *http.Request, cancelAsync bool) {
 	w.Header().Set("Cache-Control", "no-store")
+	r, ok := withOpenAIRequestID(w, r)
+	if !ok {
+		return
+	}
 	if h.inferenceResources == nil {
 		writeError(w, 501, "unsupported_feature", "Phase 2 API is unavailable", nil)
 		return
 	}
-	r, ok := h.withSourceIP(w, r)
+	r, ok = h.withSourceIP(w, r)
 	if !ok {
 		return
 	}
@@ -161,11 +175,15 @@ func (h *Handler) asyncAction(w http.ResponseWriter, r *http.Request, cancelAsyn
 }
 func (h *Handler) Speech(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	r, ok := withOpenAIRequestID(w, r)
+	if !ok {
+		return
+	}
 	if h.inferenceResources == nil {
 		writeError(w, 501, "unsupported_feature", "Phase 2 API is unavailable", nil)
 		return
 	}
-	r, ok := h.withSourceIP(w, r)
+	r, ok = h.withSourceIP(w, r)
 	if !ok {
 		return
 	}
@@ -177,8 +195,14 @@ func (h *Handler) Speech(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, h.maxRequestBytes)
 	decoded, err := openaiapi.DecodeSpeechRequest(json.NewDecoder(r.Body))
 	if err != nil {
+		status := http.StatusBadRequest
+		code := "invalid_request_error"
 		message, param := decodeProblem(err)
-		writeError(w, 400, "invalid_request_error", message, param)
+		var maxBytesError *http.MaxBytesError
+		if errors.As(err, &maxBytesError) {
+			status, code, message, param = http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds the configured limit", nil
+		}
+		writeError(w, status, code, message, param)
 		return
 	}
 	r = r.WithContext(requestmeta.WithInboundRequest(r.Context(), decoded))
@@ -199,11 +223,15 @@ func (h *Handler) Speech(w http.ResponseWriter, r *http.Request) {
 }
 func (h *Handler) Transcriptions(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	r, ok := withOpenAIRequestID(w, r)
+	if !ok {
+		return
+	}
 	if h.inferenceResources == nil {
 		writeError(w, 501, "unsupported_feature", "Phase 2 API is unavailable", nil)
 		return
 	}
-	r, ok := h.withSourceIP(w, r)
+	r, ok = h.withSourceIP(w, r)
 	if !ok {
 		return
 	}
@@ -236,7 +264,7 @@ func (h *Handler) Transcriptions(w http.ResponseWriter, r *http.Request) {
 		}
 		data, err := io.ReadAll(io.LimitReader(part, h.maxRequestBytes+1))
 		if err != nil || int64(len(data)) > h.maxRequestBytes {
-			writeError(w, 400, "request_too_large", "multipart field exceeds limit", nil)
+			writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "multipart field exceeds limit", nil)
 			return
 		}
 		name := part.FormName()
@@ -298,11 +326,15 @@ func (h *Handler) Transcriptions(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) CreateFile(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	r, ok := withOpenAIRequestID(w, r)
+	if !ok {
+		return
+	}
 	if h.inferenceResources == nil {
 		writeError(w, 501, "unsupported_feature", "Phase 2 API is unavailable", nil)
 		return
 	}
-	r, ok := h.withSourceIP(w, r)
+	r, ok = h.withSourceIP(w, r)
 	if !ok {
 		return
 	}
@@ -330,7 +362,7 @@ func (h *Handler) CreateFile(w http.ResponseWriter, r *http.Request) {
 		}
 		data, err := io.ReadAll(io.LimitReader(part, h.maxRequestBytes+1))
 		if err != nil || int64(len(data)) > h.maxRequestBytes {
-			writeError(w, 400, "request_too_large", "multipart field exceeds limit", nil)
+			writeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "multipart field exceeds limit", nil)
 			return
 		}
 		switch part.FormName() {
@@ -368,11 +400,15 @@ func (h *Handler) DownloadFile(w http.ResponseWriter, r *http.Request) { h.fileA
 func (h *Handler) DeleteFile(w http.ResponseWriter, r *http.Request)   { h.fileAction(w, r, "delete") }
 func (h *Handler) fileAction(w http.ResponseWriter, r *http.Request, action string) {
 	w.Header().Set("Cache-Control", "no-store")
+	r, ok := withOpenAIRequestID(w, r)
+	if !ok {
+		return
+	}
 	if h.inferenceResources == nil {
 		writeError(w, 501, "unsupported_feature", "Phase 2 API is unavailable", nil)
 		return
 	}
-	r, ok := h.withSourceIP(w, r)
+	r, ok = h.withSourceIP(w, r)
 	if !ok {
 		return
 	}
@@ -422,11 +458,15 @@ func (h *Handler) GetBatch(w http.ResponseWriter, r *http.Request)    { h.batchA
 func (h *Handler) CancelBatch(w http.ResponseWriter, r *http.Request) { h.batchAction(w, r, true) }
 func (h *Handler) batchAction(w http.ResponseWriter, r *http.Request, cancelBatch bool) {
 	w.Header().Set("Cache-Control", "no-store")
+	r, ok := withOpenAIRequestID(w, r)
+	if !ok {
+		return
+	}
 	if h.inferenceResources == nil {
 		writeError(w, 501, "unsupported_feature", "Phase 2 API is unavailable", nil)
 		return
 	}
-	r, ok := h.withSourceIP(w, r)
+	r, ok = h.withSourceIP(w, r)
 	if !ok {
 		return
 	}

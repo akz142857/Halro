@@ -81,13 +81,14 @@ func (h *Handler) Responses(writer http.ResponseWriter, request *http.Request) {
 	request.Body = http.MaxBytesReader(writer, request.Body, h.maxRequestBytes)
 	decoded, err := openaiapi.DecodeResponseRequest(json.NewDecoder(request.Body))
 	if err != nil {
+		status := http.StatusBadRequest
 		code := "invalid_request_error"
 		message, param := decodeProblem(err)
 		var maxBytesError *http.MaxBytesError
 		if errors.As(err, &maxBytesError) {
-			code, message, param = "request_too_large", "request body exceeds the configured limit", nil
+			status, code, message, param = http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds the configured limit", nil
 		}
-		writeError(writer, http.StatusBadRequest, code, message, param)
+		writeError(writer, status, code, message, param)
 		return
 	}
 	request = request.WithContext(requestmeta.WithInboundRequest(request.Context(), decoded))
@@ -206,13 +207,14 @@ func (h *Handler) Embeddings(writer http.ResponseWriter, request *http.Request) 
 	request.Body = http.MaxBytesReader(writer, request.Body, h.maxRequestBytes)
 	decoded, err := openaiapi.DecodeEmbeddingRequest(json.NewDecoder(request.Body))
 	if err != nil {
+		status := http.StatusBadRequest
 		code := "invalid_request_error"
 		message, param := decodeProblem(err)
 		var maxBytesError *http.MaxBytesError
 		if errors.As(err, &maxBytesError) {
-			code, message, param = "request_too_large", "request body exceeds the configured limit", nil
+			status, code, message, param = http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds the configured limit", nil
 		}
-		writeError(writer, http.StatusBadRequest, code, message, param)
+		writeError(writer, status, code, message, param)
 		return
 	}
 	request = request.WithContext(requestmeta.WithInboundRequest(request.Context(), decoded))
@@ -801,13 +803,14 @@ func (h *Handler) ChatCompletions(writer http.ResponseWriter, request *http.Requ
 	request.Body = http.MaxBytesReader(writer, request.Body, h.maxRequestBytes)
 	decoded, err := openaiapi.DecodeChatCompletionRequest(json.NewDecoder(request.Body))
 	if err != nil {
+		status := http.StatusBadRequest
 		code := "invalid_request_error"
 		message, param := decodeProblem(err)
 		var maxBytesError *http.MaxBytesError
 		if errors.As(err, &maxBytesError) {
-			code, message, param = "request_too_large", "request body exceeds the configured limit", nil
+			status, code, message, param = http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds the configured limit", nil
 		}
-		writeError(writer, http.StatusBadRequest, code, message, param)
+		writeError(writer, status, code, message, param)
 		return
 	}
 	request = request.WithContext(requestmeta.WithInboundRequest(request.Context(), decoded))

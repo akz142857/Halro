@@ -739,3 +739,51 @@ func TestBackupValidatesHistoricalPriceSnapshotAfterWriteRateBackfill(t *testing
 		t.Fatal("new snapshot matched after a change to its write rate")
 	}
 }
+
+func TestPruneCommittedDeploymentPricePinsKeepsPreparedAndRecentPins(t *testing.T) {
+	store, err := openForTest(t, filepath.Join(t.TempDir(), "metadata.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	seedPricingDeployment(t, store, "dep_prune", 0, 0, 0)
+	price := newStoredPrice("price_prune", "dep_prune", now.Add(-48*time.Hour))
+	if _, err := store.CreateDeploymentPriceVersion(ctx, price); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := now.Add(-36 * time.Hour)
+	_, _, oldIntent, err := store.PrepareDeploymentPricePin(ctx, "dep_prune", "att_old", oldTime, oldTime, time.Minute, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CommitDeploymentPricePin(ctx, "att_old", oldIntent.SnapshotSHA256, 1, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err = store.PrepareDeploymentPricePin(ctx, "dep_prune", "att_prepared", now, now, time.Minute, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deleted, err := store.PruneCommittedDeploymentPricePins(ctx, now, now.Add(-24*time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 1 {
+		t.Fatalf("deleted=%d, want 1", deleted)
+	}
+	// Prepared pin must survive pruning.
+	if err := store.view(func(tx *Tx) error {
+		pins := tx.Bucket(bucketDeploymentPricePins)
+		if pins.Get([]byte("att_old")) != nil {
+			t.Fatal("old committed pin was not pruned")
+		}
+		if pins.Get([]byte("att_prepared")) == nil {
+			t.Fatal("prepared pin was unexpectedly pruned")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

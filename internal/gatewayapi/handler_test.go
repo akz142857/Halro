@@ -420,17 +420,21 @@ func TestMissingAuthorizationUsesOpenAIErrorEnvelope(t *testing.T) {
 func TestStrictJSONAndBodyLimit(t *testing.T) {
 	service := &fakeService{}
 	handler, _ := New(service, 80)
-	for name, body := range map[string]string{
-		"unknown field": `{"model":"chat","messages":[{"role":"user","content":"hello"}],"unknown":true}`,
-		"too large":     `{"model":"chat","messages":[{"role":"user","content":"` + strings.Repeat("x", 100) + `"}]}`,
+	for _, tc := range []struct {
+		name   string
+		body   string
+		status int
+	}{
+		{name: "unknown field", body: `{"model":"chat","messages":[{"role":"user","content":"hello"}],"unknown":true}`, status: http.StatusBadRequest},
+		{name: "too large", body: `{"model":"chat","messages":[{"role":"user","content":"` + strings.Repeat("x", 100) + `"}]}`, status: http.StatusRequestEntityTooLarge},
 	} {
-		t.Run(name, func(t *testing.T) {
-			request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.body))
 			request.Header.Set("Authorization", "Bearer gw_test")
 			response := httptest.NewRecorder()
 			handler.ChatCompletions(response, request)
-			if response.Code != http.StatusBadRequest {
-				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			if response.Code != tc.status {
+				t.Fatalf("status=%d want=%d body=%s", response.Code, tc.status, response.Body.String())
 			}
 		})
 	}
@@ -861,7 +865,7 @@ func TestGuardOpenAIConflictingXAPIKeyCannotBypassAuthOrProjectMaxBytes(t *testi
 		request.Header.Set("x-api-key", "dummy")
 		response := httptest.NewRecorder()
 		guarded.ServeHTTP(response, request)
-		if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "request_too_large") {
+		if response.Code != http.StatusRequestEntityTooLarge || !strings.Contains(response.Body.String(), "request_too_large") {
 			t.Fatalf("expected request_too_large, got status=%d body=%s", response.Code, response.Body.String())
 		}
 		if service.calls != 0 {
@@ -897,5 +901,33 @@ func TestResponsesAndMessagesForwardIdempotencyKey(t *testing.T) {
 	handler.Messages(msgRec, msgReq)
 	if msgRec.Code != http.StatusOK || service.idempotencyKey != "msg-key-2" {
 		t.Fatalf("Messages status=%d idempotencyKey=%q, want 200 / msg-key-2", msgRec.Code, service.idempotencyKey)
+	}
+}
+
+func TestInferenceResourcesSetXRequestIDHeader(t *testing.T) {
+	handler, err := New(&fakeService{}, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		call   func(http.ResponseWriter, *http.Request)
+	}{
+		{name: "moderations", method: http.MethodPost, path: "/v1/moderations", call: handler.Moderations},
+		{name: "get file", method: http.MethodGet, path: "/v1/files/f1", call: handler.GetFile},
+		{name: "get batch", method: http.MethodGet, path: "/v1/batches/b1", call: handler.GetBatch},
+		{name: "get async", method: http.MethodGet, path: "/v1/async/a1", call: handler.GetAsyncInvoke},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
+			req.RemoteAddr = "127.0.0.1:12345"
+			resp := httptest.NewRecorder()
+			tc.call(resp, req)
+			if got := resp.Header().Get("X-Request-ID"); got == "" {
+				t.Fatalf("%s omitted X-Request-ID header", tc.name)
+			}
+		})
 	}
 }

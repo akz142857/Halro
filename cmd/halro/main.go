@@ -1254,6 +1254,7 @@ func run(arguments []string, logger *slog.Logger) error {
 			configPath := flags.String("config", "config.yaml", "configuration file")
 			newKeyFile := flags.String("new-key-file", "", "existing 32-byte replacement master key file")
 			operationID := flags.String("operation-id", "", "stable non-secret operation ID required for key_slots retries")
+			purgeRetained := flags.Bool("purge-retained-ciphertext", false, "explicitly purge retained failure captures and local provider objects before emergency Master Key rotation")
 			if err := flags.Parse(arguments[2:]); err != nil {
 				return err
 			}
@@ -1263,6 +1264,14 @@ func run(arguments []string, logger *slog.Logger) error {
 			}
 			if err := rejectReplicationMutation(cfg, "key rotate"); err != nil {
 				return err
+			}
+			if *purgeRetained {
+				purged, err := app.PurgeRetainedCiphertext(context.Background(), cfg)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(os.Stderr, "purged retained ciphertext before rotation: failures=%d provider_objects=%d resource_rows=%d\n",
+					purged.FailureFilesRemoved, purged.ProviderObjectFilesRemoved, purged.ProviderResourceRowsRemoved)
 			}
 			var result app.KeyRotationResult
 			if cfg.Storage.MasterKey.Mode == config.MasterKeyModeKeySlots {

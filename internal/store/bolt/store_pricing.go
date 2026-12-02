@@ -1305,6 +1305,99 @@ func (s *Store) cancelDeploymentPriceVersion(ctx context.Context, deploymentID, 
 	return price, err
 }
 
+// PruneCommittedDeploymentPricePins removes settled deployment price pin records
+// committed on or before committedBefore whose referenced price version is
+// already effective (or absent), preventing unbounded bucketDeploymentPricePins
+// growth while preserving all active/prepared pins and any pins referencing
+// future-scheduled price versions that CancelDeploymentPriceVersion must guard.
+func (s *Store) PruneCommittedDeploymentPricePins(ctx context.Context, now, committedBefore time.Time, maxDeletes int) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if maxDeletes <= 0 {
+		maxDeletes = 2000
+	}
+	now = now.UTC()
+	committedBefore = committedBefore.UTC()
+	var keys [][]byte
+	if err := s.view(func(tx *Tx) error {
+		pins := tx.Bucket(bucketDeploymentPricePins)
+		versions := tx.Bucket(bucketDeploymentPriceVersions)
+		futureCache := make(map[string]bool)
+		cursor := pins.Cursor()
+		for k, raw := cursor.First(); k != nil; k, raw = cursor.Next() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if len(keys) >= maxDeletes {
+				break
+			}
+			var pin domain.PricePinIntent
+			if err := json.Unmarshal(raw, &pin); err != nil {
+				continue
+			}
+			if pin.State != domain.PricePinCommitted || pin.CommittedAt == nil || pin.CommittedAt.After(committedBefore) {
+				continue
+			}
+			isFuture, seen := futureCache[pin.PriceVersionID]
+			if !seen {
+				if vRaw := versions.Get([]byte(pin.PriceVersionID)); vRaw != nil {
+					var version domain.DeploymentPriceVersion
+					if json.Unmarshal(vRaw, &version) == nil && version.CancelledAt == nil && now.Before(version.EffectiveFrom) {
+						isFuture = true
+					}
+				}
+				futureCache[pin.PriceVersionID] = isFuture
+			}
+			if isFuture {
+				continue
+			}
+			keys = append(keys, append([]byte(nil), k...))
+		}
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	if len(keys) == 0 {
+		return 0, nil
+	}
+	deleted := 0
+	const chunkSize = 500
+	for start := 0; start < len(keys); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return deleted, err
+		}
+		end := min(start+chunkSize, len(keys))
+		chunk := keys[start:end]
+		chunkDeleted := 0
+		if err := s.updateContext(ctx, func(tx *Tx) error {
+			pins := tx.Bucket(bucketDeploymentPricePins)
+			for _, key := range chunk {
+				raw := pins.Get(key)
+				if raw == nil {
+					continue
+				}
+				var pin domain.PricePinIntent
+				if err := json.Unmarshal(raw, &pin); err != nil {
+					continue
+				}
+				if pin.State != domain.PricePinCommitted || pin.CommittedAt == nil || pin.CommittedAt.After(committedBefore) {
+					continue
+				}
+				if err := pins.Delete(key); err != nil {
+					return err
+				}
+				chunkDeleted++
+			}
+			return nil
+		}); err != nil {
+			return deleted, err
+		}
+		deleted += chunkDeleted
+	}
+	return deleted, nil
+}
+
 func putDeploymentPriceVersionTx(tx *Tx, price domain.DeploymentPriceVersion) error {
 	if err := price.Validate(); err != nil {
 		return err

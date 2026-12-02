@@ -48,7 +48,10 @@ const (
 	maxAccountableTokens       = int64(1_000_000_000_000)
 )
 
-var errDeploymentConcurrency = errors.New("deployment concurrency limit exceeded")
+var (
+	errDeploymentConcurrency             = errors.New("deployment concurrency limit exceeded")
+	defaultAnthropicNativeSchemaRegistry = sync.OnceValues(anthropicwire.NewNativeSchemaRegistry)
+)
 
 type Error struct {
 	Code       string
@@ -1913,7 +1916,7 @@ func (s *Service) MessagesNative(ctx context.Context, plaintextKey, version stri
 	var semanticResult semantic.GenerateResult
 	var redactionErr error
 	if providerErr == nil {
-		registry, _ := anthropicwire.NewNativeSchemaRegistry()
+		registry, _ := defaultAnthropicNativeSchemaRegistry()
 		identity := nativeIdentity(principal, target, request.Model)
 		responseEnvelope, envelopeErr := compatibility.NewNativeResponseEnvelope(registry, target.ProfileID, 1, http.Header{}, result.Payload, identity)
 		if envelopeErr != nil {
@@ -2125,7 +2128,7 @@ func (s *Service) MessagesNativeStream(ctx context.Context, plaintextKey, versio
 		abortErr := attempt.abort("resource_store_unavailable")
 		return errors.Join(markErr, abortErr)
 	}
-	registry, _ := anthropicwire.NewNativeSchemaRegistry()
+	registry, _ := defaultAnthropicNativeSchemaRegistry()
 	identity := nativeIdentity(principal, target, request.Model)
 	gate := newNativeStreamGate(s, principal.Project.RedactionPolicyID, streamInspector, func(event anthropicapi.RawStreamEvent) error {
 		if err := emit(event); err != nil {
@@ -2288,7 +2291,7 @@ func (s *Service) prepareNativeMessages(ctx context.Context, plaintextKey, versi
 		return auth.AuthResult{}, provider.Target{}, nil, 0, 0, gatewayError("unsupported_feature", "anthropic-beta is not enabled for any connection behind this model", 400, nil)
 	}
 	target := targets[0]
-	registry, err := anthropicwire.NewNativeSchemaRegistry()
+	registry, err := defaultAnthropicNativeSchemaRegistry()
 	if err != nil {
 		return auth.AuthResult{}, provider.Target{}, nil, 0, 0, gatewayError("internal_error", "native schema is unavailable", 500, err)
 	}

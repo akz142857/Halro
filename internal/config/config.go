@@ -303,6 +303,7 @@ type Usage struct {
 const (
 	DefaultConsoleWindowDays = 30
 	MinConsoleWindowDays     = 7
+	MaxConsoleWindowDays     = 3650
 )
 
 const (
@@ -777,6 +778,11 @@ func Decode(r io.Reader) (Config, error) {
 	decoder.KnownFields(true)
 
 	var cfg Config
+	// Ledger sealing defaults to enabled (and compressed) even when a minimal
+	// YAML omits the ledger.seal section, matching config.Default(). An explicit
+	// `enabled: false` or `compress: false` in YAML overwrites these defaults.
+	cfg.Ledger.Seal.Enabled = true
+	cfg.Ledger.Seal.Compress = true
 	if err := decoder.Decode(&cfg); err != nil {
 		return Config{}, fmt.Errorf("decode config: %w", err)
 	}
@@ -1010,7 +1016,12 @@ func (c *Config) Normalize() error {
 		c.Admin.MFAPolicy = "optional"
 	}
 	if c.Admin.DeveloperWorkbench == "" {
-		c.Admin.DeveloperWorkbench = "enabled"
+		host, _, err := net.SplitHostPort(c.Server.AdminListen)
+		if err == nil && !ListenerHostIsLoopback(host) {
+			c.Admin.DeveloperWorkbench = "disabled"
+		} else {
+			c.Admin.DeveloperWorkbench = "enabled"
+		}
 	}
 	if c.Admin.ReauthElevationWindow == nil {
 		window := Duration(defaultReauthElevationWindow)
@@ -1358,10 +1369,10 @@ func (c Config) Validate(opts LoadOptions) error {
 	// Seven is the floor because the overview's chart spans seven days; a
 	// shorter default range would show less in the lists than on the chart
 	// beside them.
-	if c.Usage.ConsoleWindowDays < MinConsoleWindowDays {
+	if c.Usage.ConsoleWindowDays < MinConsoleWindowDays || c.Usage.ConsoleWindowDays > MaxConsoleWindowDays {
 		problems = append(problems, fmt.Errorf(
-			"usage.console_window_days must be at least %d, because the overview reads that many days",
-			MinConsoleWindowDays))
+			"usage.console_window_days must be between %d and %d",
+			MinConsoleWindowDays, MaxConsoleWindowDays))
 	}
 	if c.Usage.ExportFormat != UsageExportFormatParquet && c.Usage.ExportFormat != UsageExportFormatNDJSON {
 		problems = append(problems, errors.New("usage.export_format must be parquet or ndjson"))

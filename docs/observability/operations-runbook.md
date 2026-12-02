@@ -626,6 +626,36 @@ target PKI, the real Contact Point, an independent dead-man receiver, immutable
 audit, backup/restore, production capacity or four-party sign-off, and therefore
 cannot change any Phase D checklist row from `BLOCKED`.
 
+### HalroUsageHistoryRowAuthFailure
+
+**Meaning**: One or more rows in the derivative Usage History SQLite index failed HMAC verification (`halro_usage_history_row_auth_failures_total`).
+
+**Action**: Treat as potential local tampering or storage corruption on the derivative database. Preserve forensic copies, verify the authoritative Ledger with `halro ledger verify`, and rebuild the Usage History index from the Ledger.
+
+### HalroUsageHistoryReconcileMismatch
+
+**Meaning**: Periodic reconciliation between the derivative Usage History index and the authoritative Ledger reported a mismatch (`halro_usage_history_reconcile_mismatches_total`).
+
+**Action**: Inspect recent Ledger and Usage History logs, run `halro ledger verify` and `halro usage verify`, and rebuild Usage History from the Ledger if the derivative store drifted.
+
+### HalroPricingQuarantinedDeployment
+
+**Meaning**: One or more Deployments are blocked by pricing clock-jump or backup-restore quarantine (`halro_pricing_quarantined_deployments > 0`).
+
+**Action**: Verify host NTP synchronization and the affected Deployment's effective pricing schedule in Admin Console, then explicitly clear pricing quarantine once pricing accuracy is confirmed.
+
+### HalroTokenGuardEventsDropped
+
+**Meaning**: Token Guard security events were dropped before reaching the alert dispatcher (`halro_token_guard_events_dropped_total`).
+
+**Action**: Check alert webhook latency and queue saturation (`halro_alert_queue_depth`), inspect `halro_alert_delivery_total`, and review recent Token Guard logs for security events that may not have dispatched externally.
+
+### HalroLedgerStateSnapshotFailing
+
+**Meaning**: Periodic accounting state snapshot writes failed (`halro_ledger_state_snapshot_failures_total`).
+
+**Action**: Check disk space, permissions, and I/O errors under `storage.data_dir`; failing snapshots do not lose authoritative WAL records, but will lengthen startup replay time until resolved.
+
 ## Required drills
 
 - Halro and expected-target loss;

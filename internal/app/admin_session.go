@@ -692,6 +692,14 @@ func (r *Runtime) appendAdminAudit(
 	return r.appendAdminAuditWithMetadata(actorType, actorID, action, targetType, targetID, outcome, reason, nil)
 }
 
+type adminAuditBatcher struct {
+	mu      sync.Mutex
+	pending []adminAuditRequest
+	running bool
+	closed  bool
+	wg      sync.WaitGroup
+}
+
 func (r *Runtime) appendAdminAuditWithMetadata(
 	actorType, actorID, action, targetType, targetID, outcome, reason string,
 	metadata map[string]any,
@@ -705,31 +713,48 @@ func (r *Runtime) appendAdminAuditWithMetadata(
 		ActorID: actorID, Action: action, TargetType: targetType, TargetID: targetID,
 		Outcome: outcome, ReasonCode: reason, Metadata: metadata,
 	}, result: make(chan error, 1)}
-	r.auditBatchMu.Lock()
-	r.auditBatchPending = append(r.auditBatchPending, request)
-	leader := !r.auditBatchRunning
-	if leader {
-		r.auditBatchRunning = true
+	r.auditBatch.mu.Lock()
+	if r.auditBatch.closed {
+		r.auditBatch.mu.Unlock()
+		return errors.New("admin audit log is closing")
 	}
-	r.auditBatchMu.Unlock()
+	r.auditBatch.pending = append(r.auditBatch.pending, request)
+	leader := !r.auditBatch.running
+	if leader {
+		r.auditBatch.running = true
+		r.auditBatch.wg.Add(1)
+	}
+	r.auditBatch.mu.Unlock()
 	if leader {
 		r.flushAdminAuditBatches()
 	}
 	return <-request.result
 }
 
+func (r *Runtime) closeAdminAuditBatches() {
+	r.auditBatch.mu.Lock()
+	r.auditBatch.closed = true
+	r.auditBatch.mu.Unlock()
+	r.auditBatch.wg.Wait()
+}
+
 func (r *Runtime) flushAdminAuditBatches() {
+	defer r.auditBatch.wg.Done()
+	first := true
 	for {
-		time.Sleep(time.Millisecond)
-		r.auditBatchMu.Lock()
-		batch := r.auditBatchPending
-		r.auditBatchPending = nil
+		if first && !r.draining.Load() {
+			time.Sleep(time.Millisecond)
+		}
+		first = false
+		r.auditBatch.mu.Lock()
+		batch := r.auditBatch.pending
+		r.auditBatch.pending = nil
 		if len(batch) == 0 {
-			r.auditBatchRunning = false
-			r.auditBatchMu.Unlock()
+			r.auditBatch.running = false
+			r.auditBatch.mu.Unlock()
 			return
 		}
-		r.auditBatchMu.Unlock()
+		r.auditBatch.mu.Unlock()
 		events := make([]audit.Event, len(batch))
 		for index := range batch {
 			events[index] = batch[index].event

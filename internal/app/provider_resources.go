@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/akz142857/Halro/internal/domain"
+	boltstore "github.com/akz142857/Halro/internal/store/bolt"
 	"github.com/akz142857/Halro/internal/vault"
 )
 
@@ -19,6 +21,7 @@ func (r *Runtime) runProviderResourceMaintenance(ctx context.Context) {
 	r.reclaimUnsealedProviderObjects(ctx)
 	r.reapProviderResources(ctx)
 	r.sweepOrphanedProviderObjects(ctx)
+	r.pruneCommittedPricePins(ctx)
 	ticker := time.NewTicker(providerResourceReapInterval)
 	defer ticker.Stop()
 	for {
@@ -28,6 +31,7 @@ func (r *Runtime) runProviderResourceMaintenance(ctx context.Context) {
 		case <-ticker.C:
 			r.reapProviderResources(ctx)
 			r.sweepOrphanedProviderObjects(ctx)
+			r.pruneCommittedPricePins(ctx)
 		}
 	}
 }
@@ -147,6 +151,25 @@ func (r *Runtime) sweepOrphanedProviderObjects(ctx context.Context) {
 	}
 }
 
+const (
+	pricePinRetentionAge      = 24 * time.Hour
+	maxPricePinDeletesPerTick = 2000
+)
+
+func (r *Runtime) pruneCommittedPricePins(ctx context.Context) {
+	now := time.Now().UTC()
+	deleted, err := r.store.PruneCommittedDeploymentPricePins(ctx, now, now.Add(-pricePinRetentionAge), maxPricePinDeletesPerTick)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			r.logger.Warn("committed deployment price pin pruning failed", "error", err)
+		}
+		return
+	}
+	if deleted > 0 {
+		r.logger.Info("pruned committed deployment price pins", "count", deleted)
+	}
+}
+
 func (r *Runtime) reapProviderResources(ctx context.Context) {
 	expired, err := r.store.ExpiredProviderResources(ctx, time.Now().UTC())
 	if err != nil {
@@ -155,9 +178,24 @@ func (r *Runtime) reapProviderResources(ctx context.Context) {
 		}
 		return
 	}
+	var batchRefs []boltstore.ProviderResourceRef
 	for _, resource := range expired {
+		// Expired inference-call idempotency records carry no upstream object,
+		// local object file, or resource lease; batch-delete them in chunked
+		// Bolt transactions rather than issuing one fsync per record.
+		if resource.Kind == domain.ResourceInferenceCall &&
+			resource.ObjectPath == "" && resource.InputObjectPath == "" &&
+			resource.ExpiryReapable() {
+			batchRefs = append(batchRefs, boltstore.ProviderResourceRef{ProjectID: resource.ProjectID, ID: resource.ID})
+			continue
+		}
 		if err := r.gatewayService.CleanupExpiredProviderResource(ctx, resource); err != nil {
 			r.logger.Error("provider resource cleanup failed", "resource_id", resource.ID, "error", err)
+		}
+	}
+	if len(batchRefs) > 0 {
+		if _, err := r.store.DeleteProviderResourcesBatch(ctx, batchRefs); err != nil && !errors.Is(err, context.Canceled) {
+			r.logger.Error("batched expired inference idempotency cleanup failed", "count", len(batchRefs), "error", err)
 		}
 	}
 }
