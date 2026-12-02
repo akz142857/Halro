@@ -101,8 +101,8 @@ func (l *Limiter) Allow(source netip.Addr, now time.Time) (bool, time.Duration) 
 		l.overflow = 0
 	}
 	wait := minute.Add(time.Minute).Sub(now)
-	if wait < 0 {
-		wait = 0
+	if wait < time.Second {
+		wait = time.Second
 	}
 	source = bucketKey(source)
 	count, tracked := l.counts[source]

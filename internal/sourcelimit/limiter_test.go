@@ -156,3 +156,19 @@ func TestConcurrentSourcesAdmitExactlyTheBudget(t *testing.T) {
 		t.Fatalf("admitted %d of 200 concurrent requests, want exactly the budget of %d", admitted, limit)
 	}
 }
+
+func TestAllowRetryAfterFloorIsAtLeastOneSecond(t *testing.T) {
+	limiter := New(1, 16)
+	source := netip.MustParseAddr("198.51.100.42")
+	now := time.Date(2026, 12, 2, 12, 0, 59, int(900*time.Millisecond), time.UTC)
+	if ok, _ := limiter.Allow(source, now); !ok {
+		t.Fatal("first request should be allowed")
+	}
+	ok, wait := limiter.Allow(source, now)
+	if ok {
+		t.Fatal("second request should be rejected")
+	}
+	if wait < time.Second {
+		t.Fatalf("RetryAfter wait = %v, want >= 1s", wait)
+	}
+}

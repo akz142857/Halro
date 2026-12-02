@@ -856,7 +856,7 @@ func recordAccepted(current *subject, input Input, baselineEligible bool) {
 	start := input.Now.Truncate(10 * time.Second)
 	value := current.buckets[start.Unix()]
 	if value == nil {
-		value = &bucket{start: start, sources: make(map[[32]byte]struct{})}
+		value = &bucket{start: start}
 		current.buckets[start.Unix()] = value
 	}
 	value.requests = saturatingAdd(value.requests, 1)
@@ -870,6 +870,9 @@ func recordAccepted(current *subject, input Input, baselineEligible bool) {
 		value.baselineTainted = true
 	}
 	if input.HasSource {
+		if value.sources == nil {
+			value.sources = make(map[[32]byte]struct{}, 1)
+		}
 		value.sources[input.SourceHash] = struct{}{}
 	}
 }
@@ -885,7 +888,7 @@ type windowStats struct {
 
 func aggregate(current *subject, cutoff time.Time) windowStats {
 	var result windowStats
-	sources := make(map[[32]byte]struct{})
+	var sources map[[32]byte]struct{}
 	for _, value := range current.buckets {
 		if value.start.Before(cutoff) {
 			continue
@@ -894,8 +897,13 @@ func aggregate(current *subject, cutoff time.Time) windowStats {
 		result.tokens = saturatingAdd(result.tokens, value.tokens)
 		result.cost = saturatingAdd(result.cost, value.cost)
 		result.errors = saturatingAdd(result.errors, value.errors)
-		for source := range value.sources {
-			sources[source] = struct{}{}
+		if len(value.sources) > 0 {
+			if sources == nil {
+				sources = make(map[[32]byte]struct{}, len(value.sources))
+			}
+			for source := range value.sources {
+				sources[source] = struct{}{}
+			}
 		}
 	}
 	result.sources = int64(len(sources))

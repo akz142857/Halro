@@ -297,6 +297,7 @@ var (
 	carrierGradeNAT   = netip.MustParsePrefix("100.64.0.0/10")
 	alibabaMetadata   = netip.MustParseAddr("100.100.100.200")
 	googleGCEMetadata = netip.MustParseAddr("169.254.169.254") // also link-local; named for the reader
+	awsIPv6Metadata   = netip.MustParseAddr("fd00:ec2::254")   // AWS EC2 IPv6 IMDS; ULA so IsPrivate() alone would allow it when allowPrivate is true
 )
 
 func validateAddress(address netip.Addr, allowPrivate bool) error {
@@ -307,7 +308,7 @@ func validateAddress(address netip.Addr, allowPrivate bool) error {
 	if address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() || address.IsLinkLocalUnicast() || address.IsLinkLocalMulticast() {
 		return fmt.Errorf("address %s is not allowed", address)
 	}
-	if address == alibabaMetadata || address == googleGCEMetadata {
+	if address == alibabaMetadata || address == googleGCEMetadata || address == awsIPv6Metadata {
 		return fmt.Errorf("cloud metadata address %s is not allowed", address)
 	}
 	for _, prefix := range deniedPrefixes {

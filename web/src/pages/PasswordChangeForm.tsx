@@ -53,7 +53,7 @@ export function PasswordChangeForm({ username = "" }: { username?: string }) {
         <Field label={t("settings.confirmNewPassword")}><input type="password" autoComplete="new-password" required value={confirmation} onChange={(event) => { mutation.reset(); setConfirmation(event.target.value); }} /></Field>
         {validationError && <div className="notice warning" role="alert"><strong>{validationError}</strong></div>}
         {mutation.isError && <ErrorState error={mutation.error} />}
-        <div className="form-actions"><button type="button" className="button ghost" disabled={mutation.isPending} onClick={() => { setEditing(false); setValidationError(""); }}>{t("common.cancel")}</button><button className="button primary" disabled={mutation.isPending || !currentPassword || !newPassword || !confirmation}>{mutation.isPending ? t("settings.saving") : t("settings.changePassword")}</button></div>
+        <div className="form-actions"><button type="button" className="button ghost" disabled={mutation.isPending} onClick={() => { setEditing(false); setCurrentPassword(""); setNewPassword(""); setConfirmation(""); setValidationError(""); mutation.reset(); }}>{t("common.cancel")}</button><button className="button primary" disabled={mutation.isPending || !currentPassword || !newPassword || !confirmation}>{mutation.isPending ? t("settings.saving") : t("settings.changePassword")}</button></div>
       </form>}
     </section>
   );

@@ -125,13 +125,17 @@ export function OperationsPage() {
           {/* Every replay re-verifies the HMAC chain server-side and fails the request on a
               break, so the query's own state is the honest signal. A hardcoded green pill
               would keep claiming the chain is intact while the panel below shows an error. */}
-          <span className={`health-pill${audit.isSuccess ? "" : " warning"}`}>
-            <StatusDot
-              ok={audit.isSuccess}
-              label={audit.isSuccess ? t("operations.chainActive") : t("operations.chainUnverified")}
-            />
-            {audit.isSuccess ? t("operations.chainActive") : t("operations.chainUnverified")}
-          </span>
+          {audit.isPending ? (
+            <span className="health-pill" role="status">{t("common.loading")}</span>
+          ) : (
+            <span className={`health-pill${audit.isSuccess ? "" : " warning"}`}>
+              <StatusDot
+                ok={audit.isSuccess}
+                label={audit.isSuccess ? t("operations.chainActive") : t("operations.chainUnverified")}
+              />
+              {audit.isSuccess ? t("operations.chainActive") : t("operations.chainUnverified")}
+            </span>
+          )}
         </header>
         <div className="list-workbench audit-workbench">
         <ListViews label={t("listControls.views")} value={auditView} items={[

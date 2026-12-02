@@ -86,7 +86,7 @@ func (r *Runtime) probeDeployments(ctx context.Context) {
 				r.recordDeploymentProbe(deployment.ID, errProviderUnavailable)
 				return
 			}
-			prober, ok := adapter.(provider.Prober)
+			prober, ok := provider.As[provider.Prober](adapter)
 			if !ok {
 				// Lack of an active probe endpoint must not disable an otherwise
 				// routable custom adapter; passive circuit health still applies.

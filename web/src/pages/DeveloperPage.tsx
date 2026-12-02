@@ -726,7 +726,7 @@ export function DeveloperPage() {
               </div>
               <p className="developer-send-missing" role="status">
                 {running ? "" :
-                  missingRequirements.length ? t("developer.missingRequirements", { fields: missingRequirements.join("、") }) :
+                  missingRequirements.length ? t("developer.missingRequirements", { fields: missingRequirements.join(t("common.listSeparator")) }) :
                     oversized ? t("developer.requestTooLarge", { size: formatBytes(requestBytes), limit: formatBytes(requestLimit) }) : ""}
               </p>
             </div>

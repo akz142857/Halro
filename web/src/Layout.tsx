@@ -49,6 +49,17 @@ export function Layout({
   const accountTriggerRef = useRef<HTMLButtonElement>(null);
   const [accountOpen, setAccountOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [online, setOnline] = useState(() => (typeof navigator === "undefined" ? true : navigator.onLine));
+  useEffect(() => {
+    const onOnline = () => setOnline(true);
+    const onOffline = () => setOnline(false);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
   const [mobileNavigationOpen, setMobileNavigationOpen] = useState(false);
   const [navigationConfirmation, setNavigationConfirmation] = useState<NavigationConfirmation | null>(null);
   useEffect(() => {
@@ -142,7 +153,7 @@ export function Layout({
       </aside>
       <main className="main" id="main-content" tabIndex={-1}>
         <div className="topline">
-          <span><i className="pulse" /> {t("navigation.gatewayOnline")}</span>
+          <span><i className={online ? "pulse" : "status-dot bad"} aria-hidden="true" /> {t(online ? "navigation.gatewayOnline" : "navigation.gatewayOffline")}</span>
           {/* Every figure in the console is measured against this zone, so it
               belongs where it is always visible rather than on the one page
               that happens to report a daily total. */}

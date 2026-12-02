@@ -99,7 +99,10 @@ func (m *Manager) admit(project domain.Project, estimatedTokens int64, now time.
 	if estimatedTokens < 0 {
 		return nil, errors.New("estimated tokens cannot be negative")
 	}
-	value, _ := m.projects.LoadOrStore(project.ID, &projectState{})
+	value, ok := m.projects.Load(project.ID)
+	if !ok {
+		value, _ = m.projects.LoadOrStore(project.ID, &projectState{})
+	}
 	state := value.(*projectState)
 	state.mu.Lock()
 	defer state.mu.Unlock()

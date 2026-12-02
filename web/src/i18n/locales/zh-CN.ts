@@ -230,6 +230,7 @@ export const zhCN = {
     logout: "退出登录",
     loggingOut: "正在退出…",
     gatewayOnline: "控制台已连接",
+    gatewayOffline: "浏览器已离线",
     localControl: "本地控制 | 无云端依赖",
     timeZoneLabel: "时区：",
     productSubtitle: "LLM 控制平面",

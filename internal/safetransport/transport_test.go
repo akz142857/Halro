@@ -355,3 +355,9 @@ func TestDialFallsBackAcrossValidatedAddresses(t *testing.T) {
 		t.Fatalf("dial attempts = %v, want %v", dialer.attempts, want)
 	}
 }
+
+func TestAWSIPv6MetadataRefusedEvenWhenAllowPrivateIsTrue(t *testing.T) {
+	if err := validateAddress(netip.MustParseAddr("fd00:ec2::254"), true); err == nil {
+		t.Fatal("expected AWS IPv6 IMDS fd00:ec2::254 to be refused even when allowPrivate=true")
+	}
+}

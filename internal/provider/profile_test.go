@@ -298,3 +298,24 @@ func (*bridgeProbeAdapter) ChatStream(context.Context, ChatCall, func(semantic.E
 func (*bridgeProbeAdapter) Embed(context.Context, EmbeddingCall) (openaiapi.EmbeddingResponse, error) {
 	return openaiapi.EmbeddingResponse{}, nil
 }
+
+func TestProviderAsUnwrapsLegacyAdapterBridge(t *testing.T) {
+	manifest, ok := BuiltinProfile(domain.ProfileAnthropicMessages)
+	if !ok {
+		t.Fatal("missing built-in Anthropic profile")
+	}
+	bridge, err := NewLegacyAdapterBridge(&bridgeProbeAdapter{}, manifest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := As[ResourceFilesAdapter](bridge); ok {
+		t.Fatal("As[ResourceFilesAdapter] falsely succeeded on a bridge wrapping a bare adapter")
+	}
+	batchBridge, err := NewLegacyAdapterBridge(&batchOnlyAdapter{}, manifest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := As[ResourceBatchesAdapter](batchBridge); !ok {
+		t.Fatal("As[ResourceBatchesAdapter] failed on a bridge wrapping a real batch adapter")
+	}
+}

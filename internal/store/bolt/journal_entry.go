@@ -159,9 +159,15 @@ type batchState struct {
 	size  int
 }
 
+type batchOutcome struct {
+	err     error
+	receipt metadatajournal.AppendReceipt
+	confirm bool
+}
+
 type batchCall struct {
 	fn   func(*Tx) error
-	done chan error
+	done chan batchOutcome
 }
 
 // batch queues a callback and returns when its transaction has committed.
@@ -173,7 +179,7 @@ type batchCall struct {
 // written after every surviving callback has run.
 func (s *Store) batch(fn func(*Tx) error) error {
 	s.batchCalls.Add(1)
-	call := &batchCall{fn: fn, done: make(chan error, 1)}
+	call := &batchCall{fn: fn, done: make(chan batchOutcome, 1)}
 	s.batches.mu.Lock()
 	s.batches.pending = append(s.batches.pending, call)
 	first := len(s.batches.pending) == 1
@@ -184,10 +190,20 @@ func (s *Store) batch(fn func(*Tx) error) error {
 	if full && s.batches.timer != nil && s.batches.timer.Stop() {
 		s.batches.mu.Unlock()
 		go s.runBatch()
-		return <-call.done
+		return s.finishBatchOutcome(<-call.done)
 	}
 	s.batches.mu.Unlock()
-	return <-call.done
+	return s.finishBatchOutcome(<-call.done)
+}
+
+func (s *Store) finishBatchOutcome(out batchOutcome) error {
+	if out.err != nil {
+		return out.err
+	}
+	if out.confirm {
+		return s.waitJournalConfirmed(context.Background(), out.receipt)
+	}
+	return nil
 }
 
 // runBatch commits whatever has queued, at most size callers per transaction,
@@ -245,13 +261,14 @@ func (s *Store) commitBatch(queued []*batchCall) {
 			}
 		}
 		receipt, requiresConfirmation, err := s.updateAll(callbacks)
-		if err == nil && requiresConfirmation {
-			err = s.waitJournalConfirmed(context.Background(), receipt)
-		}
 		if err == nil {
 			s.batchTransactions.Add(1)
+			// Return confirmation receipts to callers before releasing the
+			// batch commit turn so HA network confirmation waits never stall
+			// subsequent metadata batches behind s.batches.commit.
+			outcome := batchOutcome{receipt: receipt, confirm: requiresConfirmation}
 			for _, call := range queued {
-				call.done <- nil
+				call.done <- outcome
 			}
 			return
 		}
@@ -261,13 +278,14 @@ func (s *Store) commitBatch(queued []*batchCall) {
 			// particular, so everyone in the batch hears about it rather than
 			// one caller being blamed for it.
 			s.batchTransactions.Add(1)
+			outcome := batchOutcome{err: err}
 			for _, call := range queued {
-				call.done <- err
+				call.done <- outcome
 			}
 			return
 		}
 		s.batchRetries.Add(1)
-		queued[failedIndex].done <- err
+		queued[failedIndex].done <- batchOutcome{err: err}
 		queued = append(queued[:failedIndex], queued[failedIndex+1:]...)
 	}
 }

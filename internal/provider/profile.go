@@ -172,6 +172,31 @@ func (b *LegacyAdapterBridge) Profile() ProfileManifest {
 }
 
 func (b *LegacyAdapterBridge) UnwrapAdapter() Adapter { return b.Adapter }
+
+// As reports whether adapter (or the underlying adapter wrapped inside
+// LegacyAdapterBridge) genuinely implements optional interface T. Direct type
+// assertions against a LegacyAdapterBridge succeed unconditionally for every
+// optional method the bridge forwards, so callers checking whether an adapter
+// truly supports an optional capability should use As[T].
+func As[T any](adapter Adapter) (T, bool) {
+	for adapter != nil {
+		if unwrapper, ok := adapter.(interface{ UnwrapAdapter() Adapter }); ok {
+			next := unwrapper.UnwrapAdapter()
+			if next == adapter {
+				break
+			}
+			adapter = next
+			continue
+		}
+		break
+	}
+	if adapter == nil {
+		var zero T
+		return zero, false
+	}
+	value, ok := adapter.(T)
+	return value, ok
+}
 func (b *LegacyAdapterBridge) Operations() OperationRegistry {
 	return operationSet{operations: slices.Clone(b.manifest.Operations), bindings: slices.Clone(b.manifest.PrimitiveBindings), adapter: b}
 }

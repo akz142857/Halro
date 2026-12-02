@@ -2466,7 +2466,7 @@ function DeploymentForm({
                             ? t("deployments.detectionCandidateSingleInterface")
                             : t("deployments.detectionCandidateNotAsked")}</span>
                         <small>{t("deployments.detectionCandidateVerifiable", {
-                          capabilities: (candidate.verifiable ?? []).map((name) => t(`capabilities.${name}`)).join("、") || t("deployments.detectionCandidateVerifiableNone"),
+                          capabilities: (candidate.verifiable ?? []).map((name) => t(`capabilities.${name}`)).join(t("common.listSeparator")) || t("deployments.detectionCandidateVerifiableNone"),
                         })}</small>
                       </li>;
                     })}

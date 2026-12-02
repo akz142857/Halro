@@ -453,39 +453,35 @@ func (l *Lease) Done(observation *Observation, now time.Time) bool {
 	suspended := false
 	l.once.Do(func() {
 		if observation == nil {
-			l.gate.recordProbeOutcome(l.claimed, "recovered")
-			l.gate.ObserveSuccess(l.target, now)
+			l.gate.finishSucceededProbe(l.claimed, l.target, now)
 			return
 		}
-		l.gate.recordProbeOutcome(l.claimed, "still_failing")
-		l.gate.releaseClaims(l.claimed)
-		l.gate.observeClaimed(l.claimed, l.target, *observation, now)
-		suspended = l.gate.observeReporting(l.target, *observation, now)
+		suspended = l.gate.finishFailedProbe(l.claimed, l.target, *observation, now)
 	})
 	return suspended
 }
 
-// observeClaimed records a failed half-open probe against every suspended
-// scope it was let through, under the policy that scope was suspended with.
-//
-// observeReporting alone records the failure against the scope its reason
-// names, which need not be the one that was probed. A deployment suspended by
-// the active prober and then probed by a request that failed to connect had
-// the failure counted against the provider instead, so the deployment's own
-// suspension was never touched again: its window did not double, its end and
-// its evidence stayed at the first failure, and the next request was let
-// through as soon as the slot came back — a suspension shown as having ended
-// long ago, still refusing traffic, probing the upstream without backing off.
-// The scope observeReporting is about to record is skipped here so it is not
-// counted twice. Each scope keeps the reason it was suspended for — that is
-// what the suspension is about — while its evidence takes the status, code and
-// time of the failure just seen.
-func (g *Gate) observeClaimed(claimed []Scope, target provider.Target, observation Observation, now time.Time) {
-	if len(claimed) == 0 {
-		return
-	}
-	reported, _, reportable := g.scopeAndPolicy(observation, target)
+func (g *Gate) finishSucceededProbe(claimed []Scope, target provider.Target, now time.Time) {
 	defer g.unlockAndFlushIfQueued(g.lockForMutation())
+	g.recordProbeOutcomeLocked(claimed, "recovered")
+	for _, scope := range scopesOf(target) {
+		g.dropLocked(scope)
+	}
+}
+
+// finishFailedProbe atomically records the probe outcome, releases the half-open
+// claim, extends every claimed suspended scope, and applies the reported failure
+// under a single lock acquisition so no concurrent goroutine can steal a probe
+// slot between release and re-suspension.
+func (g *Gate) finishFailedProbe(claimed []Scope, target provider.Target, observation Observation, now time.Time) bool {
+	reported, policy, reportable := g.scopeAndPolicy(observation, target)
+	defer g.unlockAndFlushIfQueued(g.lockForMutation())
+	g.recordProbeOutcomeLocked(claimed, "still_failing")
+	for _, scope := range claimed {
+		if state := g.scopes[scope]; state != nil && state.probing > 0 {
+			state.probing--
+		}
+	}
 	for _, scope := range claimed {
 		if reportable && scope == reported {
 			continue
@@ -498,6 +494,20 @@ func (g *Gate) observeClaimed(claimed []Scope, target provider.Target, observati
 		seen.Reason = state.evidence.Reason
 		g.observeLocked(scope, state.policy, seen, now, target.CredentialRevision)
 	}
+	if !reportable {
+		return false
+	}
+	return g.observeLocked(reported, policy, observation, now, target.CredentialRevision)
+}
+
+func (g *Gate) recordProbeOutcomeLocked(claimed []Scope, outcome string) {
+	for _, scope := range claimed {
+		state := g.scopes[scope]
+		if state == nil {
+			continue
+		}
+		g.probeOutcomes[probeOutcomeKey{reason: state.evidence.Reason, outcome: outcome}]++
+	}
 }
 
 // Abandon releases the claim without letting the attempt speak for anything.
@@ -506,18 +516,6 @@ func (l *Lease) Abandon() {
 		return
 	}
 	l.once.Do(func() { l.gate.abandon(l.claimed) })
-}
-
-// releaseClaims hands back slots before Observe takes its own lock, so a probe
-// that failed is counted once rather than being both released and decremented.
-func (g *Gate) releaseClaims(scopes []Scope) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	for _, scope := range scopes {
-		if state := g.scopes[scope]; state != nil && state.probing > 0 {
-			state.probing--
-		}
-	}
 }
 
 // SuspensionSnapshot is one suspended scope, for the metrics endpoint, the
@@ -548,25 +546,6 @@ func (g *Gate) Snapshot(now time.Time) []SuspensionSnapshot {
 		})
 	}
 	return result
-}
-
-// recordProbeOutcome counts what the requests admitted through an expired window
-// found. It is the figure that says whether the windows are set anywhere near
-// right: a scope that recovers on nearly every probe is being suspended for too
-// long, and one that almost never does is being probed too eagerly.
-func (g *Gate) recordProbeOutcome(claimed []Scope, outcome string) {
-	if len(claimed) == 0 {
-		return
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	for _, scope := range claimed {
-		state := g.scopes[scope]
-		if state == nil {
-			continue
-		}
-		g.probeOutcomes[probeOutcomeKey{reason: state.evidence.Reason, outcome: outcome}]++
-	}
 }
 
 // SuspensionCounts is what the metrics endpoint renders: how many scopes are out
