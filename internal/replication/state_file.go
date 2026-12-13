@@ -94,20 +94,45 @@ func ReadState(path string, key []byte) (MemberState, error) {
 // a crash after it cannot lose the new directory entry while retaining a
 // successful return.
 func WriteState(path string, state MemberState, key []byte) error {
+	return writeState(path, state, key, nil)
+}
+
+// An open publisher may reuse a successful parent-directory barrier for
+// the same cluster directory. Every state file and its rename still get
+// their own durability barriers. Offline writes always verify the parent.
+func writeState(path string, state MemberState, key []byte, syncedDirectory *os.FileInfo) error {
 	encoded, err := MarshalState(state, key)
 	if err != nil {
 		return err
 	}
 	directory := filepath.Dir(path)
-	if err := ensureDurableDirectory(directory); err != nil {
+	if syncedDirectory != nil && *syncedDirectory != nil {
+		info, err := os.Stat(directory)
+		if err != nil {
+			return fmt.Errorf("inspect member-state directory: %w", err)
+		}
+		if !os.SameFile(info, *syncedDirectory) {
+			return errors.New("member-state directory changed during publication")
+		}
+	} else if err := ensureDurableDirectory(directory); err != nil {
 		return fmt.Errorf("create member-state directory: %w", err)
+	} else if syncedDirectory != nil {
+		info, err := os.Stat(directory)
+		if err != nil {
+			return fmt.Errorf("inspect synced member-state directory: %w", err)
+		}
+		*syncedDirectory = info
 	}
 	temporary, err := os.CreateTemp(directory, ".state-*")
 	if err != nil {
 		return fmt.Errorf("create temporary member state: %w", err)
 	}
 	temporaryName := temporary.Name()
-	defer os.Remove(temporaryName)
+	defer func() {
+		if temporaryName != "" {
+			_ = os.Remove(temporaryName)
+		}
+	}()
 	if err := temporary.Chmod(0o600); err != nil {
 		_ = temporary.Close()
 		return err
@@ -126,6 +151,7 @@ func WriteState(path string, state MemberState, key []byte) error {
 	if err := os.Rename(temporaryName, path); err != nil {
 		return fmt.Errorf("publish member state: %w", err)
 	}
+	temporaryName = ""
 	if err := durable.SyncDirectory(directory); err != nil {
 		return fmt.Errorf("publish member-state directory entry: %w", err)
 	}

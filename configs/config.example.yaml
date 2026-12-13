@@ -188,9 +188,9 @@ storage:
     #     algorithm: ""
 
 # Omit this whole block for Standalone. Its presence declares one member of a
-# two- or three-node Primary/Replica group. Phase 0b validates the identity and
-# mTLS boundary; a build without the replication runtime refuses to start with
-# the block rather than silently serving as Standalone.
+# two- or three-node Primary/Replica group. Use three independent hosts for
+# write availability during a Replica outage. Initialize member state and
+# configure mutual TLS before starting any member.
 # replication:
   # @title.zh-CN 复制集群标识
   # @title.en-US Replication cluster ID
@@ -368,8 +368,8 @@ usage:
   wal_max_batch: 128
   # @title.zh-CN WAL 刷新间隔
   # @title.en-US WAL flush interval
-  # @description.zh-CN 未满批次等待持久化的最长时间。
-  # @description.en-US Maximum time a partial WAL batch waits before persistence.
+  # @description.zh-CN 未满批次的等待上限。省略时单机为 2ms，balanced 集群在连续大批写入时可等至 12ms，零散写入仍为 2ms。显式填写 2ms 会限制集群合批，strict 模式不等待。
+  # @description.en-US Maximum wait for a partial WAL batch. Omit for 2ms on Standalone and up to 12ms for returning bursts on balanced HA members. Quiet HA writes still use 2ms. Setting 2ms explicitly caps HA batching. Strict mode never waits.
   wal_flush_interval: "2ms"
   # @title.zh-CN 分析队列容量
   # @title.en-US Analytics queue capacity

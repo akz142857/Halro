@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -85,11 +86,19 @@ func TestAnUnconfirmedRevocationIsEnforcedWithoutWaitingForATick(t *testing.T) {
 		t.Fatalf("the precondition did not hold — the snapshot already saw the revocation: %v", err)
 	}
 
+	router := runtime.gatewayRouter()
 	for round := 1; round <= 3; round++ {
-		runtime.noteUnconfirmedMetadataCommit()
 		refused := httptest.NewRecorder()
-		runtime.gatewayRouter().ServeHTTP(refused, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
-		if refused.Code != http.StatusServiceUnavailable {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		// Hold the mutation lock until the stale guard has answered. Otherwise
+		// the wake can finish recovery before the request reaches the guard.
+		func() {
+			runtime.adminTopologyMu.Lock()
+			defer runtime.adminTopologyMu.Unlock()
+			runtime.noteUnconfirmedMetadataCommit()
+			router.ServeHTTP(refused, req)
+		}()
+		if refused.Code != http.StatusServiceUnavailable || !bytes.Contains(refused.Body.Bytes(), []byte("configuration_stale")) {
 			t.Fatalf("round %d: the data plane served from a snapshot known to be behind: status=%d body=%s", round, refused.Code, refused.Body.String())
 		}
 		deadline := time.Now().Add(time.Second)

@@ -65,7 +65,10 @@ type Log struct {
 	afterDurable   func(DurableBatch) (uint64, error)
 	waitConfirmed  func(context.Context, uint64) error
 	replica        bool
-	terminalErr    error
+	// Authenticated cursor immediately before the last replicated batch.
+	// Replica files cannot be trimmed or locally appended while open.
+	replicaBatchStart Head
+	terminalErr       error
 }
 
 type DurableBatch struct {
@@ -372,7 +375,18 @@ func (l *Log) ReplayRange(after, through uint64, visit func(Record) error) error
 	if through < after || through > l.sequence || after < l.trimmedThrough {
 		return errors.New("metadata replay range is outside the durable journal")
 	}
-	head, partial, err := scan(l.file, l.key, func(record Record) error {
+	// A live Replica normally applies just the batch it received. Re-read
+	// and authenticate that suffix from disk, chained to its verified
+	// predecessor. Older ranges and a reopened file use the full scan.
+	var source io.ReadSeeker = l.file
+	var start Head
+	if l.replica && l.replicaBatchStart.Epoch == l.epoch && l.replicaBatchStart.Offset > 0 &&
+		after == l.replicaBatchStart.Sequence && through == l.sequence {
+		start = l.replicaBatchStart
+		// Include a possible trailing byte so an unexpected tail still fails.
+		source = io.NewSectionReader(l.file, start.Offset, l.offset-start.Offset+1)
+	}
+	head, partial, err := scanFrom(source, l.key, start, start.Offset == 0, func(record Record) error {
 		if record.Kind == KindOperations && record.Sequence > after && record.Sequence <= through && visit != nil {
 			return visit(record)
 		}
@@ -381,7 +395,7 @@ func (l *Log) ReplayRange(after, through uint64, visit func(Record) error) error
 	if err != nil {
 		return err
 	}
-	if partial || head.Epoch != l.epoch || head.Sequence != l.sequence || head.Hash != l.lastHash {
+	if partial || head.Epoch != l.epoch || head.Sequence != l.sequence || head.Hash != l.lastHash || head.Offset != l.offset {
 		return fmt.Errorf("%w: metadata replay snapshot does not match durable head", ErrCorrupt)
 	}
 	return nil

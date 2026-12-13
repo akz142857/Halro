@@ -54,8 +54,6 @@ type replicationRuntime struct {
 	receiver          *replication.ReplicaReceiver
 	applier           *replication.ReplicaApplier
 	startupReady      atomic.Bool
-	helloMu           sync.Mutex
-	startupPeers      map[string]replication.Hello
 	startupIndex      uint64
 	startupPeerQuorum int
 	startupOnce       sync.Once
@@ -377,7 +375,7 @@ func openReplicaReplicationFoundation(
 	}
 	runtime := &replicationRuntime{
 		role: state.Role, clusterKey: clusterKey, publisher: publisher, journal: journal, source: source,
-		startupPeers: make(map[string]replication.Hello), fatal: make(chan error, 1), objectSourceDir: providerObjectSourceDir(cfg),
+		fatal: make(chan error, 1), objectSourceDir: providerObjectSourceDir(cfg),
 	}
 	// A Replica remains ready while it waits for a Primary (§8.2 row 6). Its
 	// data plane still returns not_primary; readiness says it is a healthy
@@ -479,6 +477,9 @@ func openPrimaryReplication(
 	clusterKey [32]byte,
 	ledgerKey, auditKey, governanceKey, metadataKey []byte,
 ) (*replicationRuntime, error) {
+	if state.PromisedTerm != state.Term {
+		return nil, errors.New("Primary cannot resume below a durable promise")
+	}
 	if state.Role != replication.RolePrimary {
 		return nil, fmt.Errorf("member role %q is not a Primary", state.Role)
 	}
@@ -508,10 +509,6 @@ func openPrimaryReplication(
 		source.Close()
 		return failJournal(openErr)
 	}
-	recovered, err := replication.RecoverLocalCommits(state.ClusterID, state.Incarnation, state.ConfirmedIndex, journal, source)
-	if err != nil {
-		return failSource(err)
-	}
 	publisher, err := replication.OpenStatePublisher(cfg.ReplicationStatePath(), clusterKey[:], state)
 	if err != nil {
 		return failSource(err)
@@ -530,9 +527,8 @@ func openPrimaryReplication(
 		publisher.Close()
 		return failSource(err)
 	}
-	coordinator, err := replication.NewPrimaryCoordinator(
-		state.ClusterID, state.Incarnation, state.NodeID, state.Term, state.ConfirmedIndex,
-		peerNames, journal, outbound, publisher.PublishPrimary, recovered...,
+	coordinator, err := replication.RecoverPrimaryCoordinator(
+		state, peerNames, journal, outbound, publisher.PublishPrimary, source,
 	)
 	if err != nil {
 		publisher.Close()
@@ -545,7 +541,7 @@ func openPrimaryReplication(
 	}
 	runtime := &replicationRuntime{
 		role: state.Role, clusterKey: clusterKey, publisher: publisher, journal: journal, source: source, coordinator: coordinator,
-		startupPeers: make(map[string]replication.Hello), fatal: make(chan error, 1), objectSourceDir: providerObjectSourceDir(cfg),
+		fatal: make(chan error, 1), objectSourceDir: providerObjectSourceDir(cfg),
 	}
 	runtime.startupCtx, runtime.startupStop = context.WithCancel(context.Background())
 	manager, err := replication.NewConnectionManager(replication.ConnectionManagerOptions{
@@ -558,6 +554,7 @@ func openPrimaryReplication(
 		OnAuthenticatedHello: runtime.authorizePrimaryHello,
 		Handle:               runtime.handleRecords(handler.Handle),
 		OnDataSessionReady:   runtime.catchUpPrimaryPeer,
+		OnDataSessionClosed:  runtime.syncTransport,
 		Frames:               primaryFrameSource{runtime: runtime},
 		OnSessionError: func(peer string, sessionErr error) {
 			runtime.noteSessionError(sessionErr)
@@ -570,36 +567,23 @@ func openPrimaryReplication(
 	}
 	runtime.manager = manager
 	sender.Set(manager)
-	runtime.startupPeerQuorum = primaryStartupPeerRequirement(len(state.Peers), false)
-	_, lastTerm, _ := journal.Head()
-	if lastTerm < state.Term {
+	runtime.syncTransport()
+	head, lastTerm, _ := journal.Head()
+	// Only the durable Primary can resume its own term. An existing
+	// current-term journal plus a fresh ACK of the recovered head from
+	// one Replica gives two votes. A peer that promised a promotion
+	// cannot ACK the old term. Never elect a Replica on a timeout.
+	resuming := lastTerm == state.Term
+	runtime.startupPeerQuorum = primaryStartupPeerRequirement(len(state.Peers), resuming)
+	if !resuming {
 		commit, err := coordinator.RecordDurable(replication.Frame{Kind: replication.KindLeadershipEstablished, Store: replication.StoreNone})
-		if err != nil && !errors.Is(err, replication.ErrPeerNotConnected) {
+		if err != nil {
 			publisher.Close()
 			return failSource(fmt.Errorf("record leadership establishment: %w", err))
 		}
-		runtime.startupIndex = commit.Index
-	} else {
-		runtime.startupIndex = state.ConfirmedIndex
-		for index := state.ConfirmedIndex + 1; index <= state.DurableIndex; index++ {
-			record, recordErr := journal.Record(index)
-			if recordErr != nil {
-				publisher.Close()
-				return failSource(recordErr)
-			}
-			if record.Term == state.Term && record.Kind == replication.KindLeadershipEstablished {
-				runtime.startupIndex = index
-				// An offline promotion already obtained a durable remote
-				// promise before writing this anchor. One connected Replica
-				// therefore supplies the second vote needed to confirm it in
-				// either supported topology. A clean Primary restart, and a
-				// brand-new term without a recovered anchor, still require all
-				// configured peers for startup adjudication (§8.2).
-				runtime.startupPeerQuorum = primaryStartupPeerRequirement(len(state.Peers), true)
-				break
-			}
-		}
+		head = commit.Index
 	}
+	runtime.startupIndex = head
 	return runtime, nil
 }
 
@@ -686,11 +670,6 @@ func (r *replicationRuntime) authorizePrimaryHello(_ context.Context, peer repli
 	if peer.DurableIndex > head {
 		return false, errors.New("Replica advertises progress beyond the Primary authenticated ordering head")
 	}
-	r.helloMu.Lock()
-	r.startupPeers[peer.NodeID] = peer
-	ready := len(r.startupPeers) == len(state.Peers)
-	r.helloMu.Unlock()
-	_ = ready // catch-up starts the confirmation waiter only after the session is registered.
 	return true, nil
 }
 
@@ -837,8 +816,8 @@ func (r *replicationRuntime) freezeForPlannedStepdown(proposal replication.Promo
 	return r.coordinator.FreezeForStepdown(proposal.ExpectedAppliedIndex)
 }
 
-func primaryStartupPeerRequirement(peerCount int, recoveredPromotionAnchor bool) int {
-	if recoveredPromotionAnchor && peerCount > 0 {
+func primaryStartupPeerRequirement(peerCount int, resumingTerm bool) int {
+	if resumingTerm && peerCount > 0 {
 		return 1
 	}
 	return peerCount
@@ -916,14 +895,26 @@ func refuseReseedRequiredMember(cfg config.Config) error {
 
 func (r *Runtime) requireMemberStartup(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if r.replication == nil || r.replication.role != replication.RolePrimary || r.replication.startupReady.Load() ||
-			request.URL.Path == "/health/live" || request.URL.Path == "/health/ready" || request.URL.Path == "/admin/api/v1/cluster/status" {
+		if r.replication == nil || r.replication.role != replication.RolePrimary ||
+			request.URL.Path == "/health/live" || request.URL.Path == "/health/ready" ||
+			request.URL.Path == "/health/writable" || request.URL.Path == "/admin/api/v1/cluster/status" {
 			next.ServeHTTP(writer, request)
 			return
 		}
+		message := "Primary is waiting for startup peer adjudication"
+		if r.replication.startupReady.Load() {
+			// Keep diagnostics and reads available, but reject new mutations
+			// before creating local state when no Replica can confirm them.
+			if request.Method == http.MethodGet || request.Method == http.MethodHead ||
+				r.replication.coordinator != nil && r.replication.coordinator.Available() {
+				next.ServeHTTP(writer, request)
+				return
+			}
+			message = "Primary cannot currently confirm replicated writes"
+		}
 		writer.Header().Set("Retry-After", "1")
 		writeJSON(writer, http.StatusServiceUnavailable, map[string]string{
-			"error": "Primary is waiting for startup peer adjudication", "code": "replication_unavailable",
+			"error": message, "code": "replication_unavailable",
 		})
 	})
 }
@@ -938,6 +929,9 @@ func (s primaryFrameSource) OrderingHead() uint64 {
 }
 
 func (s primaryFrameSource) EncodedFrame(index uint64) ([]byte, error) {
+	if encoded := s.runtime.coordinator.RecentFrame(index); encoded != nil {
+		return encoded, nil
+	}
 	state := s.runtime.publisher.Snapshot()
 	var encoded []byte
 	err := replication.ReconstructRangeEach(state.ClusterID, state.Incarnation, index, index, s.runtime.journal, s.runtime.source,
@@ -948,29 +942,27 @@ func (s primaryFrameSource) EncodedFrame(index uint64) ([]byte, error) {
 	return encoded, err
 }
 
+func (r *replicationRuntime) syncTransport() {
+	r.coordinator.SyncTransport(func() bool { return r.manager.DataSessionCount() > 0 })
+}
+
 func (r *replicationRuntime) catchUpPrimaryPeer(peer string, hello replication.Hello) error {
 	head, _, _ := r.journal.Head()
 	if hello.DurableIndex > head {
 		return errors.New("Replica durable index exceeds Primary ordering head")
 	}
+	r.syncTransport()
 	// The session itself carries the Replica from its durable index to the
 	// head (replication.peerStream). A Replica that is behind refuses what it
 	// cannot take yet, which leaves those frames to that catch-up; it is not a
 	// reason to drop the session.
-	if err := r.coordinator.RetryPending(); err != nil && !errors.Is(err, replication.ErrPeerCatchingUp) {
+	if err := r.coordinator.RetryNotice(); err != nil && !errors.Is(err, replication.ErrPeerCatchingUp) {
 		return fmt.Errorf("retry pending replication after %s connected: %w", peer, err)
 	}
-	r.helloMu.Lock()
-	requiredPeers := r.startupPeerQuorum
-	if requiredPeers == 0 {
-		requiredPeers = len(r.publisher.Snapshot().Peers)
-	}
-	allPeers := len(r.startupPeers) >= requiredPeers
-	r.helloMu.Unlock()
-	if allPeers {
+	if r.manager.DataSessionCount() >= r.startupPeerQuorum {
 		r.startupOnce.Do(func() {
 			go func() {
-				if err := r.coordinator.WaitConfirmed(r.startupCtx, r.startupIndex); err != nil {
+				if err := r.coordinator.WaitStartup(r.startupCtx, r.startupIndex); err != nil {
 					if !errors.Is(err, context.Canceled) {
 						r.fail(fmt.Errorf("confirm leadership establishment: %w", err))
 					}
@@ -1079,6 +1071,7 @@ func (r *Runtime) replicaGatewayRouter() http.Handler {
 	router.Use(r.requireMemberStartup)
 	router.Get("/health/live", r.live)
 	router.Get("/health/ready", r.ready)
+	router.Get("/health/writable", r.writable)
 	router.Get("/", func(writer http.ResponseWriter, _ *http.Request) {
 		body := map[string]any{"name": "halro", "version": buildinfo.Current(), "role": "replica"}
 		if r.replication.publisher != nil {

@@ -33,7 +33,7 @@ func RequestPromotionPromise(
 		}
 		peer.ServerName = host
 	}
-	raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", peer.Address)
+	raw, err := (&net.Dialer{Timeout: defaultPeerDialTimeout}).DialContext(ctx, "tcp", peer.Address)
 	if err != nil {
 		return PromotionPromise{}, fmt.Errorf("dial promotion peer %s: %w", peer.NodeID, err)
 	}

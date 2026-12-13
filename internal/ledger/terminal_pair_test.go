@@ -6,8 +6,71 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestReturningWALBurstHasOneDeadline(t *testing.T) {
+	const ms = time.Millisecond
+	for _, tc := range []struct {
+		name        string
+		count       int
+		limit, want time.Duration
+	}{
+		{"quiet", 1, 12 * ms, 2 * ms},
+		{"partial", 3, 12 * ms, 12 * ms},
+		{"full", burstThreshold, 12 * ms, ms},
+		{"explicit", 3, 2 * ms, 2 * ms},
+		{"tighter", 1, ms, ms},
+		{"strict", 1, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := Log{options: Options{IdleFlushInterval: 2 * ms, FlushInterval: tc.limit, MaxBatch: 64}, appendQueue: make(chan appendRequest, 64)}
+				previous := make([]appendRequest, burstThreshold)
+				for i := range previous {
+					previous[i].kind = EventRequestFinalized
+				}
+				hint := followupHint(previous, true)
+				if followupHint(previous, false).count != 0 {
+					t.Fatal("standalone writer predicted new admissions")
+				}
+				request := appendRequest{kind: EventRequestAccepted}
+				if tc.count > 1 {
+					go func() {
+						time.Sleep(ms)
+						for i := 1; i < tc.count; i++ {
+							l.appendQueue <- request
+						}
+					}()
+				}
+				start := time.Now()
+				got, _ := l.collectBatch(make([]appendRequest, 64), request, hint)
+				if elapsed := time.Since(start); elapsed != tc.want || len(got) != tc.count {
+					t.Fatalf("elapsed=%s count=%d", elapsed, len(got))
+				}
+			})
+		})
+	}
+}
+
+func TestMixedWALBurstCanRegroupWithoutHint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := Log{options: Options{MaxBatch: 64, IdleFlushInterval: 2 * time.Millisecond, FlushInterval: 12 * time.Millisecond}, appendQueue: make(chan appendRequest, 64)}
+		for range burstThreshold - 1 {
+			l.appendQueue <- appendRequest{kind: EventRequestFinalized}
+		}
+		go func() {
+			time.Sleep(7 * time.Millisecond)
+			l.appendQueue <- appendRequest{kind: EventAttemptSettled}
+		}()
+		start := time.Now()
+		got, _ := l.collectBatch(make([]appendRequest, 64), appendRequest{kind: EventAttemptSettled}, batchHint{})
+		if elapsed := time.Since(start); elapsed != 12*time.Millisecond || len(got) != burstThreshold+1 {
+			t.Fatalf("elapsed=%s count=%d", elapsed, len(got))
+		}
+	})
+}
 
 func terminalEvents() (Event, Event) {
 	a := validReservation("settled", "attempt")
@@ -160,7 +223,7 @@ func TestFollowupHintOnlyShortensLinger(t *testing.T) {
 	kind := []EventKind{EventRequestAccepted, EventReservationCreated, EventAttemptStarted, EventAttemptSettled, EventRequestFinalized}
 	for i, k := range kind {
 		prev := []appendRequest{{kind: k}, {kind: k}}
-		hint := followupHint(prev)
+		hint := followupHint(prev, false)
 		if i == len(kind)-1 {
 			if hint.count != 0 {
 				t.Fatal("a closed request predicted another wave")
@@ -171,7 +234,7 @@ func TestFollowupHintOnlyShortensLinger(t *testing.T) {
 			t.Fatalf("hint=%+v after %v", hint, k)
 		}
 		prev[1].kind = kind[i+1]
-		if followupHint(prev).count != 0 {
+		if followupHint(prev, false).count != 0 {
 			t.Fatal("mixed wave retained a hint")
 		}
 	}

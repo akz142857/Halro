@@ -324,6 +324,12 @@ func TestRecoverLocalCommitsCompletesNativeLedgerRollBeforeRequeue(t *testing.T)
 		truncated:   make(map[Store]StoreCursor),
 		pendingRoll: rollBytes,
 	}
+	if _, err := RecoverLocalCommits("production-a", "inc_01", 1, journal, source); err == nil {
+		t.Fatal("roll recovery accepted an unconfirmed last Ledger frame")
+	}
+	if head, _, _ := journal.Head(); head != 2 {
+		t.Fatal("rejected recovery changed the ordering head")
+	}
 	commits, err := RecoverLocalCommits("production-a", "inc_01", 2, journal, source)
 	if err != nil {
 		t.Fatal(err)
@@ -337,6 +343,9 @@ func TestRecoverLocalCommitsCompletesNativeLedgerRollBeforeRequeue(t *testing.T)
 	}
 	if head, _, _ := journal.Head(); head != 3 {
 		t.Fatalf("ordering head=%d, want recovered Roll at 3", head)
+	}
+	if _, last, err := journal.scanStoreCursors(3); err != nil || last != 2 {
+		t.Fatalf("roll changed the last Ledger data index to %d: %v", last, err)
 	}
 	// A second restart authenticates the completed transaction; it neither
 	// appends another Roll nor tries to undo the sealed generation.

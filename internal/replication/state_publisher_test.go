@@ -1,6 +1,7 @@
 package replication
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -214,5 +215,31 @@ func TestStatePublisherAdoptsHigherTermWithoutMovingProgress(t *testing.T) {
 	}
 	if _, err := publisher.AdoptHigherTerm(7, 9); err == nil {
 		t.Fatal("term regression was accepted")
+	}
+}
+
+func TestStatePublisherRejectsReplacedDirectory(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "cluster")
+	path := filepath.Join(dir, "state.json")
+	pub, err := NewStatePublisher(path, []byte("0123456789abcdef0123456789abcdef"), publisherTestState(RolePrimary))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pub.Close()
+	if err := pub.PublishPrimary(PrimaryProgress{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir, filepath.Join(root, "old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := pub.PublishPrimary(PrimaryProgress{}); err == nil {
+		t.Fatal("published into a replacement directory")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("replacement state: %v", err)
 	}
 }

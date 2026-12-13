@@ -99,7 +99,36 @@ func TestHAWorkloadSafetyInvariants(t *testing.T) {
 		}
 	}
 	if strings.Contains(ha, "pods/patch") || strings.Contains(ha, "halro.io/role=primary") {
-		t.Fatal("HA manifest must use client routing option (a), not Kubernetes role mutation")
+		t.Fatal("HA members must not mutate Kubernetes role labels")
+	}
+}
+
+func TestHAClientServiceOnlyTargetsInitialPrimary(t *testing.T) {
+	decoder := yaml.NewDecoder(strings.NewReader(manifestText(t, "halro-ha-statefulset.yaml")))
+	services := map[string]map[string]any{}
+	for {
+		var doc struct {
+			Kind     string `yaml:"kind"`
+			Metadata struct {
+				Name string `yaml:"name"`
+			} `yaml:"metadata"`
+			Spec struct {
+				Selector map[string]any `yaml:"selector"`
+			} `yaml:"spec"`
+		}
+		if err := decoder.Decode(&doc); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if doc.Kind != "Service" {
+			continue
+		}
+		services[doc.Metadata.Name] = doc.Spec.Selector
+	}
+	const pod = "statefulset.kubernetes.io/pod-name"
+	if services["halro"][pod] != "halro-0" || services["halro-members"] == nil || services["halro-members"][pod] != nil {
+		t.Fatalf("client and discovery selectors: %v", services)
 	}
 }
 

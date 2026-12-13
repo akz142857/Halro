@@ -121,7 +121,7 @@ func walkGatewayRoutes(t *testing.T) ([]string, map[string]int) {
 		route := method + " " + wildcard.ReplaceAllString(parameter.ReplaceAllString(path, "{id}"), "/{id}")
 		middlewares[route] = len(chain)
 		switch route {
-		case "GET /health/live", "GET /health/ready", "GET /":
+		case "GET /health/live", "GET /health/ready", "GET /health/writable", "GET /":
 			return nil
 		}
 		served = append(served, route)

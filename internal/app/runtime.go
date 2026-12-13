@@ -477,6 +477,7 @@ func OpenWithOptions(ctx context.Context, cfg config.Config, logger *slog.Logger
 	}
 	if memberReplication != nil {
 		memberReplication.ledgerHooks(&ledgerOptions)
+		ledgerOptions.IdleFlushInterval = config.Default().Usage.WALFlushInterval.Value()
 	}
 	if cfg.Usage.Durability == "strict" {
 		ledgerOptions.MaxBatch = 1
@@ -2215,6 +2216,7 @@ func (r *Runtime) gatewayRouter() http.Handler {
 	// eventually mark a healthy instance unready rather than shed any load.
 	router.Get("/health/live", r.live)
 	router.Get("/health/ready", r.ready)
+	router.Get("/health/writable", r.writable)
 	// A key that cannot authenticate is turned away before its body is read.
 	// Without this the request is parsed first and only then authenticated, so
 	// an anonymous caller sets the parsing cost and the per-project limiter
@@ -2527,6 +2529,16 @@ func (r *Runtime) live(writer http.ResponseWriter, _ *http.Request) {
 	writeJSON(writer, http.StatusOK, map[string]string{"status": "live"})
 }
 
+// writable is the Gateway load-balancer probe. Member readiness also
+// admits healthy Replicas for maintenance and disruption budgets.
+func (r *Runtime) writable(writer http.ResponseWriter, request *http.Request) {
+	if r.isReplica() {
+		r.writeNotPrimary(writer, request)
+		return
+	}
+	r.ready(writer, request)
+}
+
 func (r *Runtime) ready(writer http.ResponseWriter, request *http.Request) {
 	if r.draining.Load() {
 		writeJSON(writer, http.StatusServiceUnavailable, map[string]string{
@@ -2554,6 +2566,13 @@ func (r *Runtime) ready(writer http.ResponseWriter, request *http.Request) {
 	if r.replication != nil && !r.replication.startupReady.Load() {
 		writeJSON(writer, http.StatusServiceUnavailable, map[string]string{
 			"status": "not_ready", "replication": "awaiting_peer_adjudication",
+		})
+		return
+	}
+	if r.replication != nil && (r.replication.coordinator == nil || !r.replication.coordinator.Available()) {
+		writer.Header().Set("Retry-After", "1")
+		writeJSON(writer, http.StatusServiceUnavailable, map[string]string{
+			"status": "not_ready", "replication": "replication_unavailable",
 		})
 		return
 	}

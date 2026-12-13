@@ -1,6 +1,7 @@
 package replication
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 )
 
 const orderingRecordBytes = 4 + orderingRecordBodyBytes
+const orderingReadBuffer = 128 * orderingRecordBytes
 
 type OrderingDurability interface {
 	io.Writer
@@ -224,10 +226,11 @@ func (j *OrderingJournal) recover(expectedIndex uint64, expectedHead [sha256.Siz
 		return err
 	}
 	var expectedAtState [sha256.Size]byte
+	reader := bufio.NewReaderSize(j.file, orderingReadBuffer)
+	encoded := make([]byte, orderingRecordBytes)
 	for {
 		start := j.nextOffset
-		encoded := make([]byte, orderingRecordBytes)
-		n, err := io.ReadFull(j.file, encoded)
+		n, err := io.ReadFull(reader, encoded)
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -358,40 +361,79 @@ func (j *OrderingJournal) StoreCursors() ([4]StoreCursor, error) {
 // global index. Replica startup uses its persisted applied index rather than
 // the physical tail so a durable-but-unconfirmed suffix is never projected.
 func (j *OrderingJournal) StoreCursorsThrough(through uint64) ([4]StoreCursor, error) {
-	cursors := j.BaselineCursors()
-	head, _, _ := j.Head()
-	if through > head {
-		return [4]StoreCursor{}, errors.New("ordering cursor index is beyond the journal head")
+	cursors, _, err := j.scanStoreCursors(through)
+	return cursors, err
+}
+
+// Roll recovery also needs the global index of the last Ledger data frame.
+// Neither another store's writes nor a structural roll can advance that index.
+func (j *OrderingJournal) scanStoreCursors(through uint64) ([4]StoreCursor, uint64, error) {
+	// Pin the requested immutable prefix only. ReadAt does not disturb
+	// the writer's offset and a concurrent close fails the scan.
+	j.mu.Lock()
+	file, offset, header, key := j.file, j.dataOffset, j.header, j.key
+	head, headMAC := j.lastIndex, j.head
+	j.mu.Unlock()
+	defer clear(key[:])
+	if file == nil {
+		return [4]StoreCursor{}, 0, errors.New("ordering journal is closed")
 	}
+	if through > head {
+		return [4]StoreCursor{}, 0, errors.New("ordering cursor index is beyond the journal head")
+	}
+	cursors := header.StoreCursors
+	if through == 0 {
+		return cursors, 0, nil
+	}
+	// Walk the chain once instead of rereading the predecessor and the
+	// current record in separate syscalls for every index.
+	size := int64(through) * orderingRecordBytes
+	reader := bufio.NewReaderSize(io.NewSectionReader(file, offset, size), int(min(size, orderingReadBuffer)))
+	encoded := make([]byte, orderingRecordBytes)
+	var previous [sha256.Size]byte
+	var lastLedgerData uint64
 	for index := uint64(1); index <= through; index++ {
-		record, err := j.Record(index)
-		if err != nil {
-			return [4]StoreCursor{}, err
+		if _, err := io.ReadFull(reader, encoded); err != nil {
+			return [4]StoreCursor{}, 0, fmt.Errorf("read ordering record %d: %w", index, err)
 		}
+		record, err := UnmarshalOrderingRecord(encoded, key[:], header.ClusterID, header.Incarnation, previous)
+		if err != nil {
+			return [4]StoreCursor{}, 0, err
+		}
+		if record.Index != index {
+			return [4]StoreCursor{}, 0, errors.New("ordering journal offset contains a different index")
+		}
+		previous = record.MAC
 		switch record.Kind {
 		case KindData:
+			if record.Store == StoreLedger {
+				lastLedgerData = index
+			}
 			cursor := cursors[record.Store-StoreLedger]
 			if cursor.Generation == 0 {
 				if record.StoreSequenceFirst != 1 {
-					return [4]StoreCursor{}, fmt.Errorf("ordering store %d begins at sequence %d", record.Store, record.StoreSequenceFirst)
+					return [4]StoreCursor{}, 0, fmt.Errorf("ordering store %d begins at sequence %d", record.Store, record.StoreSequenceFirst)
 				}
 			} else if cursor.Generation != record.StoreGeneration || cursor.Sequence+1 != record.StoreSequenceFirst {
-				return [4]StoreCursor{}, fmt.Errorf("ordering store %d range does not continue its durable cursor", record.Store)
+				return [4]StoreCursor{}, 0, fmt.Errorf("ordering store %d range does not continue its durable cursor", record.Store)
 			}
 			cursors[record.Store-StoreLedger] = StoreCursor{Generation: record.StoreGeneration, Sequence: record.StoreSequenceLast}
 		case KindLedgerRoll:
 			roll, err := DecodeLedgerRollMetadata(record.Metadata)
 			if err != nil {
-				return [4]StoreCursor{}, err
+				return [4]StoreCursor{}, 0, err
 			}
 			cursor := cursors[StoreLedger-StoreLedger]
 			if cursor.Generation != roll.Generation || cursor.Sequence != roll.LastSequence {
-				return [4]StoreCursor{}, errors.New("ordering Ledger Roll does not continue its durable cursor")
+				return [4]StoreCursor{}, 0, errors.New("ordering Ledger Roll does not continue its durable cursor")
 			}
 			cursors[StoreLedger-StoreLedger] = StoreCursor{Generation: roll.Generation + 1, Sequence: roll.LastSequence}
 		}
 	}
-	return cursors, nil
+	if through == head && previous != headMAC {
+		return [4]StoreCursor{}, 0, errors.New("ordering cursor scan does not match the authenticated head")
+	}
+	return cursors, lastLedgerData, nil
 }
 
 // Record authenticates and returns one already-durable record. Fixed-size

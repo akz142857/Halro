@@ -264,10 +264,23 @@ while the new certificate and health view still work. The local kind exercise
 uses one short-lived CA; rotating that CA or the Prometheus server certificate
 needs an additional trust-overlap plan and target-environment validation.
 
-The client Service deliberately uses routing option (a): it selects every
-Ready member, replicas answer 503 `not_primary` with `Retry-After`, and the
-client retries. Halro has no
-`pods/patch` permission and never mutates a role label. Label only reviewed
+The sample client Service selects the initial Primary by Pod name
+(`halro-0`). Keep the selector aligned with the established Primary in your
+deployment source. After a confirmed handoff, verify that exactly one member
+returns 200 for Gateway `GET /health/writable`, then update the Service
+selector. For example, after promotion to `halro-1` an operator can run
+
+```sh
+kubectl -n halro patch service halro --type=merge \
+  -p '{"spec":{"selector":{"statefulset.kubernetes.io/pod-name":"halro-1"}}}'
+kubectl -n halro get endpointslices -l kubernetes.io/service-name=halro -o wide
+```
+
+Also update the declarative manifest so reconciliation preserves the change.
+For automatic routing use a load balancer that probes `/health/writable` on
+each Gateway directly. Keep Pod readiness on `/health/ready` so healthy
+Replicas count toward the disruption budget. Halro needs no Kubernetes API
+access and never mutates a role label. Label only reviewed
 client or ingress-controller namespaces with `halro.io/client-access=allowed`;
 add a separately reviewed narrow NetworkPolicy if remote Admin access is needed.
 

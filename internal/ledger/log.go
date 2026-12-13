@@ -124,6 +124,7 @@ type Log struct {
 	batches        atomic.Uint64
 	writtenRecords atomic.Uint64
 	appendErrors   atomic.Uint64
+	replicaBatch   *verifiedReplicaBatch
 	// syncs and syncNanos accumulate the cost of the one durability barrier per
 	// batch. Every throughput ceiling in this process is bounded by it, and its
 	// cost differs by orders of magnitude between an APFS laptop and an NVMe
@@ -184,6 +185,9 @@ type Options struct {
 	QueueCapacity int
 	MaxBatch      int
 	FlushInterval time.Duration
+	// IdleFlushInterval shortens the wait outside a returning burst.
+	// Zero uses FlushInterval for all batches.
+	IdleFlushInterval time.Duration
 	// WrapDurability is an internal test/integration seam for deterministic
 	// write and fsync fault injection. Production callers leave it nil.
 	WrapDurability func(*os.File) DurabilityWriter
@@ -905,6 +909,7 @@ func (l *Log) Close() error {
 	<-l.writerDone
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.replicaBatch = nil
 	clear(l.chainKey)
 	l.chainKey = nil
 	if l.file == nil {
@@ -945,8 +950,11 @@ func (l *Log) writerLoop() {
 			started := time.Now()
 			batch, carry := l.collectBatch(scratch, first, hint)
 			l.writeBatch(batch, started)
-			if l.options.FlushInterval > 0 && l.CanGroupSettlement() {
-				hint = followupHint(batch)
+			// Replication still orders and confirms each batch separately.
+			// Hints only affect scheduling within the configured ceiling.
+			// They never combine terminal records.
+			if l.options.FlushInterval > 0 && l.options.MaxBatch > 1 {
+				hint = followupHint(batch, l.options.IdleFlushInterval > 0)
 			}
 			clear(batch)
 			first = carry
@@ -981,7 +989,9 @@ type batchHint struct {
 	count int
 }
 
-func followupHint(batch []appendRequest) batchHint {
+const burstThreshold = 16
+
+func followupHint(batch []appendRequest, predictAdmissions bool) batchHint {
 	kind := batch[0].kind
 	for _, item := range batch[1:] {
 		if item.kind != kind {
@@ -997,6 +1007,12 @@ func followupHint(batch []appendRequest) batchHint {
 		return batchHint{EventAttemptSettled, len(batch)}
 	case EventAttemptSettled:
 		return batchHint{EventRequestFinalized, len(batch)}
+	case EventRequestFinalized:
+		// Busy clients often return together after a completed wave.
+		if predictAdmissions && len(batch) >= burstThreshold {
+			return batchHint{EventRequestAccepted, len(batch)}
+		}
+		return batchHint{}
 	default:
 		return batchHint{}
 	}
@@ -1008,8 +1024,15 @@ func followupHint(batch []appendRequest) batchHint {
 func (l *Log) collectBatch(scratch []appendRequest, first appendRequest, hint batchHint) ([]appendRequest, appendRequest) {
 	batch := scratch[:0]
 	var timeout <-chan time.Time
+	var timer *time.Timer
+	var deadline time.Time
 	if l.options.FlushInterval > 0 {
-		timer := time.NewTimer(l.options.FlushInterval)
+		window := l.options.FlushInterval
+		if idle := l.options.IdleFlushInterval; idle > 0 && idle < window {
+			deadline = time.Now().Add(window)
+			window = idle
+		}
+		timer = time.NewTimer(window)
 		defer timer.Stop()
 		timeout = timer.C
 	}
@@ -1027,16 +1050,25 @@ func (l *Log) collectBatch(scratch []appendRequest, first appendRequest, hint ba
 		if first.kind != hint.kind || first.final != nil {
 			hint = batchHint{}
 		}
+		// A returning group needs two matching arrivals. A cold or mixed
+		// batch must demonstrate a burst on its own. Otherwise one split
+		// can disable coalescing for all subsequent phases under load.
+		if !deadline.IsZero() && (len(batch) == 2 && hint.count >= burstThreshold || len(batch) >= burstThreshold) {
+			timer.Reset(time.Until(deadline))
+			deadline = time.Time{}
+		}
 		if hint.count > 0 && len(batch) >= hint.count {
 			timeout = nil
 		}
+		// A descheduled writer may wake up to both a fired timer and
+		// queued work. Drain available requests first, up to MaxBatch.
+		select {
+		case first = <-l.appendQueue:
+			continue
+		default:
+		}
 		if timeout == nil {
-			select {
-			case first = <-l.appendQueue:
-				continue
-			default:
-				return batch, appendRequest{}
-			}
+			return batch, appendRequest{}
 		}
 		select {
 		case first = <-l.appendQueue:

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/akz142857/Halro/configs"
 	"github.com/akz142857/Halro/internal/app"
 	"github.com/akz142857/Halro/internal/bearercred"
 	"github.com/akz142857/Halro/internal/config"
@@ -24,6 +25,27 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (fn roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
 	return fn(request)
+}
+
+func TestConfigReferencePrintsOnlyEmbeddedExample(t *testing.T) {
+	out, err := os.CreateTemp(t.TempDir(), "reference")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	original := os.Stdout
+	defer func() { os.Stdout = original }()
+	os.Stdout = out
+	if err := run([]string{"config", "reference"}, slog.Default()); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"config", "reference", "--config", "private.yaml"}, slog.Default()); err == nil {
+		t.Fatal("reference must not accept a local configuration")
+	}
+	data, err := os.ReadFile(out.Name())
+	if err != nil || string(data) != string(configs.ExampleYAML) {
+		t.Fatalf("unexpected reference output (%d bytes): %v", len(data), err)
+	}
 }
 
 func TestTopLevelHelpIsDiscoverableAndComplete(t *testing.T) {

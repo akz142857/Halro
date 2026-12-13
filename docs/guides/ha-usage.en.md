@@ -12,6 +12,22 @@ This guide is for operators deploying and running a three-member Primary/Replica
 - Some accounting and revocation writes wait for Replica confirmation and fail closed when the required Replica is unavailable. `durable_index`, `confirmed_index`, and `applied_index` describe different stages. A connected peer has not necessarily caught up.
 - A restart, member failure, or network partition does not elect a Primary automatically. Use `stepdown` for a planned handoff. For an unplanned promotion, first fence the old Primary outside Halro, then run `promote` manually.
 
+### Routing writes and recovering quorum
+
+Probe Gateway `GET /health/writable` directly on each member. Route clients
+to the sole member returning 200. Healthy Replicas also pass the separate
+`/health/ready` member check. The Kubernetes example pins the client Service
+to `halro-0` initially. [Update the selector](../../deploy/kubernetes/README.md#ha-statefulset)
+after promotion or configure an external load balancer to follow the write probe.
+
+A new term established on startup needs all configured Replica sessions.
+A restarting Primary with a journal in its current term can resume with
+one Replica acknowledging the recovered prefix. Losing the last Replica
+takes readiness and write probes to 503 while liveness stays at 200.
+New mutations fail at admission. Reconnection requires a current-term ACK
+through the head captured at reconnect. A higher term or durable promise
+still forces demotion. For Primary loss, follow section 6.
+
 ## 2. Prepare the binary, configuration, and data
 
 From the repository root, build the current source for an **isolated test environment** and check that the CLI includes HA:
@@ -22,10 +38,15 @@ go build -trimpath -o ./bin/halro ./cmd/halro
 ./bin/halro help cluster
 ```
 
+For packaged installations, run `halro config reference` offline for the
+bilingual reference and HA example matching the installed binary. It reads
+no local configuration. Copy only the overrides you need so dependent
+defaults can still adjust.
+
 If you get `unknown command "cluster"`, check which binary you actually ran and where it came from. An old `bin/halro` is not replaced merely by updating Git. A production artifact still needs the separate release and acceptance gates.
 The commands below use `./bin/halro` from the repository root; replace it with the installed binary path on each host.
 
-First prepare a working Standalone data directory with an administrator using the [normal installation and initialization procedure](operator-guide.md), then stop that process. Start each member's complete configuration from [`configs/config.example.yaml`](../../configs/config.example.yaml); the fragment below is not a complete configuration file. Add a `replication` block to each member's configuration. This is an example for `halro-0`; change `node_id` and `peers` for the other members:
+First prepare a working Standalone data directory with an administrator using the [normal installation and initialization procedure](operator-guide.md), then stop that process. Use the [first-run template](../../internal/config/default.yaml) and the [full reference](../../configs/config.example.yaml) to configure storage and TLS for each member. Add a `replication` block to each member's configuration. This is an example for `halro-0`; change `node_id` and `peers` for the other members:
 
 ```yaml
 replication:
@@ -131,7 +152,7 @@ Plan client routing, long-running requests, and recovery for the maintenance win
    ```
 
 3. The old Primary withdraws readiness and waits for admitted HTTP handlers to finish before freezing the prefix, durably promising the higher term, and exiting. If the index advances during this drain, the stale `--expect-index` makes the command fail. Restart the target as a Replica to let it catch up, stop it again, inspect its new status, and retry with the new values. **A refusal is not a completed handoff.**
-4. After the command succeeds, start the new Primary `halro-1` and wait for `/health/ready` to return 200. Then start the former `halro-0` as a Replica. Check role, term, all three indexes, and client access on every member. There should be only one serving Primary, and the Replicas should catch up. If the former Primary refuses its metadata projection check, investigate or perform a new approved seed. Never edit `cluster/state.json` to force it online.
+4. After the command succeeds, start the new Primary `halro-1` and wait for Gateway `/health/writable` to return 200. Then start the former `halro-0` as a Replica. Check role, term, all three indexes, and client access on every member. There should be only one serving Primary, and the Replicas should catch up. If the former Primary refuses its metadata projection check, investigate or perform a new approved seed. Never edit `cluster/state.json` to force it online.
 
 `promotion requires the local Halro process to be stopped: data directory is already locked by another process` means the target process still owns its directory. Stop the member named by `--config` and wait for it to exit. Do not stop the wrong Primary or delete the lock file.
 

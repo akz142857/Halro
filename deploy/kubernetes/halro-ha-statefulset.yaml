@@ -9,13 +9,18 @@ spec:
     - {name: replication, port: 9910, targetPort: replication}
     - {name: metrics, port: 9090, targetPort: metrics}
 ---
-# Client routing option (a): every Ready member is an endpoint. Replicas return
-# 503 not_primary with Retry-After; clients must retry.
+# Pin the client Service to the established Primary. After a handoff, verify
+# GET /health/writable on the new Primary before changing this selector.
+# For automatic routing, probe that path on each pod from an external LB.
+# Keep member readiness on /health/ready so healthy Replicas count for the PDB.
 apiVersion: v1
 kind: Service
 metadata: {name: halro, namespace: halro}
 spec:
-  selector: {app.kubernetes.io/name: halro, app.kubernetes.io/component: ha-member}
+  selector:
+    app.kubernetes.io/name: halro
+    app.kubernetes.io/component: ha-member
+    statefulset.kubernetes.io/pod-name: halro-0
   ports:
     - {name: gateway, port: 8080, targetPort: gateway}
 ---

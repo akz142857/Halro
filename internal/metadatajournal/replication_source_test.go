@@ -58,3 +58,60 @@ func TestMetadataReplicationHeadAtBindsTheEmptyEpoch(t *testing.T) {
 		t.Fatalf("empty epoch head=%x, want=%x", head, before.Hash)
 	}
 }
+
+func TestReplicaReplayAuthenticatesNewBatchAndFallsBackForOlderRange(t *testing.T) {
+	path, log := newJournal(t)
+	if _, err := log.Append([]Op{put("projects", "first", "a")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append([]Op{put("projects", "second", "b")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	frames, err := ReadReplicationFrames(path, testKey(), 1, 2, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := TruncateReplicationTail(path, testKey(), 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	replica, err := OpenReplica(path, testKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replica.Close()
+	if err := replica.AppendReplicated(1, 2, 2, frames); err != nil {
+		t.Fatal(err)
+	}
+	for _, after := range []uint64{1, 0} {
+		seen := after
+		err := replica.ReplayRange(after, 2, func(r Record) error {
+			seen++
+			if r.Sequence != seen {
+				t.Fatalf("sequence=%d want=%d", r.Sequence, seen)
+			}
+			return nil
+		})
+		if err != nil || seen != 2 {
+			t.Fatalf("after=%d seen=%d err=%v", after, seen, err)
+		}
+	}
+	end := replica.Head().Offset
+	if _, err := replica.file.WriteAt([]byte{1}, end); err != nil {
+		t.Fatal(err)
+	}
+	if err := replica.ReplayRange(1, 2, nil); err == nil {
+		t.Fatal("did not reject an extra byte")
+	}
+	if err := replica.file.Truncate(end); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := replica.file.WriteAt([]byte{frames[len(frames)-1] ^ 1}, end-1); err != nil {
+		t.Fatal(err)
+	}
+	if err := replica.ReplayRange(1, 2, nil); err == nil {
+		t.Fatal("did not reject modified batch")
+	}
+}

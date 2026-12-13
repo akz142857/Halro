@@ -478,7 +478,7 @@ func validAvailabilityTransitions(status memberStatus, sampledAt time.Time) bool
 
 func validAvailabilityReason(reason string) bool {
 	switch reason {
-	case "notice_queue_failed", "state_persist_failed", "projection_failed", "confirmation_persist_failed",
+	case "awaiting_replica_ack", "no_replica_session", "notice_queue_failed", "state_persist_failed", "projection_failed", "confirmation_persist_failed",
 		"manual_unavailable", "planned_stepdown", "frame_queue_failed", "poisoned", "recovered":
 		return true
 	}

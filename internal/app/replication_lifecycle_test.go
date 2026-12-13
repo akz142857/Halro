@@ -11,12 +11,12 @@ import (
 	"github.com/akz142857/Halro/internal/replication"
 )
 
-func TestPrimaryStartupRequiresAllPeersExceptRecoveredPromotionAnchor(t *testing.T) {
+func TestPrimaryStartupRequiresAllPeersForNewTermAndQuorumForResumption(t *testing.T) {
 	if got := primaryStartupPeerRequirement(2, false); got != 2 {
-		t.Fatalf("clean startup peer requirement=%d, want 2", got)
+		t.Fatalf("initial startup peer requirement=%d, want 2", got)
 	}
 	if got := primaryStartupPeerRequirement(2, true); got != 1 {
-		t.Fatalf("promoted startup peer requirement=%d, want quorum peer 1", got)
+		t.Fatalf("resumed startup peer requirement=%d, want quorum peer 1", got)
 	}
 }
 

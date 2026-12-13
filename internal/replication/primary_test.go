@@ -115,7 +115,7 @@ func TestPrimaryCoordinatorAllocatesOrdersQueuesAndConfirms(t *testing.T) {
 	if pending := primary.PendingCommitNotice(); len(pending) == 0 {
 		t.Fatal("one peer incorrectly cleared a notice still owed to the other peer")
 	}
-	if err := primary.RetryPending(); err != nil {
+	if err := primary.RetryNotice(); err != nil {
 		t.Fatal(err)
 	}
 	if len(outbound.notices) != 2 {
@@ -145,8 +145,8 @@ func TestPrimaryCoordinatorKeepsLocalCommitWhenReplicationQueueFails(t *testing.
 	if index, _, _ := journal.Head(); index != 1 {
 		t.Fatalf("durable ordering head=%d, want 1", index)
 	}
-	pending := primary.PendingFrom(0)
-	if len(pending) != 1 || pending[0].Index != 1 {
+	pending := primary.RecentFrame(1)
+	if string(pending) != string(commit.Encoded) {
 		t.Fatalf("pending=%#v", pending)
 	}
 	if err := primary.WaitConfirmed(context.Background(), 1); !errors.Is(err, ErrReplicationUnavailable) {
@@ -172,7 +172,7 @@ func TestPrimaryAvailabilityEventsFollowStateChangesWithoutErrorText(t *testing.
 		t.Fatal(err)
 	}
 	outbound.err = nil
-	if err := primary.RetryPending(); err != nil {
+	if _, err := primary.Acknowledge(testAcknowledgement("halro-1", 1)); err != nil {
 		t.Fatal(err)
 	}
 	history := primary.AvailabilityTransitions()
@@ -368,11 +368,11 @@ func TestPrimaryCoordinatorDoesNotRecoverAvailabilityFromAStaleACK(t *testing.T)
 		t.Fatal("a stale ACK incorrectly restored replication availability")
 	}
 	outbound.err = nil
-	if err := primary.RetryPending(); err != nil {
+	if _, err := primary.Acknowledge(testAcknowledgement("halro-1", 2)); err != nil {
 		t.Fatal(err)
 	}
 	if _, available, _ := primary.Status(); !available {
-		t.Fatal("successful retry did not restore replication availability")
+		t.Fatal("cumulative ACK did not restore replication availability")
 	}
 }
 
@@ -552,5 +552,67 @@ func TestPrimaryCoordinatorAuthenticatesEntireRecoveredSuffixBeforeQueueing(t *t
 	}
 	if len(recoveredOutbound.frames) != 0 || len(recoveredOutbound.notices) != 0 {
 		t.Fatalf("outbound side effects before full validation: frames=%d notices=%d", len(recoveredOutbound.frames), len(recoveredOutbound.notices))
+	}
+}
+
+func TestPrimaryReconnectionRequiresCurrentPrefixAck(t *testing.T) {
+	out := &recordingOutbound{}
+	c, journal := newTestPrimary(t, out)
+	defer journal.Close()
+	for i, kind := range []Kind{KindLeadershipEstablished, KindData} {
+		commit, err := c.RecordDurable(testConfirmationFrame(uint64(i+1), kind))
+		if err != nil {
+			t.Fatal(err)
+		}
+		commit.Encoded[0] ^= 1
+		if string(c.RecentFrame(commit.Index)) != string(out.frames[i]) {
+			t.Fatal("cache aliases caller")
+		}
+		for _, peer := range []string{"halro-1", "halro-2"} {
+			ack := testAcknowledgement(peer, commit.Index)
+			ack.AppliedIndex = ack.Index
+			if _, err := c.Acknowledge(ack); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	c.SyncTransport(func() bool { return false })
+	if c.Available() || !errors.Is(c.WaitConfirmed(context.Background(), 3), ErrReplicationUnavailable) {
+		t.Fatal("disconnected writes did not fail fast")
+	}
+	c.SyncTransport(func() bool { return true })
+	if err := c.RetryNotice(); err != nil {
+		t.Fatal(err)
+	}
+	if c.Available() || len(out.notices) == 0 || out.noticeIndexes[len(out.notices)-1] != 2 {
+		t.Fatal("reconnect did not probe confirmed head")
+	}
+	if _, err := c.Acknowledge(testAcknowledgement("halro-1", 1)); err != nil || c.Available() {
+		t.Fatal("stale ACK reopened writes")
+	}
+	if _, err := c.Acknowledge(testAcknowledgement("halro-1", 2)); err != nil || !c.Available() {
+		t.Fatal("fresh ACK did not reopen writes")
+	}
+	c.MarkUnavailable(errors.New("fenced"))
+	c.SyncTransport(func() bool { return false })
+	c.SyncTransport(func() bool { return true })
+	if _, err := c.Acknowledge(testAcknowledgement("halro-1", 2)); err == nil || c.Available() {
+		t.Fatal("reconnect undid demotion")
+	}
+}
+
+func TestReplayWindowEvictsByCountAndBytes(t *testing.T) {
+	var window replayWindow
+	for i := uint64(1); i <= replayWindowRecords+1; i++ {
+		window.remember(i, []byte{1}, time.Time{})
+	}
+	if window.lookup(1).encoded != nil || window.lookup(2).encoded == nil || window.bytes != replayWindowRecords {
+		t.Fatal("record limit not enforced")
+	}
+	payload := make([]byte, MaxPayloadBytes)
+	window.remember(replayWindowRecords+2, payload, time.Time{})
+	window.remember(replayWindowRecords+3, payload, time.Time{})
+	if window.lookup(replayWindowRecords+1).encoded != nil || window.bytes != replayWindowBytes {
+		t.Fatal("byte limit not enforced")
 	}
 }

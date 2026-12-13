@@ -54,6 +54,7 @@ func (l *Log) AppendReplicated(epoch, firstSequence, lastSequence uint64, frames
 		l.terminalErr = err
 		return err
 	}
+	l.replicaBatchStart = initial
 	l.sequence, l.offset, l.lastHash = head.Sequence, head.Offset, head.Hash
 	return nil
 }

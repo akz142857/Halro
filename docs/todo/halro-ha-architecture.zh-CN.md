@@ -63,7 +63,7 @@
 1. **你的故障场景不是磁盘丢失。** Standalone 今天对进程崩溃、OOM、`kill -9`、主机断电的 RPO
    **已经是 0**：`Log.Append` 排队后等的是 `writeFull` 加 `Sync()` 都成功才返回
    （`internal/ledger/log.go:558-562, 880-898`），`usage.durability` 的 `strict` 与 `balanced`
-   只差合批，不差"是否 fsync 后才返回"（`internal/config/default.yaml:104-105` 的注释亦如此）。
+   只差合批，不差"是否 fsync 后才返回"。
    HA 买的是**盘丢了之后还有一份**。盘在云上已多副本（EBS、Ceph）时，这一项价值有限。
 2. **没有人值班。** RTO = 人工响应 + apply 追平 + 提升耗时。无人响应时 RTO 无界，HA 的可用性
    收益归零，只剩 RPO 收益。
@@ -562,9 +562,9 @@ Audit 帧、Governance 帧。本地 fsync 后即向调用方确认，异步复�
 - **新任期的第一帧是 `leadership_established` no-op**（Ledger structural 帧，带 term）。它被 ack
   之前 `confirmed_index` 在新 term 内未定义，Primary 不确认任何需要等待的写；它是 §11.2 截断判据
   的锚点。
-- **ACK 超时不是每请求错误。** 超时让 Primary 进入可恢复的 `ReplicationUnavailable` 状态（需要等待
-  的写在 admission 处返回 503，不必等待的写继续；已 append 的帧保留，等 ACK 或截断），不是
-  `MarkUnavailable` 的终态——否则帧 N 已持久未 apply、帧 N+1 在 `applyCond` 上永远等待。
+- 每个 Primary 发送流独立跟踪 ACK。有待确认的帧时，只有推进的 ACK 才能延长进度期限。心跳只能维持空闲连接。超出会话的读超时后，关闭这条流并重连，健康副本可以继续确认。
+- 近期帧按全局序号保留，最多 4096 条且编码数据最多 32 MiB。更旧的帧从原生存储重建并校验排序摘要。启动也逐帧验证，校验完毕后才启动传输。确认延迟直方图只统计窗口内仍有时间戳的帧。
+- 重连从对端 durable 与本机 confirmed 的较小值之后开始发送。确认消息丢失时，副本对重复帧校验摘要并重新 ACK。最后一条会话消失时撤销写就绪，重连后需要新 ACK 覆盖重连时的本地日志头，单凭 Hello 不能恢复写入。
 
 ### 6.4 Replica 丢失时
 
@@ -573,7 +573,7 @@ Audit 帧、Governance 帧。本地 fsync 后即向调用方确认，异步复�
 
 | 节点数 | Replica 停机（备份/升级/重启） | Primary 重启（Replica 全在） | Replica 全部不可达 |
 |---|---|---|---|
-| 3 | 另一个 Replica 继续 ACK，无影响 | §8.2 行 3，自动恢复 | §6.3.1 的写不可用：admission 处 503 `replication_unavailable`；readiness **保持就绪**（客户端拿到 503 而不是拒连）；§6.3.2 的写继续 |
+| 3 | 另一个 Replica 继续 ACK，无影响 | §8.2 行 3，自动恢复 | 新 HTTP 写请求在入口返回 503 `replication_unavailable`，ready 与 writable 均返回 503，live 仍返回 200。已接纳请求按原有持久化要求收尾 |
 | 2 | **§6.3.1 的写停机**；用 `stepdown`（§8.5）或维护哨兵（§12.3）把窗口缩到最短 | 若 Replica 不可达 → §8.2 行 4 等待运维 | 同上 |
 
 #### 2 节点部署的真实语义
@@ -638,14 +638,14 @@ recovery event ID 由 `attempt_id + outcome` 派生，旧 Primary 若也曾做�
 
 ### 8.2 启动裁决：没有节点自动成为 Primary
 
-节点启动后先联系全部 peers，得到每个 peer 的 `(term, promised_term, role, incarnation, durable_index)`：
+节点启动后尝试联系全部 peers，读取可达 peer 的 `(term, promised_term, role, incarnation, durable_index)`：
 
 | # | 本地 | peers 报告 | 结果 |
 |---|---|---|---|
 | 1 | incarnation 与任一可达 peer 不同 | — | fail closed，等待运维（灾备恢复后的旧节点） |
 | 2 | 任意 | 任一 peer 的 `term` **或 `promised_term`** 高于本地 term | 降为 Replica；接入时按 §11.2 截断 |
-| 3 | `role=primary` | 全部 peers 可达、term 与 promised_term 都等于本地、无 peer 自称 Primary | **恢复 Primary**：干净重启，没有人被提升过（promise 会留下脚印） |
-| 4 | `role=primary` | 任一 peer 不可达 | **停在不可写状态**等待；readiness 不就绪。运维用 `promote --self` 恢复（走 §8.3 的 prepare，term +1） |
+| 3 | `role=primary`，本地 term 等于 promised_term，已有当前任期日志 | 至少一个通过认证的 Replica 对恢复前缀给出当前任期的新 ACK | 同任期恢复。三成员允许一个副本离线，两个成员必须都在线。新建任期在本次启动写入首条锚点时，仍需所有副本注册并取得确认 |
+| 4 | `role=primary` | 缺少必要会话或未收到恢复前缀的新 ACK | 不可写，等待追平或恢复连接。禁止超时自动升主 |
 | 5 | `role=replica` | 某 peer 是 Primary 且 term ≥ 本地 | 以 Replica 接入 |
 | 6 | `role=replica` | 无 peer 自称 Primary | 停在 Replica 状态等待提升；readiness 就绪但不收客户端流量 |
 | 7 | 任意 | 本地 term 高于所有可达 peer | 不自动成为 Primary；停在不可写状态，报告"term 领先"，等待运维 |
@@ -958,17 +958,9 @@ Headless Service 加 `publishNotReadyAddresses: true`（成员发现不依赖就
 
 ### 13.2 客户端流量归属
 
-Ready 不表达角色，客户端 Service 要靠别的机制只把流量给 Primary。三种，Phase 2 定一种：
+成员就绪检查 `/health/ready` 用于 Pod 健康和 PDB。客户端路由使用 Gateway 的 `GET /health/writable`，只接受唯一返回 200 的成员。Replica 固定返回 503，Primary 还须通过启动、复制、账务、定价和快照检查。每一笔需确认的写入仍要等待自己的 ACK。
 
-| 机制 | 做法 | 代价 |
-|---|---|---|
-| **(a) Replica 进 endpoints 并回 503**（默认） | 客户端 Service 选全部 Ready 成员；Replica 对写请求返回 503 `not_primary` + `Retry-After` | 不需要 RBAC/controller/label；稳态下 1/N 的请求先吃一个 503 再由 SDK 重试，p99 多一次往返 |
-| (b) Primary 给自己的 Pod 打 label | Service selector 含 `halro.io/role=primary` | 需要 `pods/patch` RBAC——`deploy/kubernetes/README.md` 刻意不给 Halro 任何 API 权限，这是要重新做的决定 |
-| (c) 外部 LB 主动健康检查 `/cluster/primary` | 云 LB 只把回 200 的当作健康 | 依赖部署环境；NGINX ingress 等无主动探测 |
-
-**无论哪种，切换期间客户端经历的不是"503 重试"而是整个人工 RTO 内的失败**：Primary 节点失联时
-keep-alive 连接没有 RST，客户端先等超时；SDK 的重试地平线（10–20 s）远小于人工 RTO。只有
-`stepdown` 与「Replica 全部不可达」这两种情况下客户端才看到带 `Retry-After` 的 503。
+[StatefulSet 示例](../../deploy/kubernetes/README.md#ha-statefulset) 的客户端 Service 通过 Pod 名选中初始 Primary。换主后由运维更新选择器。需要自动跟随时，让外部负载均衡器直接探测每个成员的写入口。Halro 无需 Kubernetes API 权限。路由切换不能代替旧主隔离，客户端也不能据此推断在途请求是否已经计费。
 
 ### 13.3 拓扑
 
@@ -1092,7 +1084,7 @@ witness 从全部成员拉取并按 `(cluster_id, term)` 归并。分区期间�
 | 单节点故障、仍有 ≥ 1 Replica | RPO = 0；RTO = 人工响应 + 剩余 apply + 提升耗时 | 提升耗时目标：≤ 同规模 Standalone 冷启动（10 GiB WAL、近 1 MiB 帧 profile：68.578 s） |
 | `stepdown` | RPO = 0；客户端可见中断 = drain 时长 + endpoints 翻转 | 实测 |
 | Provider 已执行、结果不明 | 不承诺结果 RPO；`recovered_started_unknown_result` | ADR 0011 |
-| Replica 全部丢失 | §6.3.1 的写不可用（503），其余写继续；RPO = 0 | §6.4 |
+| Replica 全部丢失 | 新 HTTP 写入返回 503，已接纳的请求按原确认和结算规则处理 | §6.4 |
 | 全集群从 `.hmbk` 恢复 | applied index 之后的数据不保证 | §12 |
 
 ### 16.4 会丢什么
@@ -1347,7 +1339,7 @@ Phase 1/2 的本地门禁冒充生产验收。
    `stepdown`、§8.6 Replica Admin 鉴权、§8.7 矩阵与 Audit 事件 schema、`cluster status` 规定字段；
 2. ✅ §12 `backup create --replica`、`report-backup`、归档清单与 manifest、restore 的 epoch 规则、
    `leave`、维护哨兵；
-3. ✅ §13 StatefulSet 清单与客户端路由方案 (a)；§15 Replica 旧 schema 打开模式、握手范围与 v1 schema-changing 升级的离线新-incarnation 边界；
+3. ✅ §13 StatefulSet 清单与客户端路由；§15 Replica 旧 schema 打开模式、握手范围与 v1 schema-changing 升级的离线新-incarnation 边界；
 4. ✅ §16 指标、告警规则与 runbook、deadman 目标、锚点字段；§17 仓库门禁与发布目标表；
 5. ✅ 集群 CA 轮换 runbook；`threat-model.md` 修订（§14.1）。
 
@@ -1478,7 +1470,7 @@ checkpoint）在本文里的对应物。
 
 | # | 事实 | 证据 |
 |---|---|---|
-| 1 | `Log.Append` 等 `writeFull` + `Sync()` 都成功才返回；`strict`/`balanced` 只差合批 | `internal/ledger/log.go:558-562,880-898`；`internal/config/default.yaml:104-105` |
+| 1 | `Log.Append` 等 `writeFull` + `Sync()` 都成功才返回；`strict`/`balanced` 只差合批 | `internal/ledger/log.go:558-562,880-898` |
 | 2 | Halro 不向任何 Provider 发送幂等键 | `internal/provider/` 无 `Idempotency-Key`（grep） |
 | 3 | `halro.db` = 40 bucket + 23 meta key（`store.go:59-121`），另 2 个在别处 | `store.go:59-121`；`pricing_migration.go:19`；`operational_counters.go:11` |
 | 4 | `store/bolt` 写事务 94 `db.Update` + 1 `db.Batch`，包外无调用 | grep；`store.go:1380` |

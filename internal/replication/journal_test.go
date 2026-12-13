@@ -441,6 +441,10 @@ func TestOrderingJournalReconstructsStoreCursorsAtAppliedPrefix(t *testing.T) {
 	if _, err := journal.StoreCursorsThrough(4); err == nil {
 		t.Fatal("cursor reconstruction accepted an index beyond the head")
 	}
+	all, lastLedger, err := journal.scanStoreCursors(3)
+	if err != nil || lastLedger != 2 || all[StoreMetadata-StoreLedger] != (StoreCursor{Generation: 3, Sequence: 4}) {
+		t.Fatalf("ledger index=%d cursors=%v err=%v", lastLedger, all, err)
+	}
 }
 
 func TestExistingOrderingJournalNeverCreatesOrTrustsAnUnauthenticatedHeader(t *testing.T) {
@@ -481,5 +485,82 @@ func TestExistingOrderingJournalBindsAuthenticatedMemberIdentity(t *testing.T) {
 	}
 	if _, err := OpenExistingOrderingJournal(path, key, "production-b", "inc_01", 0, [sha256.Size]byte{}); err == nil || !strings.Contains(err.Error(), "member state") {
 		t.Fatalf("wrong cluster identity error=%v", err)
+	}
+}
+
+func writeCursorFixture(t testing.TB, count uint64) *OrderingJournal {
+	t.Helper()
+	key := []byte("0123456789abcdef0123456789abcdef")
+	header := OrderingHeader{ClusterID: "production-a", Incarnation: "inc_01"}
+	data, err := header.MarshalBinary(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var previous [sha256.Size]byte
+	for i := uint64(1); i <= count; i++ {
+		record := testOrderingRecord(i, 1, "ledger")
+		if i == 1 {
+			record = testLeadershipRecord(i, 1, "anchor")
+		} else {
+			record.StoreSequenceFirst, record.StoreSequenceLast = i-1, i-1
+		}
+		record.PreviousMAC = previous
+		encoded, head, err := record.MarshalBinaryAndMAC(key, header.ClusterID, header.Incarnation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		previous = head
+		data = append(data, encoded...)
+	}
+	path := filepath.Join(t.TempDir(), "ordering.journal")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := OpenOrderingJournal(path, key, header, count, previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { journal.Close() })
+	return journal
+}
+
+func TestOrderingCursorScanStopsAtAuthenticatedPrefix(t *testing.T) {
+	j := writeCursorFixture(t, 257)
+	for _, n := range []uint64{1, 127, 128, 129, 257} {
+		cursor, err := j.StoreCursorsThrough(n)
+		if err != nil || cursor[0].Sequence != n-1 {
+			t.Fatalf("through=%d cursor=%v err=%v", n, cursor, err)
+		}
+	}
+	if _, err := j.Append(testOrderingRecord(258, 1, "later")); err != nil {
+		t.Fatal(err)
+	}
+	// The last record has an invalid native sequence. It must never be
+	// read when opening the earlier applied prefix.
+	if _, err := j.StoreCursorsThrough(257); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.StoreCursors(); err == nil {
+		t.Fatal("accepted a gap")
+	}
+	if err := j.file.Truncate(j.dataOffset + 128*orderingRecordBytes + 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.StoreCursorsThrough(128); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.StoreCursorsThrough(129); err == nil {
+		t.Fatal("accepted truncated prefix")
+	}
+}
+
+func BenchmarkOrderingCursorRecovery(b *testing.B) {
+	j := writeCursorFixture(b, 4096)
+	b.ReportAllocs()
+	for b.Loop() {
+		cursor, err := j.StoreCursors()
+		if err != nil || cursor[0].Sequence != 4095 {
+			b.Fatalf("cursor=%v err=%v", cursor, err)
+		}
 	}
 }

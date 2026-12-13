@@ -186,7 +186,7 @@ func (p *NativeProjection) ApplyLedgerThrough(ctx context.Context, generation, s
 	if sequence == from.Sequence {
 		return nil
 	}
-	_, err := p.ledgerLog.Replay(from, func(record ledger.Record) error {
+	_, err := p.ledgerLog.ReplayReplica(from, func(record ledger.Record) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

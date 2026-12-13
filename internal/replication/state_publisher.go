@@ -42,6 +42,7 @@ type LiveTransitionHistory struct {
 type StatePublisher struct {
 	mu                     sync.Mutex
 	path                   string
+	syncedDirectory        os.FileInfo
 	key                    [sha256.Size]byte
 	state                  MemberState
 	journal                *TransitionJournal
@@ -326,7 +327,7 @@ func (p *StatePublisher) publish(next MemberState) error {
 	if !sameMemberIdentity(p.state, next) {
 		return errors.New("member-state progress publication cannot change identity, role, term or membership")
 	}
-	if err := WriteState(p.path, next, p.key[:]); err != nil {
+	if err := writeState(p.path, next, p.key[:], &p.syncedDirectory); err != nil {
 		p.poisoned = true
 		return err
 	}
@@ -358,7 +359,7 @@ func (p *StatePublisher) publishTransition(next MemberState, kind string) error 
 		}
 		next.Transition = cursor
 	}
-	if err := WriteState(p.path, next, p.key[:]); err != nil {
+	if err := writeState(p.path, next, p.key[:], &p.syncedDirectory); err != nil {
 		p.poisoned = true
 		return err
 	}

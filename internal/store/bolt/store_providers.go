@@ -420,9 +420,14 @@ func (s *Store) ReserveProviderFile(ctx context.Context, resource domain.Provide
 	return s.putProviderResource(ctx, resource, expectedRevision, true, nil)
 }
 
-// CanGroupInferenceDispatch keeps replicated metadata on its existing
-// independent confirmation path.
-func (s *Store) CanGroupInferenceDispatch() bool { return s.canBatchMetadataWrite() }
+// The price pin and dispatch belong to the same attempted call. The
+// in_flight mutation forces confirmation of the complete transaction,
+// including the pin. Only the owning writable store can do this.
+func (s *Store) CanGroupInferenceDispatch() bool {
+	s.journalMu.RLock()
+	defer s.journalMu.RUnlock()
+	return s.journal != nil && !s.replica && !s.publishing
+}
 
 // CommitInferenceDispatch publishes the reserved key's dispatch fence and
 // the matching price pin in one transaction. Only the gateway holding the
@@ -455,11 +460,10 @@ func (s *Store) putProviderResource(ctx context.Context, resource domain.Provide
 	write := func(fn func(*Tx) error) error {
 		return s.updateContext(ctx, fn)
 	}
-	batched := resource.Kind == domain.ResourceInferenceCall && s.canBatchMetadataWrite()
+	batched := resource.Kind == domain.ResourceInferenceCall && !s.replica && !s.publishing
 	if batched {
-		// Independent requests can share a durable commit for their claims.
-		// In a replicated group, keep each dispatch confirmation independent
-		// of the other writes that might otherwise share its transaction.
+		// Independent claims can share one frame. Each dispatch still waits
+		// for that frame's quorum using its own caller's context.
 		write = func(fn func(*Tx) error) error {
 			phase := batchFollowup
 			if expectedRevision == 0 {
@@ -467,7 +471,7 @@ func (s *Store) putProviderResource(ctx context.Context, resource domain.Provide
 			} else if resource.CreationStatus == "completed" {
 				phase = batchCompletion
 			}
-			return s.enqueueBatch(fn, phase)
+			return s.enqueueBatch(ctx, fn, phase)
 		}
 	}
 	stored := resource

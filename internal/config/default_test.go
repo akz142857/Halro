@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -18,6 +19,33 @@ func TestDefaultIsValidAndLoopbackOnly(t *testing.T) {
 	}
 	if cfg.Server.GatewayListen != "127.0.0.1:8080" || cfg.Server.AdminListen != "127.0.0.1:8081" {
 		t.Fatalf("unsafe default listeners: %#v", cfg.Server)
+	}
+}
+
+func TestWALWindowRespectsMembershipAndOverride(t *testing.T) {
+	for _, tc := range []struct {
+		replicated     bool
+		mode           string
+		explicit, want time.Duration
+	}{
+		{false, "balanced", 0, 2 * time.Millisecond},
+		{true, "balanced", 0, 12 * time.Millisecond},
+		{true, "balanced", time.Millisecond, time.Millisecond},
+		{true, "balanced", 2 * time.Millisecond, 2 * time.Millisecond},
+		{true, "strict", 0, 2 * time.Millisecond},
+	} {
+		cfg := Default()
+		cfg.Usage.WALFlushInterval = Duration(tc.explicit)
+		cfg.Usage.Durability = tc.mode
+		if tc.replicated {
+			cfg.Replication = &Replication{}
+		}
+		if err := cfg.Normalize(); err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.Usage.WALFlushInterval.Value(); got != tc.want {
+			t.Fatalf("%+v: got %v", tc, got)
+		}
 	}
 }
 
@@ -98,5 +126,46 @@ func TestDefaultStreamDurationOutlastsAMeasuredReasoningStream(t *testing.T) {
 	const longestMeasured = 971 * time.Second
 	if got := Default().Gateway.StreamMaxDuration.Value(); got < longestMeasured*3/2 {
 		t.Fatalf("gateway.stream_max_duration defaults to %s; the longest measured reasoning stream ran %s, and the default should leave it half as much again", got, longestMeasured)
+	}
+}
+
+func TestCompactConfigAdaptsOmittedLimitsOnly(t *testing.T) {
+	source := string(FirstRunTemplate())
+	source = strings.Replace(source, "usage:", "usage:\n  wal_queue_capacity: 16", 1)
+	source = strings.Replace(source, "retention_days: 90", "retention_days: 14", 1)
+	source = strings.Replace(source, "admin:", "admin:\n  session_ttl: 10m", 1)
+	source = strings.Replace(source, "retry:", "retry:\n  base_delay: 1500ms", 1)
+	source += "\ngateway:\n  route_total_timeout: 15m\n"
+	load := func(body string) (Config, error) {
+		cfg, err := Decode(strings.NewReader(body))
+		if err != nil {
+			return cfg, err
+		}
+		if err := cfg.Normalize(); err != nil {
+			return cfg, err
+		}
+		return cfg, cfg.Validate(LoadOptions{})
+	}
+	cfg, err := load(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Usage.WALMaxBatch != 16 || cfg.Usage.ConsoleWindowDays != DefaultConsoleWindowDays ||
+		cfg.Admin.IdleTimeout != cfg.Admin.SessionTTL || cfg.Server.ShutdownTimeout != cfg.Gateway.RouteTotalTimeout ||
+		cfg.Retry.BaseDelay.Value() != 1500*time.Millisecond {
+		t.Fatalf("linked defaults: %+v", cfg)
+	}
+	for _, bad := range []string{
+		strings.Replace(source, "server:", "server:\n  read_header_timeout: 0s", 1),
+		strings.Replace(source, "usage:", "usage:\n  wal_max_batch: 32", 1),
+		strings.Replace(source, "gateway:", "gateway:\n  max_total_attempts: 0", 1),
+		strings.Replace(source, "admin:", "admin:\n  idle_timeout: 15m", 1),
+		strings.Replace(source, "retry:", "retry:\n  max_delay: 1s", 1),
+		strings.Replace(source, "    file: ./master.key", "", 1),
+		strings.Replace(source, "127.0.0.1:8081", "0.0.0.0:8081", 1),
+	} {
+		if _, err := load(bad); err == nil {
+			t.Fatalf("accepted invalid override: %s", bad)
+		}
 	}
 }

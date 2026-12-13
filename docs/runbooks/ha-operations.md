@@ -353,7 +353,10 @@ The old Primary durably promises the higher term and exits. The target writes
 `cluster.stepdown.completed` into its authenticated suffix and does not become
 ready until that term is replicated and confirmed.
 
-Start the promoted target and wait for its `/health/ready` to return 200.
+Start the promoted target with a surviving Replica. Verify that only the new
+Primary returns 200 on Gateway `/health/writable`. Switch the client route,
+including the [Kubernetes Service selector](../../deploy/kubernetes/README.md#ha-statefulset)
+when using the example manifest. Healthy Replicas can pass `/health/ready`.
 Then start the former Primary as a Replica and check all members separately:
 one Primary in the new term, authenticated `durable >= confirmed >= applied`
 on each member, and eventual equality of the applied indexes. A former

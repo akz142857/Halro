@@ -59,6 +59,11 @@ func (a Acknowledgement) MarshalBinary() ([]byte, error) {
 	return encoded, nil
 }
 
+// acknowledgementIndex requires a length-checked ACK record.
+func acknowledgementIndex(encoded []byte) uint64 {
+	return binary.BigEndian.Uint64(encoded[4+12 : 4+20])
+}
+
 func UnmarshalAcknowledgement(encoded []byte) (Acknowledgement, error) {
 	if len(encoded) < 4+ackFixedBytes {
 		return Acknowledgement{}, errors.New("acknowledgement is truncated")
@@ -91,7 +96,7 @@ func UnmarshalAcknowledgement(encoded []byte) (Acknowledgement, error) {
 		return value
 	}
 	ack := Acknowledgement{
-		Index: binary.BigEndian.Uint64(body[12:20]), Term: binary.BigEndian.Uint64(body[20:28]),
+		Index: acknowledgementIndex(encoded), Term: binary.BigEndian.Uint64(body[20:28]),
 		DurableIndex: binary.BigEndian.Uint64(body[28:36]), AppliedIndex: binary.BigEndian.Uint64(body[36:44]),
 		ClusterID: take(clusterLength), Incarnation: take(incarnationLength), NodeID: take(nodeLength),
 	}
@@ -110,11 +115,6 @@ func allZero(value []byte) bool {
 	return true
 }
 
-type pendingConfirmation struct {
-	kind Kind
-	acks map[string]struct{}
-}
-
 // ConfirmationTracker advances only a contiguous prefix acknowledged by at
 // least one configured Replica. With two configured peers this is a majority
 // of a three-member group; with one peer it is both members.
@@ -127,7 +127,6 @@ type ConfirmationTracker struct {
 	confirmed      uint64
 	lastRegistered uint64
 	anchorIndex    uint64
-	pending        map[uint64]*pendingConfirmation
 }
 
 func NewConfirmationTracker(clusterID, incarnation string, term, confirmed uint64, peers []string, termEstablished bool) (*ConfirmationTracker, error) {
@@ -149,7 +148,7 @@ func NewConfirmationTracker(clusterID, incarnation string, term, confirmed uint6
 	}
 	tracker := &ConfirmationTracker{
 		clusterID: clusterID, incarnation: incarnation, term: term, peers: peerSet,
-		confirmed: confirmed, lastRegistered: confirmed, pending: make(map[uint64]*pendingConfirmation),
+		confirmed: confirmed, lastRegistered: confirmed,
 	}
 	if termEstablished {
 		if confirmed == 0 {
@@ -169,7 +168,7 @@ func (t *ConfirmationTracker) Register(frame Frame) error {
 	if frame.ClusterID != t.clusterID || frame.Incarnation != t.incarnation || frame.Term != t.term {
 		return errors.New("registered frame identity or term does not match the confirmation tracker")
 	}
-	if frame.Index != t.lastRegistered+1 {
+	if t.lastRegistered == ^uint64(0) || frame.Index != t.lastRegistered+1 {
 		return fmt.Errorf("registered frame index %d does not continue %d", frame.Index, t.lastRegistered)
 	}
 	if t.anchorIndex == 0 {
@@ -180,7 +179,6 @@ func (t *ConfirmationTracker) Register(frame Frame) error {
 	} else if frame.Kind == KindLeadershipEstablished {
 		return errors.New("a term cannot contain a second leadership anchor")
 	}
-	t.pending[frame.Index] = &pendingConfirmation{kind: frame.Kind, acks: make(map[string]struct{})}
 	t.lastRegistered = frame.Index
 	return nil
 }
@@ -206,24 +204,11 @@ func (t *ConfirmationTracker) Acknowledge(ack Acknowledgement) (uint64, error) {
 	if ack.Index > t.lastRegistered {
 		return t.confirmed, errors.New("acknowledgement refers to an unknown future index")
 	}
-	for index := t.confirmed + 1; index <= ack.Index; index++ {
-		pending, ok := t.pending[index]
-		if !ok {
-			return t.confirmed, errors.New("acknowledgement crosses an unregistered index")
-		}
-		pending.acks[ack.NodeID] = struct{}{}
-	}
-	for {
-		next, ok := t.pending[t.confirmed+1]
-		if !ok || len(next.acks) < 1 {
-			break
-		}
-		if t.confirmed < t.anchorIndex && t.confirmed+1 != t.anchorIndex {
-			break
-		}
-		delete(t.pending, t.confirmed+1)
-		t.confirmed++
-	}
+	// Register accepts only a contiguous prefix beginning with the term
+	// anchor. In both supported topologies a single cumulative durable ACK
+	// covers that entire prefix, including the anchor. No per-index vote
+	// sets are needed. Revisit this if larger groups are introduced.
+	t.confirmed = ack.Index
 	return t.confirmed, nil
 }
 

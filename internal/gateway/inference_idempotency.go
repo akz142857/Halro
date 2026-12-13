@@ -76,6 +76,12 @@ func (s *Service) protectDispatch(ctx context.Context, pins PricePinStore, pin *
 			store.CanGroupInferenceDispatch() {
 			record, err := store.CommitInferenceDispatch(ctx, claim.record, *pin, sequence, now)
 			if err != nil {
+				// A lost ACK leaves both writes durable locally. Keep the key
+				// protected and report the same failure as markInFlight.
+				var committed interface{ MetadataLocallyCommitted() bool }
+				if errors.As(err, &committed) && committed.MetadataLocallyCommitted() {
+					return nil, gatewayError("resource_store_unavailable", "resource creation could not be confirmed", 503, err)
+				}
 				return nil, err
 			}
 			claim.record = record

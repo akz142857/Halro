@@ -259,3 +259,25 @@ func TestOverflowRejectedBeforeAppendingSettlement(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestTransitionLocksIsolateRequestsAndReleaseEntries(t *testing.T) {
+	var locks transitionLocks
+	var active atomic.Int32
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			for range 100 {
+				release := locks.acquire("same")
+				if active.Add(1) != 1 {
+					t.Error("overlapping transitions on one identity")
+				}
+				active.Add(-1)
+				release()
+			}
+		})
+	}
+	wg.Wait()
+	if len(locks.active) != 0 {
+		t.Fatal("inactive request identities retained")
+	}
+}

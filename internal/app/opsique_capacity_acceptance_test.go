@@ -623,8 +623,8 @@ func TestInferenceDispatchCommit(t *testing.T) {
 	}
 	assertOpsiqueSettled(t, rt, 1, 1, func(ledger.Event) {})
 
-	// With replication the in-flight update must be acknowledged on
-	// its own. Losing that ACK must prevent both start and upstream I/O.
+	// With replication the shared pin and in-flight update must be
+	// acknowledged. Losing that ACK must prevent start and upstream I/O.
 	var index, waits atomic.Uint64
 	if err := rt.store.SetMetadataJournalAfterDurable(func(metadatajournal.DurableBatch) (uint64, error) {
 		return index.Add(1), nil
@@ -634,8 +634,8 @@ func TestInferenceDispatchCommit(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if rt.store.CanGroupInferenceDispatch() {
-		t.Fatal("grouping enabled during replication")
+	if !rt.store.CanGroupInferenceDispatch() {
+		t.Fatal("replicated dispatch cannot share its price pin transaction")
 	}
 	req := opsiqueRequest(t, server.URL, boot.GatewayKey, "unconfirmed", `{"model":"chat","messages":[{"role":"user","content":"hello"}],"max_tokens":64}`)
 	resp, err := server.Client().Do(req)
@@ -646,13 +646,16 @@ func TestInferenceDispatchCommit(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable || calls.Load() != 1 || waits.Load() != 1 || len(rt.state.PendingLeases()) != 0 {
 		t.Fatalf("response=%d calls=%d waits=%d pending=%d", resp.StatusCode, calls.Load(), waits.Load(), len(rt.state.PendingLeases()))
 	}
-	var starts int
+	var starts, unconfirmed int
 	if _, err := rt.ledger.Replay(ledger.Watermark{}, func(r ledger.Record) error {
 		if r.Event.Kind == ledger.EventAttemptStarted {
 			starts++
 		}
+		if r.Event.Kind == ledger.EventAttemptSettled && r.Event.Outcome == "resource_store_unavailable" {
+			unconfirmed++
+		}
 		return nil
-	}); err != nil || starts != 1 {
-		t.Fatalf("starts=%d err=%v", starts, err)
+	}); err != nil || starts != 1 || unconfirmed != 1 {
+		t.Fatalf("starts=%d unconfirmed=%d err=%v", starts, unconfirmed, err)
 	}
 }

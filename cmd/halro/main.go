@@ -26,6 +26,7 @@ import (
 	// instant in different periods without anything surfacing the divergence.
 	_ "time/tzdata"
 
+	"github.com/akz142857/Halro/configs"
 	"github.com/akz142857/Halro/internal/app"
 	backuppkg "github.com/akz142857/Halro/internal/backup"
 	"github.com/akz142857/Halro/internal/bearercred"
@@ -213,6 +214,8 @@ type commandDescriptor struct {
 	description string
 }
 
+const configSynopsis = "halro config <check|migrate> [--config <path>] | halro config reference"
+
 var topLevelCommands = []commandDescriptor{
 	{"start", "halro start [--config <path>]", "start the Gateway and Admin services"},
 	{"init", "halro init [--config <path>]", "initialize an offline data directory"},
@@ -232,7 +235,7 @@ var topLevelCommands = []commandDescriptor{
 	{"doctor", "halro doctor [flags]", "run read-only offline diagnostics"},
 	{"serve", "halro serve [flags]", "serve a prepared data directory"},
 	{"healthcheck", "halro healthcheck [flags]", "check loopback readiness"},
-	{"config", "halro config <check|migrate> [--config <path>]", "validate or migrate configuration without starting Halro"},
+	{"config", configSynopsis, "validate or migrate configuration, or print the annotated reference"},
 	{"cluster", "halro cluster <establish|seed-approve|seed-install|status|migrate-transitions|verify-transition-snapshot|verify-seed-approval-snapshot|verify-member-seed-origin|verify-seed-source-origin|promote|stepdown|report-backup|maintenance|leave> [flags]", "seed, inspect, migrate and verify HA transition evidence, promote, hand off, maintain, report backup evidence, or leave an authenticated HA member"},
 	{"version", "halro version", "print build and time-zone database identity"},
 }
@@ -1139,10 +1142,17 @@ func run(arguments []string, logger *slog.Logger) error {
 		fmt.Fprintln(os.Stdout, "Admin password reset; all existing sessions invalidated")
 		return nil
 	case "config":
+		const usage = "usage: " + configSynopsis
 		if len(arguments) < 2 {
-			return errors.New("usage: halro config <check|migrate> --config <path>")
+			return errors.New(usage)
 		}
 		switch arguments[1] {
+		case "reference":
+			if len(arguments) != 2 {
+				return errors.New("usage: halro config reference")
+			}
+			_, err := os.Stdout.Write(configs.ExampleYAML)
+			return err
 		case "check":
 			flags := flag.NewFlagSet("config check", flag.ContinueOnError)
 			configPath := flags.String("config", "config.yaml", "configuration file")
@@ -1170,7 +1180,7 @@ func run(arguments []string, logger *slog.Logger) error {
 			}
 			return migrateConfigCommand(*configPath, *write)
 		default:
-			return errors.New("usage: halro config <check|migrate> --config <path>")
+			return errors.New(usage)
 		}
 	case "key":
 		if len(arguments) < 2 {

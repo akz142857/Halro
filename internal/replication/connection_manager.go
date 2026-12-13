@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+const defaultPeerDialTimeout = 5 * time.Second
+
 var ErrPeerNotConnected = errors.New("replication peer is not connected")
 var ErrStalePeerSession = errors.New("replication peer session generation is stale")
 
@@ -38,10 +40,12 @@ type ConnectionManagerOptions struct {
 	OnAuthenticatedHello AuthenticatedHelloHandler
 	Handle               ConnectionRecordHandler
 	// OnDataSessionReady runs after the authenticated session is registered but
-	// before its read loop starts. Catch-up itself is the session's: with
-	// Frames set, the session carries the ordering prefix from the durable
-	// index in the peer's Hello.
+	// before its read loop starts. With Frames set, the session resumes
+	// from the common acknowledged prefix.
 	OnDataSessionReady func(peer string, hello Hello) error
+	// OnDataSessionClosed runs after deregistration, including setup failure
+	// and replacement. Consult the current registry, not a stale peer count.
+	OnDataSessionClosed func()
 	// Frames is set on a Primary. Each session to a Replica then carries the
 	// ordering prefix from the Replica's durable index in index order,
 	// reading what the Replica lacks from here while live commits wait their
@@ -83,7 +87,7 @@ func NewConnectionManager(options ConnectionManagerOptions) (*ConnectionManager,
 		return nil, err
 	}
 	if options.DialTimeout == 0 {
-		options.DialTimeout = 5 * time.Second
+		options.DialTimeout = defaultPeerDialTimeout
 	}
 	if options.MinRetryBackoff == 0 {
 		options.MinRetryBackoff = 100 * time.Millisecond
@@ -243,6 +247,14 @@ func (m *ConnectionManager) currentSession(peer string) (*PeerSession, error) {
 	return session, nil
 }
 
+// DataSessionCount samples one registry generation, excluding control
+// connections and retired sessions.
+func (m *ConnectionManager) DataSessionCount() int {
+	m.registry.mu.Lock()
+	defer m.registry.mu.Unlock()
+	return len(m.registry.entries)
+}
+
 func (m *ConnectionManager) PeerConnections() map[string]bool {
 	connections := make(map[string]bool, len(m.peers))
 	for peer := range m.peers {
@@ -383,15 +395,24 @@ func (m *ConnectionManager) authorizeSession(ctx context.Context, session *PeerS
 func (m *ConnectionManager) runRegistered(ctx context.Context, peer string, outbound bool, session *PeerSession) (time.Duration, error) {
 	started := time.Now()
 	if m.options.Frames != nil && session.outgoing == StreamPrimaryToReplica {
-		session.stream = newPeerStream(session, m.options.Frames, session.Peer().DurableIndex)
+		// A disconnect may have lost the final ACK, even for the term
+		// anchor. Replay the unconfirmed suffix so the Replica checks the
+		// digest and sends a fresh ACK. Hello itself is not an ACK.
+		start := min(session.Peer().DurableIndex, session.local.AppliedIndex)
+		session.stream = newPeerStream(session, m.options.Frames, start)
 	}
 	generation, err := m.registry.Register(peer, outbound, session)
 	if err != nil {
 		return time.Since(started), err
 	}
+	defer func() {
+		m.registry.Remove(peer, generation)
+		if m.options.OnDataSessionClosed != nil {
+			m.options.OnDataSessionClosed()
+		}
+	}()
 	if m.options.OnDataSessionReady != nil {
 		if err := m.options.OnDataSessionReady(peer, session.Peer()); err != nil {
-			m.registry.Remove(peer, generation)
 			_ = session.Close()
 			return time.Since(started), fmt.Errorf("prepare replication data session for %s: %w", peer, err)
 		}
@@ -418,7 +439,6 @@ func (m *ConnectionManager) runRegistered(ctx context.Context, peer string, outb
 	if streamErr := <-streamDone; streamErr != nil && ctx.Err() == nil {
 		err = fmt.Errorf("replication session to %s: %w", peer, streamErr)
 	}
-	m.registry.Remove(peer, generation)
 	return time.Since(started), err
 }
 

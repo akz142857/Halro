@@ -137,19 +137,37 @@ scope and Admin API.
 
 ## Configuration reference
 
-`halro start` writes an annotated `config.yaml` when none exists, carrying
-the built-in defaults with a comment on each setting that has a consequence.
-Do not delete a key to request a default. The loader decodes the file into a
-zero `Config` and then normalizes it, so most omitted scalars do take their
-built-in default — `logging`, `retry`, `alerts`, `routing`, `admin`,
-`model_catalog` and most of `usage` — but the required ones under `server`,
-`storage`, `gateway`, plus `usage.durability` and `usage.timezone`, fail
-validation and Halro refuses to start, and an omitted boolean such as
-`metrics.require_auth` silently becomes `false` rather than the shipped `true`.
-Keep the generated value and edit it, then run `halro config check`. A test
-keeps that file and the built-in defaults from drifting apart. `configs/config.example.yaml` remains the
-canonical complete v1 example, including the settings the default file leaves
-out. Important groups are:
+When no configuration exists, `halro start` writes the
+[compact version 2 template](../../internal/config/default.yaml). Keep the
+listener, storage, authentication, durability and timezone choices explicit.
+For a non-loopback Admin listener the workbench defaults to disabled.
+Add TLS certificates before exposing listeners. Existing files are left intact.
+
+With the corresponding overrides omitted, shutdown follows the route timeout,
+Admin idle time is capped by the session lifetime and a WAL batch fits within
+the queue. The writer can flush before its deadline when the expected next
+phase of a batch has arrived. With `usage.wal_flush_interval` omitted, a
+standalone writer waits at most 2 ms to collect a batch. A balanced HA
+writer uses the same short wait under light traffic. A burst of 16 events,
+or two matching follow-ups to a large batch, can extend the collection
+window to 12 ms from the first arrival. A complete group flushes immediately. An explicit interval
+remains the upper bound, including the 2 ms in older full templates.
+Strict durability still forces individual writes without waiting.
+Explicit limits are validated. Check the file with
+`halro config check --config ./config.yaml` and inspect effective values in
+Settings. Run `halro config reference` offline to print the annotated
+[full reference](../../configs/config.example.yaml) shipped with this binary,
+including a disabled HA example. It reads no live configuration or secrets.
+Copy only the overrides you need. Copying all values pins those limits.
+
+Before enabling HA, set member identities, peer addresses, certificate trust
+and the replication TLS files explicitly. Follow the [HA guide](ha-usage.en.md)
+to establish and seed the group. For a reverse proxy, review
+`security.trusted_proxy_cidrs` and `gateway.source_rate_limit` together.
+By default, clients seen as a single source share 600 requests per minute
+before authentication. Project limits apply separately. The server cannot
+infer a trust boundary, a spending policy or your intended traffic budget
+from the number of CPUs.
 
 - `server`: three listener addresses, HTTP size/time limits, and graceful-shutdown budget;
 - `tls`: certificate and private-key paths shared by enabled listeners;

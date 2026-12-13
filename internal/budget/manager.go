@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash/maphash"
 	"math"
 	"slices"
 	"sync"
@@ -165,9 +164,8 @@ func (i GovernanceIntent) validate() error {
 
 type Manager struct {
 	resourceSettlementMu sync.Mutex
-	transitionSeed       maphash.Seed
-	requestLocks         [1024]sync.Mutex
-	reservationLocks     [1024]sync.Mutex
+	requestLocks         transitionLocks
+	reservationLocks     transitionLocks
 	projectLocks         sync.Map
 	applyMu              sync.Mutex
 	applyWaiters         map[uint64]chan struct{}
@@ -245,12 +243,11 @@ func NewWithOptions(
 		options.Now = time.Now
 	}
 	manager := &Manager{
-		transitionSeed: maphash.MakeSeed(),
-		log:            log,
-		state:          state,
-		periods:        periods,
-		now:            options.Now,
-		applyWaiters:   make(map[uint64]chan struct{}),
+		log:          log,
+		state:        state,
+		periods:      periods,
+		now:          options.Now,
+		applyWaiters: make(map[uint64]chan struct{}),
 
 		hotStateLimit: options.MaxHotStateBytes,
 	}
@@ -1598,18 +1595,53 @@ func (m *Manager) appendApplyRecord(ctx context.Context, event ledger.Event) (le
 	return record, nil
 }
 
+// Unrelated requests must be able to join the same disk batch. A striped
+// lock held across fsync splits a burst on every hash collision. Keep one
+// entry per active identity, counting waiters before releasing the map lock.
+type transitionLocks struct {
+	mu     sync.Mutex
+	active map[string]*transitionLock
+}
+
+type transitionLock struct {
+	mu    sync.Mutex
+	users int
+}
+
+func (locks *transitionLocks) acquire(id string) func() {
+	locks.mu.Lock()
+	if locks.active == nil {
+		locks.active = make(map[string]*transitionLock)
+	}
+	entry := locks.active[id]
+	if entry == nil {
+		entry = &transitionLock{}
+		locks.active[id] = entry
+	}
+	entry.users++
+	locks.mu.Unlock()
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		locks.mu.Lock()
+		entry.users--
+		if entry.users == 0 {
+			delete(locks.active, id)
+		}
+		locks.mu.Unlock()
+	}
+}
+
 // Serialize only conflicting transitions through local durability. Never
 // hold these locks while waiting for a replica or an upstream response.
 func (m *Manager) lockTransition(e ledger.Event) func() {
-	req := &m.requestLocks[maphash.String(m.transitionSeed, e.RequestID)%uint64(len(m.requestLocks))]
-	req.Lock()
+	releaseRequest := m.requestLocks.acquire(e.RequestID)
 	if e.Kind == ledger.EventReservationCreated {
 		// Caller-supplied attempt IDs must also be unique across requests.
-		att := &m.reservationLocks[maphash.String(m.transitionSeed, e.AttemptID)%uint64(len(m.reservationLocks))]
-		att.Lock()
-		return func() { att.Unlock(); req.Unlock() }
+		releaseAttempt := m.reservationLocks.acquire(e.AttemptID)
+		return func() { releaseAttempt(); releaseRequest() }
 	}
-	return req.Unlock
+	return releaseRequest
 }
 
 func (m *Manager) appendApplyLocal(ctx context.Context, event ledger.Event) (ledger.Record, ledger.AppendReceipt, error) {

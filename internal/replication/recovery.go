@@ -84,6 +84,26 @@ func RecoverReplicaStores(journal *OrderingJournal, source *NativeSource) error 
 // un-ordered source tail is a failed local commit, while an ordered record with
 // missing/different source bytes is corruption and fails closed.
 func RecoverLocalCommits(clusterID, incarnation string, confirmed uint64, journal *OrderingJournal, source DurableSource) ([]LocalCommit, error) {
+	replay, err := preparePrimaryReplay(clusterID, incarnation, confirmed, journal, source)
+	if err != nil {
+		return nil, err
+	}
+	var commits []LocalCommit
+	err = replay(func(commit LocalCommit) error {
+		commits = append(commits, commit)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return commits, nil
+}
+
+// Reconcile before the coordinator reads the head: repairing a completed
+// native roll can itself append a missing ordering record.
+type suffixReplay func(consume func(LocalCommit) error) error
+
+func preparePrimaryReplay(clusterID, incarnation string, confirmed uint64, journal *OrderingJournal, source DurableSource) (suffixReplay, error) {
 	if journal == nil || source == nil {
 		return nil, errors.New("replication recovery requires an ordering journal and durable source")
 	}
@@ -92,11 +112,9 @@ func RecoverLocalCommits(clusterID, incarnation string, confirmed uint64, journa
 		return nil, fmt.Errorf("confirmed index %d exceeds ordering head %d", confirmed, head)
 	}
 
-	expected := make(map[Store]StoreCursor, int(StoreMetadata))
 	baseline := journal.BaselineCursors()
 	baselineHeads := journal.BaselineHeads()
 	for store := StoreLedger; store <= StoreMetadata; store++ {
-		expected[store] = baseline[store-StoreLedger]
 		if baseline[store-StoreLedger].Sequence > 0 || baselineHeads[store-StoreLedger] != ([32]byte{}) {
 			head, err := source.HeadAt(store, baseline[store-StoreLedger])
 			if err != nil {
@@ -107,37 +125,9 @@ func RecoverLocalCommits(clusterID, incarnation string, confirmed uint64, journa
 			}
 		}
 	}
-	ledgerCursorIndex := uint64(0)
-	for index := uint64(1); index <= head; index++ {
-		record, err := journal.Record(index)
-		if err != nil {
-			return nil, fmt.Errorf("read ordering record %d for source reconciliation: %w", index, err)
-		}
-		switch record.Kind {
-		case KindData:
-			cursor := expected[record.Store]
-			if cursor.Generation == 0 {
-				if record.StoreSequenceFirst != 1 {
-					return nil, fmt.Errorf("ordering store %d begins at sequence %d", record.Store, record.StoreSequenceFirst)
-				}
-			} else if cursor.Generation != record.StoreGeneration || cursor.Sequence+1 != record.StoreSequenceFirst {
-				return nil, fmt.Errorf("ordering store %d range %d/%d does not continue %d/%d", record.Store, record.StoreGeneration, record.StoreSequenceFirst, cursor.Generation, cursor.Sequence)
-			}
-			expected[record.Store] = StoreCursor{Generation: record.StoreGeneration, Sequence: record.StoreSequenceLast}
-			if record.Store == StoreLedger {
-				ledgerCursorIndex = index
-			}
-		case KindLedgerRoll:
-			roll, err := DecodeLedgerRollMetadata(record.Metadata)
-			if err != nil {
-				return nil, err
-			}
-			cursor := expected[StoreLedger]
-			if cursor.Generation != roll.Generation || cursor.Sequence != roll.LastSequence {
-				return nil, errors.New("ordering ledger roll does not match its source cursor")
-			}
-			expected[StoreLedger] = StoreCursor{Generation: roll.Generation + 1, Sequence: roll.LastSequence}
-		}
+	expected, ledgerCursorIndex, err := journal.scanStoreCursors(head)
+	if err != nil {
+		return nil, fmt.Errorf("reconstruct source cursors: %w", err)
 	}
 
 	// A Roll publishes the native manifest/rename before it records the global
@@ -150,7 +140,7 @@ func RecoverLocalCommits(clusterID, incarnation string, confirmed uint64, journa
 	if err != nil {
 		return nil, fmt.Errorf("read source store %d cursor: %w", StoreLedger, err)
 	}
-	ledgerExpected := expected[StoreLedger]
+	ledgerExpected := expected[StoreLedger-StoreLedger]
 	if ledgerExpected.Generation > 0 && ledgerActual.Generation == ledgerExpected.Generation+1 && ledgerActual.Sequence == ledgerExpected.Sequence {
 		if ledgerCursorIndex > confirmed {
 			return nil, errors.New("cannot recover Ledger Roll whose final data frame is unconfirmed")
@@ -185,7 +175,7 @@ func RecoverLocalCommits(clusterID, incarnation string, confirmed uint64, journa
 			return nil, fmt.Errorf("complete pending Ledger Roll ordering record: %w", err)
 		}
 		head++
-		expected[StoreLedger] = ledgerActual
+		expected[StoreLedger-StoreLedger] = ledgerActual
 	}
 
 	for store := StoreLedger; store <= StoreMetadata; store++ {
@@ -193,7 +183,7 @@ func RecoverLocalCommits(clusterID, incarnation string, confirmed uint64, journa
 		if err != nil {
 			return nil, fmt.Errorf("read source store %d cursor: %w", store, err)
 		}
-		want := expected[store]
+		want := expected[store-StoreLedger]
 		// Zero is the canonical empty baseline used by early test fixtures and
 		// a newly created store. Native formats still report their generation or
 		// epoch even when sequence is zero; there is no suffix to truncate.
@@ -217,7 +207,9 @@ func RecoverLocalCommits(clusterID, incarnation string, confirmed uint64, journa
 		}
 	}
 
-	return ReconstructRange(clusterID, incarnation, confirmed+1, head, journal, source)
+	return func(consume func(LocalCommit) error) error {
+		return ReconstructRangeEach(clusterID, incarnation, confirmed+1, head, journal, source, consume)
+	}, nil
 }
 
 // ReconstructRange rebuilds a finite range into memory. Catch-up paths should
@@ -283,7 +275,7 @@ func ReconstructRangeEach(clusterID, incarnation string, first, last uint64, jou
 			ConfirmedIndex: record.ConfirmedIndex, StoreGeneration: record.StoreGeneration,
 			StoreSequenceFirst: record.StoreSequenceFirst, StoreSequenceLast: record.StoreSequenceLast,
 			ClusterID: clusterID, Incarnation: incarnation,
-			Metadata: append([]byte(nil), record.Metadata...), Payload: append([]byte(nil), payload...),
+			Metadata: record.Metadata, Payload: payload,
 		}
 		encoded, digest, err := frame.MarshalBinaryAndDigest()
 		if err != nil {

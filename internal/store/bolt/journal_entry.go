@@ -42,8 +42,9 @@ func (s *Store) update(fn func(*Tx) error) error {
 // caller lost confirmation from the replication group.
 type MetadataConfirmationError struct{ Cause error }
 
-func (e *MetadataConfirmationError) Error() string { return e.Cause.Error() }
-func (e *MetadataConfirmationError) Unwrap() error { return e.Cause }
+func (e *MetadataConfirmationError) Error() string                  { return e.Cause.Error() }
+func (e *MetadataConfirmationError) Unwrap() error                  { return e.Cause }
+func (e *MetadataConfirmationError) MetadataLocallyCommitted() bool { return true }
 
 func (s *Store) updateContext(ctx context.Context, fn func(*Tx) error) error {
 	receipt, requiresConfirmation, err := s.updateAll([]func(*Tx) error{fn})
@@ -182,8 +183,9 @@ type batchState struct {
 	draining bool
 	// Remember the number of callers drained without going idle (capped
 	// at size) and the duration of the most recent commit.
-	lastSize int
-	lastCost time.Duration
+	lastSize   int
+	lastCost   time.Duration
+	replicated bool
 	// Per-store tunables let BenchmarkMetadataBatchDelay sweep the base
 	// delay. A single writer normally waits this long. Concurrent groups
 	// can wait longer (see window), or start immediately at the size cap.
@@ -198,8 +200,9 @@ type batchOutcome struct {
 }
 
 type batchCall struct {
-	fn   func(*Tx) error
-	done chan batchOutcome
+	fn      func(*Tx) error
+	done    chan batchOutcome
+	confirm bool
 }
 
 // batch waits for the callback's outcome. Read-only batches need no commit.
@@ -210,7 +213,7 @@ type batchCall struct {
 // failed attempt's operations never reach the journal, because the frame is
 // written after every surviving callback has run.
 func (s *Store) batch(fn func(*Tx) error) error {
-	return s.enqueueBatch(fn, batchFollowup)
+	return s.enqueueBatch(context.Background(), fn, batchFollowup)
 }
 
 // A single budget decision can reject an entire wave of attempts. Group
@@ -237,7 +240,7 @@ const (
 	batchCompletion
 )
 
-func (s *Store) enqueueBatch(fn func(*Tx) error, phase batchPhase) error {
+func (s *Store) enqueueBatch(ctx context.Context, fn func(*Tx) error, phase batchPhase) error {
 	s.batchCalls.Add(1)
 	call := &batchCall{fn: fn, done: make(chan batchOutcome, 1)}
 	q := &s.batches
@@ -266,15 +269,17 @@ func (s *Store) enqueueBatch(fn func(*Tx) error, phase batchPhase) error {
 		}
 	}
 	q.mu.Unlock()
-	return s.finishBatchOutcome(<-call.done)
+	return s.finishBatchOutcome(ctx, <-call.done)
 }
 
-func (s *Store) finishBatchOutcome(out batchOutcome) error {
+func (s *Store) finishBatchOutcome(ctx context.Context, out batchOutcome) error {
 	if out.err != nil {
 		return out.err
 	}
 	if out.confirm {
-		return s.waitJournalConfirmed(context.Background(), out.receipt)
+		if err := s.waitJournalConfirmed(ctx, out.receipt); err != nil {
+			return &MetadataConfirmationError{Cause: err}
+		}
 	}
 	return nil
 }
@@ -353,13 +358,13 @@ func (q *batchState) window(n int, phase batchPhase) time.Duration {
 	}
 	ceiling, allowance := 4*time.Millisecond, q.lastCost/4
 	switch {
+	case (q.replicated || phase == batchCompletion) && q.lastSize >= largeGroup:
+		// Fragmenting a returning group also splits the next WAL and
+		// quorum waits. Allow up to one measured commit, bounded as
+		// for completions. A complete group still starts immediately.
+		ceiling, allowance = 12*time.Millisecond, q.lastCost
 	case phase == batchClaim:
 		ceiling, allowance = 9*time.Millisecond, q.lastCost/2
-	case phase == batchCompletion && q.lastSize >= largeGroup:
-		// A provider burst can finish in several ledger syncs. Allow the
-		// trailing callbacks one measured commit to catch up. The normal
-		// ready condition still closes a complete group immediately.
-		ceiling, allowance = 12*time.Millisecond, q.lastCost
 	}
 	if q.lastSize == 0 {
 		return max(q.delay, ceiling)
@@ -380,7 +385,14 @@ func (s *Store) commitBatch(queued []*batchCall) {
 		for index, call := range queued {
 			index, call := index, call
 			callbacks[index] = func(tx *Tx) error {
+				// Share a physical journal frame while keeping each caller's
+				// confirmation requirement and cancellation independent.
+				// Recompute these bits on every transaction retry.
+				previous := tx.recorder.requiresConfirmation
+				tx.recorder.requiresConfirmation = false
 				err := call.fn(tx)
+				call.confirm = tx.recorder.requiresConfirmation
+				tx.recorder.requiresConfirmation = previous || call.confirm
 				if err == nil {
 					// Attribute a swallowed recorder failure to this callback
 					// so unrelated callers still retry on a clean transaction.
@@ -399,9 +411,8 @@ func (s *Store) commitBatch(queued []*batchCall) {
 			// Return confirmation receipts to callers before releasing the
 			// batch commit turn so HA network confirmation waits never stall
 			// subsequent metadata batches behind s.batches.commit.
-			outcome := batchOutcome{receipt: receipt, confirm: requiresConfirmation}
 			for _, call := range queued {
-				call.done <- outcome
+				call.done <- batchOutcome{receipt: receipt, confirm: requiresConfirmation && call.confirm}
 			}
 			return
 		}

@@ -204,3 +204,28 @@ func heartbeatTestSessions(t *testing.T, bothSupport bool) (*PeerSession, *PeerS
 	})
 	return client, server.session
 }
+
+func TestHeartbeatsCannotHideStalledReplica(t *testing.T) {
+	client, server := heartbeatTestSessions(t, true)
+	defer client.conn.NetConn().Close()
+	defer server.conn.NetConn().Close()
+	frames := &streamTestFrames{frames: map[uint64][]byte{}}
+	client.stream = newPeerStream(client, frames, 0)
+	if err := client.stream.offerFrame(1, frames.commit(t, 1)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	// The peer consumes the frame and keeps sending heartbeats but never
+	// acknowledges the write. Idle-only timeouts would wait indefinitely.
+	handler := func(context.Context, Hello, StreamRecord) error { return nil }
+	peerDone := make(chan error, 1)
+	go func() { peerDone <- server.Run(ctx, handler) }()
+	err := client.Run(ctx, handler)
+	var networkErr net.Error
+	if ctx.Err() != nil || !errors.As(err, &networkErr) || !networkErr.Timeout() {
+		t.Fatalf("stalled ACK deadline: %v", err)
+	}
+	cancel()
+	<-peerDone
+}

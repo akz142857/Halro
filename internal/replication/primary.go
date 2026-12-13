@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -61,8 +62,10 @@ type PrimaryCoordinator struct {
 	available             bool
 	unavailable           error
 	changed               chan struct{}
-	pending               map[uint64][]byte
-	pendingSince          map[uint64]time.Time
+	replay                replayWindow
+	disconnected          bool
+	resumeAt              uint64
+	blocked               atomic.Bool
 	confirmationTimes     DurationHistogram
 	lastConfirmedAt       time.Time
 	pendingNotice         []byte
@@ -100,6 +103,21 @@ type AvailabilityTransitionHistory struct {
 // four stores during startup; omitting a non-empty suffix fails closed instead
 // of either losing it or pretending it was confirmed.
 func NewPrimaryCoordinator(clusterID, incarnation, nodeID string, term, confirmed uint64, peers []string, journal *OrderingJournal, outbound OutboundQueue, persistState PrimaryStateWriter, recovered ...LocalCommit) (*PrimaryCoordinator, error) {
+	return newPrimaryCoordinator(clusterID, incarnation, nodeID, term, confirmed, peers, journal, outbound, persistState, nil, recovered)
+}
+
+// RecoverPrimaryCoordinator validates the complete startup suffix before
+// publishing state. Only the bounded replay window stays in memory. The
+// manager starts later and each stream fetches anything older from storage.
+func RecoverPrimaryCoordinator(state MemberState, peers []string, journal *OrderingJournal, outbound OutboundQueue, persistState PrimaryStateWriter, source DurableSource) (*PrimaryCoordinator, error) {
+	replay, err := preparePrimaryReplay(state.ClusterID, state.Incarnation, state.ConfirmedIndex, journal, source)
+	if err != nil {
+		return nil, err
+	}
+	return newPrimaryCoordinator(state.ClusterID, state.Incarnation, state.NodeID, state.Term, state.ConfirmedIndex, peers, journal, outbound, persistState, replay, nil)
+}
+
+func newPrimaryCoordinator(clusterID, incarnation, nodeID string, term, confirmed uint64, peers []string, journal *OrderingJournal, outbound OutboundQueue, persistState PrimaryStateWriter, replay suffixReplay, recovered []LocalCommit) (*PrimaryCoordinator, error) {
 	if journal == nil || outbound == nil || persistState == nil {
 		return nil, errors.New("primary coordinator requires an ordering journal, outbound queue and state writer")
 	}
@@ -135,38 +153,51 @@ func NewPrimaryCoordinator(clusterID, incarnation, nodeID string, term, confirme
 		clusterID: clusterID, incarnation: incarnation, nodeID: nodeID, term: term, journal: journal,
 		confirmations: tracker, outbound: outbound, persistState: persistState,
 		confirmed: confirmed, projection: projection, available: true, changed: make(chan struct{}), availabilityStartedAt: time.Now().UTC(),
-		pending: make(map[uint64][]byte), pendingSince: make(map[uint64]time.Time), peerApplied: make(map[string]uint64, len(peers)),
+		peerApplied: make(map[string]uint64, len(peers)),
 	}
 	for _, peer := range peers {
 		coordinator.peerApplied[peer] = 0
 	}
-	if uint64(len(recovered)) != index-confirmed {
-		return nil, fmt.Errorf("primary coordinator needs %d recovered suffix frames, got %d", index-confirmed, len(recovered))
-	}
-	for offset, commit := range recovered {
-		expectedIndex := confirmed + uint64(offset) + 1
+	expectedIndex := confirmed
+	register := func(commit LocalCommit) error {
+		expectedIndex++
 		if commit.Index != expectedIndex {
-			return nil, fmt.Errorf("recovered frame index %d does not continue %d", commit.Index, expectedIndex-1)
+			return fmt.Errorf("recovered frame index %d does not continue %d", commit.Index, expectedIndex-1)
 		}
 		frame, digest, decodeErr := UnmarshalFrameAndDigest(commit.Encoded)
 		if decodeErr != nil {
-			return nil, fmt.Errorf("decode recovered frame %d: %w", commit.Index, decodeErr)
+			return fmt.Errorf("decode recovered frame %d: %w", commit.Index, decodeErr)
 		}
 		record, recordErr := journal.Record(expectedIndex)
 		if recordErr != nil {
-			return nil, recordErr
+			return recordErr
 		}
 		if frame.Index != expectedIndex || frame.ClusterID != clusterID || frame.Incarnation != incarnation || frame.Term != term ||
 			record.Term != frame.Term || record.ConfirmedIndex != frame.ConfirmedIndex || !bytes.Equal(record.Metadata, frame.Metadata) ||
 			record.FrameDigest != digest || record.Kind != frame.Kind || record.Store != frame.Store ||
 			record.StoreGeneration != frame.StoreGeneration || record.StoreSequenceFirst != frame.StoreSequenceFirst ||
 			record.StoreSequenceLast != frame.StoreSequenceLast {
-			return nil, fmt.Errorf("recovered frame %d does not match its authenticated ordering record", expectedIndex)
+			return fmt.Errorf("recovered frame %d does not match its authenticated ordering record", expectedIndex)
 		}
 		if registerErr := tracker.Register(frame); registerErr != nil {
-			return nil, fmt.Errorf("register recovered frame %d: %w", expectedIndex, registerErr)
+			return fmt.Errorf("register recovered frame %d: %w", expectedIndex, registerErr)
 		}
-		coordinator.pending[expectedIndex] = append([]byte(nil), commit.Encoded...)
+		coordinator.replay.remember(expectedIndex, commit.Encoded, time.Time{})
+		return nil
+	}
+	if replay != nil {
+		if err := replay(register); err != nil {
+			return nil, err
+		}
+	} else {
+		for _, commit := range recovered {
+			if err := register(commit); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if expectedIndex != index {
+		return nil, fmt.Errorf("primary coordinator needs %d recovered suffix frames, got %d", index-confirmed, expectedIndex-confirmed)
 	}
 	_, _, orderingHead := journal.Head()
 	if err := persistState(PrimaryProgress{DurableIndex: index, ConfirmedIndex: confirmed, OrderingHeadMAC: orderingHead, Projection: projection}); err != nil {
@@ -221,6 +252,9 @@ func (c *PrimaryCoordinator) RecordDurable(frame Frame) (LocalCommit, error) {
 	}
 	if err := c.confirmations.Register(frame); err != nil {
 		c.poisoned = err
+		c.setAvailability(false, "poisoned")
+		c.unavailable = err
+		c.signalChanged()
 		return LocalCommit{}, fmt.Errorf("register durable frame: %w", err)
 	}
 	if err := c.persistState(PrimaryProgress{DurableIndex: frame.Index, ConfirmedIndex: c.confirmed, OrderingHeadMAC: persistedRecord.MAC, Projection: c.projection}); err != nil {
@@ -230,8 +264,7 @@ func (c *PrimaryCoordinator) RecordDurable(frame Frame) (LocalCommit, error) {
 		c.signalChanged()
 		return LocalCommit{}, fmt.Errorf("persist primary durable watermark: %w", err)
 	}
-	c.pending[frame.Index] = append([]byte(nil), encoded...)
-	c.pendingSince[frame.Index] = time.Now()
+	c.replay.remember(frame.Index, encoded, time.Now())
 	commit := LocalCommit{Index: frame.Index, Encoded: encoded, ReplicationAvailable: c.available}
 	if err := c.outbound.QueueFrame(frame.Index, append([]byte(nil), encoded...)); err != nil {
 		c.noteFrameQueueFailure(frame.Index, err)
@@ -278,34 +311,40 @@ func (c *PrimaryCoordinator) Acknowledge(ack Acknowledgement) (uint64, error) {
 	if ack.AppliedIndex > c.peerApplied[ack.NodeID] {
 		c.peerApplied[ack.NodeID] = ack.AppliedIndex
 	}
+	resumed := c.resumeAt != 0 && ack.Index >= c.resumeAt
+	if resumed {
+		c.resumeAt = 0
+	}
 	noticeAcknowledged := false
+	if c.pendingNoticeIndex > 0 && ack.AppliedIndex >= c.pendingNoticeIndex && c.noticeUnavailable {
+		// One Replica has applied the notice, even if its enqueue failed
+		// while that stream was catching up. Keep it for the other peer.
+		c.noticeUnavailable = false
+		noticeAcknowledged = true
+	}
 	if c.pendingNoticeIndex > 0 && c.allPeersApplied(c.pendingNoticeIndex) {
 		c.pendingNotice = nil
 		c.pendingNoticeIndex = 0
 		c.noticeUnavailable = false
 		noticeAcknowledged = true
 	}
-	changed := advanced || noticeAcknowledged
-	c.confirmed = confirmed
-	for index := range c.pending {
-		if index <= confirmed {
-			delete(c.pending, index)
-		}
-	}
+	changed := advanced || resumed || noticeAcknowledged
 	if advanced {
 		now := time.Now()
 		c.lastConfirmedAt = now
-		for index, since := range c.pendingSince {
-			if index <= confirmed {
+		// Only visit newly confirmed records still in the timing window.
+		// Duplicate ACKs and earlier progress from the slower peer cost O(1).
+		for index := max(c.confirmed+1, c.replay.first); index <= confirmed; index++ {
+			if since := c.replay.lookup(index).since; !since.IsZero() {
 				c.confirmationTimes.observe(now.Sub(since))
-				delete(c.pendingSince, index)
 			}
 		}
+		c.confirmed = confirmed
 	}
 	if c.failedFrameIndex > 0 && confirmed >= c.failedFrameIndex {
 		c.failedFrameIndex = 0
 	}
-	if advanced {
+	if advanced && !c.allPeersApplied(confirmed) {
 		if noticeErr := c.queueCommitNotice(confirmed); noticeErr != nil {
 			c.noticeUnavailable = true
 			c.unavailable = noticeErr
@@ -387,37 +426,54 @@ func (c *PrimaryCoordinator) MarkAvailable() {
 	c.signalChanged()
 }
 
-// RetryPending re-enqueues every unconfirmed frame and the latest commit
-// notice. It is the only operation, besides an ACK proving delivery, that can
-// clear a queue failure; merely observing a reconnected socket is insufficient.
-func (c *PrimaryCoordinator) RetryPending() error {
+// SyncTransport reads the registry under the coordinator lock so a delayed
+// close callback cannot override a newer session. Connectivity alone never
+// clears an enqueue failure, a durable promise, or an uncertain publication.
+func (c *PrimaryCoordinator) SyncTransport(connected func() bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for index := c.confirmed + 1; ; index++ {
-		encoded, ok := c.pending[index]
-		if !ok {
-			break
-		}
-		if err := c.outbound.QueueFrame(index, append([]byte(nil), encoded...)); err != nil {
-			c.noteFrameQueueFailure(index, err)
-			c.signalChanged()
-			return err
-		}
+	disconnected := !connected()
+	if c.disconnected == disconnected {
+		return
 	}
-	c.failedFrameIndex = 0
-	if len(c.pendingNotice) > 0 {
-		if err := c.outbound.QueueCommitNotice(c.pendingNoticeIndex, append([]byte(nil), c.pendingNotice...)); err != nil {
-			c.noticeUnavailable = true
-			c.unavailable = err
-			c.refreshAvailability()
-			c.signalChanged()
-			return err
-		}
-		c.noticeUnavailable = false
+	c.disconnected = disconnected
+	if !disconnected {
+		// A returning peer may be far behind. Require a fresh current-term
+		// ACK through this fixed prefix before reopening admission.
+		c.resumeAt, _, _ = c.journal.Head()
 	}
 	c.refreshAvailability()
 	c.signalChanged()
-	return nil
+}
+
+// Available is the cheap admission hint. Only WaitConfirmed authorizes
+// work requiring a durable quorum.
+func (c *PrimaryCoordinator) Available() bool { return !c.blocked.Load() }
+
+// RetryNotice resends only the cumulative watermark. Each session already
+// owns ordered replay from the journal. Broadcasting the entire backlog
+// here would block live commits under mu and overload the healthy peer.
+func (c *PrimaryCoordinator) RetryNotice() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var err error
+	switch {
+	case len(c.pendingNotice) > 0:
+		err = c.outbound.QueueCommitNotice(c.pendingNoticeIndex, append([]byte(nil), c.pendingNotice...))
+	case c.resumeAt > 0 && c.resumeAt == c.confirmed:
+		// Quiet, already applied stream: elicit an ACK without inventing
+		// a new log entry or treating a Hello as durable confirmation.
+		err = c.queueCommitNotice(c.confirmed)
+	default:
+		return nil
+	}
+	c.noticeUnavailable = err != nil
+	if err != nil {
+		c.unavailable = err
+	}
+	c.refreshAvailability()
+	c.signalChanged()
+	return err
 }
 
 func (c *PrimaryCoordinator) Status() (confirmed uint64, available bool, cause error) {
@@ -466,20 +522,6 @@ func (c *PrimaryCoordinator) RequireLedgerConfirmed(generation, lastSequence uin
 	return errors.New("ledger Roll cursor is absent from the authenticated replication order")
 }
 
-func (c *PrimaryCoordinator) PendingFrom(after uint64) []LocalCommit {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	commits := make([]LocalCommit, 0, len(c.pending))
-	for index := after + 1; index <= c.confirmed+uint64(len(c.pending)); index++ {
-		encoded, ok := c.pending[index]
-		if !ok {
-			continue
-		}
-		commits = append(commits, LocalCommit{Index: index, Encoded: append([]byte(nil), encoded...), ReplicationAvailable: c.available})
-	}
-	return commits
-}
-
 func (c *PrimaryCoordinator) PendingCommitNotice() []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -487,13 +529,23 @@ func (c *PrimaryCoordinator) PendingCommitNotice() []byte {
 }
 
 func (c *PrimaryCoordinator) WaitConfirmed(ctx context.Context, index uint64) error {
+	return c.waitConfirmed(ctx, index, false)
+}
+
+// WaitStartup tolerates temporary disconnects and queue pressure while a
+// recovered leadership anchor is being replayed. Request waiters fail fast.
+func (c *PrimaryCoordinator) WaitStartup(ctx context.Context, index uint64) error {
+	return c.waitConfirmed(ctx, index, true)
+}
+
+func (c *PrimaryCoordinator) waitConfirmed(ctx context.Context, index uint64, startup bool) error {
 	for {
 		c.mu.Lock()
-		if index <= c.confirmed {
+		if index <= c.confirmed && (!startup || c.available) {
 			c.mu.Unlock()
 			return nil
 		}
-		if !c.available {
+		if !c.available && (!startup || c.manualUnavailable != nil || c.poisoned != nil) {
 			cause := c.unavailable
 			c.mu.Unlock()
 			return fmt.Errorf("%w: %v", ErrReplicationUnavailable, cause)
@@ -544,13 +596,19 @@ func (c *PrimaryCoordinator) queueCommitNotice(confirmed uint64) error {
 }
 
 func (c *PrimaryCoordinator) refreshAvailability() {
-	next := c.failedFrameIndex == 0 && !c.noticeUnavailable && c.manualUnavailable == nil && c.poisoned == nil
+	next := !c.disconnected && c.resumeAt == 0 && c.failedFrameIndex == 0 && !c.noticeUnavailable && c.manualUnavailable == nil && c.poisoned == nil
 	reason := "recovered"
 	switch {
 	case c.poisoned != nil:
 		reason = "poisoned"
 	case c.manualUnavailable != nil:
 		reason = "manual_unavailable"
+	case c.disconnected:
+		reason = "no_replica_session"
+		c.unavailable = ErrPeerNotConnected
+	case c.resumeAt != 0:
+		reason = "awaiting_replica_ack"
+		c.unavailable = ErrPeerCatchingUp
 	case c.failedFrameIndex != 0:
 		reason = "frame_queue_failed"
 	case c.noticeUnavailable:
@@ -574,6 +632,7 @@ func availabilityName(available bool) string {
 func (c *PrimaryCoordinator) setAvailability(next bool, reason string) {
 	previous := c.available
 	c.available = next
+	c.blocked.Store(!next)
 	if previous == next {
 		return
 	}

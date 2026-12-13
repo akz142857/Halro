@@ -197,12 +197,8 @@ func WriteDefault(path string) error {
 	return nil
 }
 
-// FirstRunTemplate is the annotated configuration `halro start` writes when no
-// file exists.
-//
-// Exported so a gate outside this package can hold it to the same standard as
-// configs/config.example.yaml: every key the configuration type can produce has
-// to be written down in the file an operator is actually handed.
+// FirstRunTemplate is the compact configuration written by halro start.
+// configs/config.example.yaml documents advanced overrides.
 func FirstRunTemplate() []byte {
 	return defaultTemplate
 }

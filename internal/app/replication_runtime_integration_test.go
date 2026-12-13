@@ -19,6 +19,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -42,6 +43,17 @@ type replicationPair struct {
 }
 
 func openReplicationPair(t *testing.T) *replicationPair {
+	t.Helper()
+	pair, _ := openReplicationGroup(t, false)
+	return pair
+}
+
+func openReplicationGroup(t *testing.T, three bool) (*replicationPair, *Runtime) {
+	t.Helper()
+	return openReplicationGroupShaped(t, three, nil)
+}
+
+func openReplicationGroupShaped(t *testing.T, three bool, shape func(*config.Config)) (*replicationPair, *Runtime) {
 	t.Helper()
 	primaryConfig := testConfig(t)
 	adminPassword := []byte("correct horse battery staple")
@@ -93,9 +105,40 @@ func openReplicationPair(t *testing.T) *replicationPair {
 		ClusterID: "production-a", NodeID: "halro-0", Listen: listenerPrimary.Addr().String(), TLS: primaryTLS,
 		Peers: []config.ReplicationPeer{{Name: "halro-1", Address: listenerReplica.Addr().String(), SPKISHA256: "sha256:" + hex.EncodeToString(replicaPin[:])}},
 	}
+	// The bootstrap helper normalized a standalone file. Re-evaluate
+	// the omitted WAL default with the membership now in place.
+	primaryConfig.Usage.WALFlushInterval = 0
+	if shape != nil {
+		shape(&primaryConfig)
+	}
+	if err := primaryConfig.Normalize(); err != nil {
+		t.Fatal(err)
+	}
 	replicaConfig.Replication = &config.Replication{
 		ClusterID: "production-a", NodeID: "halro-1", Listen: listenerReplica.Addr().String(), TLS: replicaTLS,
 		Peers: []config.ReplicationPeer{{Name: "halro-0", Address: listenerPrimary.Addr().String(), SPKISHA256: "sha256:" + hex.EncodeToString(primaryPin[:])}},
+	}
+	var thirdConfig config.Config
+	if three {
+		root := t.TempDir()
+		thirdConfig = primaryConfig
+		thirdConfig.Storage.DataDir = filepath.Join(root, "data")
+		thirdConfig.Storage.MasterKey.File = filepath.Join(root, "master.key")
+		copyTestTree(t, primaryConfig.Storage.DataDir, thirdConfig.Storage.DataDir)
+		copyTestRegularFile(t, primaryConfig.Storage.MasterKey.File, thirdConfig.Storage.MasterKey.File)
+		cert, key := makeReplicationCertificate(t, ca, caKey, false, "halro-2")
+		pin := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
+		thirdConfig.Replication = &config.Replication{
+			ClusterID: "production-a", NodeID: "halro-2", Listen: unusedLoopbackAddress(t),
+			TLS:   writeReplicationTLSFiles(t, root, ca, cert, key),
+			Peers: []config.ReplicationPeer{replicaConfig.Replication.Peers[0], primaryConfig.Replication.Peers[0]},
+		}
+		peer := config.ReplicationPeer{Name: "halro-2", Address: thirdConfig.Replication.Listen, SPKISHA256: "sha256:" + hex.EncodeToString(pin[:])}
+		primaryConfig.Replication.Peers = append(primaryConfig.Replication.Peers, peer)
+		replicaConfig.Replication.Peers = append(replicaConfig.Replication.Peers, peer)
+		if err := EstablishMemberState(context.Background(), thirdConfig, replication.RoleReplica, "inc_01", 1); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := EstablishMemberState(context.Background(), primaryConfig, replication.RolePrimary, "inc_01", 1); err != nil {
 		t.Fatal(err)
@@ -118,11 +161,19 @@ func openReplicationPair(t *testing.T) *replicationPair {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { replica.Close() })
+	var third *Runtime
+	if three {
+		third, err = OpenWithOptions(context.Background(), thirdConfig, logger, OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { third.Close() })
+	}
 	return &replicationPair{
 		primaryConfig: primaryConfig, replicaConfig: replicaConfig, primary: primary, replica: replica,
 		listenerPrimary: listenerPrimary, listenerReplica: listenerReplica, bootstrap: bootstrap,
 		adminPassword: adminPassword, logger: logger,
-	}
+	}, third
 }
 
 func TestPrimaryAndReplicaRuntimesReplicateAndApplyAnAuditFrame(t *testing.T) {
@@ -617,5 +668,241 @@ func writeReplicationPEM(t *testing.T, path, blockType string, der []byte) {
 	t.Helper()
 	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: blockType, Bytes: der}), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func serveReplicationMember(t *testing.T, member *Runtime, listener net.Listener) func() {
+	t.Helper()
+	if listener == nil {
+		var err error
+		listener, err = net.Listen("tcp", member.config.Replication.Listen)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := member.replication.serve(ctx, listener); err != nil {
+			t.Errorf("serve replication: %v", err)
+		}
+	}()
+	stop := func() { cancel(); <-done }
+	t.Cleanup(stop)
+	return stop
+}
+
+func waitForReplicationCondition(t *testing.T, reason string, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(12 * time.Second)
+	for !condition() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout: %s", reason)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Each member has its own authenticated stores and loopback mTLS listener.
+// Stop only transports when testing partitions so the Primary remains live.
+func TestThreeMemberWriteQuorumAndRestart(t *testing.T) {
+	pair, third := openReplicationGroup(t, true)
+	probe := func(member *Runtime, path string) int {
+		response := httptest.NewRecorder()
+		member.gatewayHandler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		return response.Code
+	}
+	primary := pair.primary
+	stopPrimary := serveReplicationMember(t, primary, pair.listenerPrimary)
+	stopFirst := serveReplicationMember(t, pair.replica, pair.listenerReplica)
+	stopThird := serveReplicationMember(t, third, nil)
+	waitForReplicationCondition(t, "initial quorum", func() bool { return probe(primary, "/health/writable") == 200 })
+	if probe(pair.replica, "/health/writable") != 503 || probe(third, "/health/writable") != 503 {
+		t.Fatal("Replica admitted as a writer")
+	}
+	stopThird()
+	waitForReplicationCondition(t, "one remaining Replica", func() bool { return !primary.replication.manager.PeerConnections()["halro-2"] })
+	write := func(name string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := primary.replication.replicateProviderObject(ctx, name, []byte("sealed test bytes")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("quorum.content")
+	stopPrimary()
+	if err := primary.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopen := func(cfg config.Config) *Runtime {
+		t.Helper()
+		member, err := OpenWithOptions(context.Background(), cfg, pair.logger, OpenOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { member.Close() })
+		return member
+	}
+	primary = reopen(pair.primaryConfig)
+	stopPrimary = serveReplicationMember(t, primary, nil)
+	waitForReplicationCondition(t, "established term restarts with one Replica", func() bool { return probe(primary, "/health/writable") == 200 })
+	write("restarted.content")
+	stopFirst()
+	waitForReplicationCondition(t, "last Replica lost", func() bool { return probe(primary, "/health/writable") == 503 })
+	if probe(primary, "/health/ready") != 503 || probe(primary, "/health/live") != 200 {
+		t.Fatal("partitioned Primary health mismatch")
+	}
+	before := primary.replication.publisher.Snapshot().DurableIndex
+	response := httptest.NewRecorder()
+	primary.gatewayHandler().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+	if response.Code != 503 || response.Header().Get("Retry-After") != "1" || !containsAll(response.Body.String(), "replication_unavailable") || primary.replication.publisher.Snapshot().DurableIndex != before {
+		t.Fatalf("partition admission: %d %s", response.Code, response.Body)
+	}
+	thirdConfig := third.config
+	if err := third.Close(); err != nil {
+		t.Fatal(err)
+	}
+	returning := reopen(thirdConfig)
+	stopReturning := serveReplicationMember(t, returning, nil)
+	waitForReplicationCondition(t, "lagging peer replaces failed peer", func() bool {
+		return probe(primary, "/health/writable") == 200 && returning.replication.publisher.Snapshot().AppliedIndex >= before
+	})
+	write("restored.content")
+	for _, name := range []string{"quorum.content", "restarted.content", "restored.content"} {
+		if b, err := os.ReadFile(filepath.Join(thirdConfig.Storage.DataDir, "provider-objects", name)); err != nil || string(b) != "sealed test bytes" {
+			t.Fatalf("returning Replica lacks %s: %v", name, err)
+		}
+	}
+
+	// Restore both Replicas before taking the old Primary fully offline.
+	// This simulates external isolation inside the test environment.
+	if err := pair.replica.Close(); err != nil {
+		t.Fatal(err)
+	}
+	first := reopen(pair.replicaConfig)
+	serveReplicationMember(t, first, nil)
+	waitForReplicationCondition(t, "both Replicas applied the final write", func() bool {
+		head := primary.replication.publisher.Snapshot().DurableIndex
+		return first.replication.publisher.Snapshot().AppliedIndex == head && returning.replication.publisher.Snapshot().AppliedIndex == head
+	})
+	stopPrimary()
+	if err := primary.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stopReturning()
+	if err := returning.Close(); err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := ClusterStatus(context.Background(), thirdConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	promoted, err := PromoteMember(ctx, thirdConfig, PromoteMemberOptions{
+		ExpectedTerm: candidate.Term, ExpectedAppliedIndex: candidate.AppliedIndex,
+		OldPrimaryNodeID: "halro-0", FencedBy: replication.FenceNodeIsolated,
+		Username: "admin", Password: pair.adminPassword,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if promoted.State.Term != candidate.Term+1 || len(promoted.Promises) != 1 || promoted.Promises[0].NodeID != "halro-1" {
+		t.Fatal("missing surviving peer promise")
+	}
+	primary = reopen(thirdConfig)
+	serveReplicationMember(t, primary, nil)
+	waitForReplicationCondition(t, "fenced promotion with two survivors", func() bool { return probe(primary, "/health/writable") == 200 })
+	write("promoted.content")
+	if probe(first, "/health/writable") != 503 {
+		t.Fatal("surviving Replica admitted writes after promotion")
+	}
+}
+
+// Pause a connected member after the TLS handshake. No progress on
+// this socket may be needed to complete a write through the other peer.
+type pausedReplicaListener struct {
+	net.Listener
+	pause, blocked, release chan struct{}
+}
+
+func (l *pausedReplicaListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &pausedReplicaConn{c, l}, nil
+}
+
+type pausedReplicaConn struct {
+	net.Conn
+	listener *pausedReplicaListener
+}
+
+func (c *pausedReplicaConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		select {
+		case <-c.listener.pause:
+			select {
+			case c.listener.blocked <- struct{}{}:
+			default:
+			}
+			<-c.listener.release
+		default:
+		}
+	}
+	return n, err
+}
+
+func TestSlowReplicaDoesNotBlockQuorumAndCatchesUp(t *testing.T) {
+	pair, third := openReplicationGroup(t, true)
+	listener, err := net.Listen("tcp", third.config.Replication.Listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := &pausedReplicaListener{listener, make(chan struct{}), make(chan struct{}, 1), make(chan struct{})}
+	serveReplicationMember(t, third, gate)
+	serveReplicationMember(t, pair.replica, pair.listenerReplica)
+	serveReplicationMember(t, pair.primary, pair.listenerPrimary)
+	release := sync.OnceFunc(func() { close(gate.release) })
+	defer release()
+	primary := pair.primary.replication
+	waitForReplicationCondition(t, "both replicas caught up", func() bool {
+		head := primary.publisher.Snapshot().DurableIndex
+		return primary.startupReady.Load() && primary.manager.DataSessionCount() == 2 &&
+			third.replication.publisher.Snapshot().AppliedIndex == head && pair.replica.replication.publisher.Snapshot().AppliedIndex == head
+	})
+	close(gate.pause)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	write := func(name string) {
+		if err := primary.replicateProviderObject(ctx, name, []byte("sealed test payload")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("first.content")
+	select {
+	case <-gate.blocked:
+	case <-ctx.Done():
+		t.Fatal("slow member did not receive data")
+	}
+	write("second.content")
+	head := primary.publisher.Snapshot()
+	if head.ConfirmedIndex != head.DurableIndex || pair.replica.replication.publisher.Snapshot().AppliedIndex != head.DurableIndex ||
+		third.replication.publisher.Snapshot().AppliedIndex >= head.DurableIndex || primary.manager.DataSessionCount() != 2 {
+		t.Fatal("healthy replica did not complete quorum independently")
+	}
+	release()
+	waitForReplicationCondition(t, "slow member caught up", func() bool {
+		return third.replication.publisher.Snapshot().AppliedIndex >= head.DurableIndex
+	})
+	for _, name := range []string{"first.content", "second.content"} {
+		got, err := os.ReadFile(filepath.Join(third.config.Storage.DataDir, "provider-objects", name))
+		if err != nil || string(got) != "sealed test payload" {
+			t.Fatalf("catch-up %s: %q %v", name, got, err)
+		}
 	}
 }

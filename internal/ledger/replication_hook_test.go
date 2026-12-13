@@ -78,3 +78,28 @@ func TestLedgerReceiptWaitsOnlyForRequiredEvents(t *testing.T) {
 		t.Fatalf("waited=%v", waited)
 	}
 }
+
+// Measure the writer's group-commit delay for sequential phases, isolating
+// local fsync and scheduling from network and remote persistence costs.
+func BenchmarkReplicatedLedgerPhases(b *testing.B) {
+	log, err := OpenWithOptions(filepath.Join(b.TempDir(), "ledger.wal"), NewStatus(), Options{
+		ChainKey: testChainKey, MaxBatch: 128, FlushInterval: 2 * time.Millisecond,
+		AfterDurable:  func(batch DurableBatch) (uint64, error) { return batch.LastSequence, nil },
+		WaitConfirmed: func(context.Context, uint64) error { return nil },
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer log.Close()
+	reserved := validReservation("reserved", "attempt")
+	started := validReservation("started", "attempt")
+	started.Kind, started.ReservationMicrosUSD = EventAttemptStarted, nil
+	settled, final := terminalEvents()
+	for b.Loop() {
+		for _, event := range []Event{reserved, started, settled, final} {
+			if _, err := log.Append(b.Context(), event); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+}

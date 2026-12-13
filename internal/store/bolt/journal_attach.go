@@ -57,7 +57,13 @@ func (s *Store) SetMetadataJournalAfterDurable(callback func(metadatajournal.Dur
 	if s.journal == nil {
 		return ErrJournalUnavailable
 	}
-	return s.journal.SetAfterDurable(callback, waitConfirmed)
+	if err := s.journal.SetAfterDurable(callback, waitConfirmed); err != nil {
+		return err
+	}
+	s.batches.mu.Lock()
+	s.batches.replicated = true
+	s.batches.mu.Unlock()
+	return nil
 }
 
 func (s *Store) waitJournalConfirmed(ctx context.Context, receipt metadatajournal.AppendReceipt) error {

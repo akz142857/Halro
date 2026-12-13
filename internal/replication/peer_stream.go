@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 )
 
 // ErrPeerCatchingUp refuses a record for a Replica whose session has not yet
@@ -34,6 +35,39 @@ type peerStream struct {
 
 	mu   sync.Mutex
 	next uint64
+	// At most one cumulative notice waits behind the bounded writer queue.
+	notice           []byte
+	acked            uint64
+	progressDeadline time.Time
+}
+
+// Heartbeats prove the socket is alive even when the Replica reader is
+// stuck in a store fsync. While work is outstanding, only a newer ACK
+// renews this deadline. Use the session read budget, with no extra knob.
+func (p *peerStream) sent(index uint64) {
+	if index > p.acked && p.progressDeadline.IsZero() {
+		p.progressDeadline = time.Now().Add(p.session.readWait)
+	}
+}
+
+func (p *peerStream) acknowledged(index uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if index <= p.acked {
+		return
+	}
+	p.acked = index
+	p.progressDeadline = time.Time{}
+	p.sent(p.next - 1)
+}
+
+func (p *peerStream) readDeadline(idle time.Time) time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.progressDeadline.IsZero() && p.progressDeadline.Before(idle) {
+		return p.progressDeadline
+	}
+	return idle
 }
 
 func newPeerStream(session *PeerSession, frames FrameSource, durableIndex uint64) *peerStream {
@@ -59,6 +93,7 @@ func (p *peerStream) offerFrame(index uint64, encoded []byte) error {
 		}
 		return err
 	}
+	p.sent(index)
 	p.next++
 	return nil
 }
@@ -72,7 +107,18 @@ func (p *peerStream) offerCommitNotice(confirmedIndex uint64, encoded []byte) er
 		p.signal()
 		return ErrPeerCatchingUp
 	}
-	return p.session.Send(encoded)
+	err := p.session.Send(encoded)
+	if errors.Is(err, ErrPeerSessionQueueFull) {
+		p.sent(confirmedIndex)
+		p.notice = append(p.notice[:0], encoded...)
+		p.signal()
+		return nil
+	}
+	if err == nil {
+		p.sent(confirmedIndex)
+		p.notice = nil
+	}
+	return err
 }
 
 func (p *peerStream) signal() {
@@ -102,7 +148,33 @@ func (p *peerStream) run(ctx context.Context) error {
 
 func (p *peerStream) catchUp(ctx context.Context) error {
 	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-p.session.closedSignal:
+			return nil
+		default:
+		}
 		p.mu.Lock()
+		if p.notice != nil {
+			err := p.session.Send(p.notice)
+			if err == nil {
+				p.notice = nil
+			}
+			p.mu.Unlock()
+			if errors.Is(err, ErrPeerSessionQueueFull) {
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-p.session.closedSignal:
+					return nil
+				case <-p.session.drained:
+				}
+			} else if err != nil {
+				return err
+			}
+			continue
+		}
 		index := p.next
 		p.mu.Unlock()
 		if index > p.frames.OrderingHead() {
@@ -129,6 +201,7 @@ func (p *peerStream) enqueue(ctx context.Context, index uint64, encoded []byte) 
 		}
 		err := p.session.Send(encoded)
 		if err == nil {
+			p.sent(index)
 			p.next++
 		}
 		p.mu.Unlock()

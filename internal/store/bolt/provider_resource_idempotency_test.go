@@ -591,12 +591,28 @@ func TestDispatchAndPriceCommitAreAtomic(t *testing.T) {
 	if err != nil || got.CreationStatus != "reserved" || got.Revision != r.Revision {
 		t.Fatalf("claim=%v err=%v", got.CreationStatus, err)
 	}
+	var durable, confirmed int
+	if err := s.SetMetadataJournalAfterDurable(func(batch metadatajournal.DurableBatch) (uint64, error) {
+		durable++
+		return 97, nil
+	}, func(ctx context.Context, index uint64) error {
+		confirmed++
+		if index != 97 {
+			return errors.New("wrong dispatch receipt")
+		}
+		return ctx.Err()
+	}); err != nil {
+		t.Fatal(err)
+	}
 	marked, err := s.CommitInferenceDispatch(ctx, r, pin, 42, now)
 	if err != nil || marked.Revision != r.Revision+1 || marked.CreationStatus != "in_flight" {
 		t.Fatalf("claim=%v err=%v", marked.CreationStatus, err)
 	}
 	try(r, pin, ErrRevisionConflict)
 	try(second, pin, ErrIdempotencyConflict)
+	if durable != 1 || confirmed != 1 {
+		t.Fatalf("dispatch frames=%d confirmations=%d, want one shared confirmed frame", durable, confirmed)
+	}
 	committed, err := s.CommitDeploymentPricePin(ctx, pin.AttemptID, pin.SnapshotSHA256, 42, now)
 	if err != nil || committed.State != domain.PricePinCommitted {
 		t.Fatalf("pin=%v err=%v", committed.State, err)

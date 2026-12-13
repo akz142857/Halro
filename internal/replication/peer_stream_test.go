@@ -171,3 +171,61 @@ func TestPeerStreamCatchesUpThroughASmallQueueWithoutReordering(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPeerStreamQueuesLatestNoticeAfterBackpressureAndStops(t *testing.T) {
+	session := newStreamTestSession(t, 2)
+	frames := &streamTestFrames{frames: map[uint64][]byte{}}
+	stream := newPeerStream(session, frames, 0)
+	for index := uint64(1); index <= 2; index++ {
+		if err := stream.offerFrame(index, frames.commit(t, index)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for index := uint64(1); index <= 2; index++ {
+		if err := stream.offerCommitNotice(index, streamTestNotice(t, index)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan error, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { done <- stream.run(ctx) }()
+	if takeQueued(t, session) != 1 || takeQueued(t, session) != 2 {
+		t.Fatal("reordered frames")
+	}
+	select {
+	case record := <-session.queue:
+		notice, err := UnmarshalCommitNotice(record.encoded)
+		if err != nil || notice.ConfirmedIndex != 2 {
+			t.Fatalf("notice=%+v err=%v", notice, err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("lost final notice")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPeerStreamCancellationDuringFullQueueCatchup(t *testing.T) {
+	session := newStreamTestSession(t, 1)
+	frames := &streamTestFrames{frames: map[uint64][]byte{}}
+	stream := newPeerStream(session, frames, 0)
+	if err := stream.offerFrame(1, frames.commit(t, 1)); err != nil {
+		t.Fatal(err)
+	}
+	frames.commit(t, 2)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- stream.run(ctx) }()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("catch-up loop did not stop")
+	}
+}

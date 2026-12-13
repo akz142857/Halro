@@ -136,11 +136,25 @@ func TestTheConfigurationReferenceDocumentsEveryKey(t *testing.T) {
 	assertDocumentsEveryConfigKey(t, "configs/config.example.yaml", referenceconfigs.ExampleYAML)
 }
 
-// TestTheFirstRunTemplateDocumentsEveryKey holds the file an operator's own
-// config.yaml is created from. A key missing here is a key nobody discovers by
-// reading the file they were given.
-func TestTheFirstRunTemplateDocumentsEveryKey(t *testing.T) {
-	assertDocumentsEveryConfigKey(t, "internal/config/default.yaml", config.FirstRunTemplate())
+// The first-run file covers deployment choices only. The reference remains
+// exhaustive, and config.TestDefaultTemplateMatchesDefault checks that every
+// omitted setting still resolves to the shipped value.
+func TestFirstRunTemplateKeepsDeploymentChoicesVisible(t *testing.T) {
+	keys := documentedKeys(config.FirstRunTemplate())
+	for _, key := range []string{
+		"version", "server.gateway_listen", "server.admin_listen", "server.metrics_listen",
+		"storage.data_dir", "storage.master_key.mode", "storage.master_key.file",
+		"usage.durability", "usage.timezone", "admin.mfa_policy", "metrics.require_auth",
+	} {
+		if _, ok := keys[key]; !ok {
+			t.Errorf("missing first-run setting %s", key)
+		}
+	}
+	for _, key := range []string{"usage.wal_max_batch", "server.shutdown_timeout", "admin.idle_timeout", "admin.developer_workbench"} {
+		if _, ok := keys[key]; ok {
+			t.Errorf("first-run template pins adaptive setting %s", key)
+		}
+	}
 }
 
 func assertDocumentsEveryConfigKey(t *testing.T, name string, contents []byte) {

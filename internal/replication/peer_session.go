@@ -332,7 +332,11 @@ func (s *PeerSession) readLoop(ctx context.Context, handler PeerRecordHandler) e
 	var windowBytes int64
 	windowRecords := 0
 	for {
-		if err := s.conn.SetReadDeadline(time.Now().Add(s.readWait)); err != nil {
+		deadline := time.Now().Add(s.readWait)
+		if s.stream != nil {
+			deadline = s.stream.readDeadline(deadline)
+		}
+		if err := s.conn.SetReadDeadline(deadline); err != nil {
 			return err
 		}
 		record, err := ReadStreamRecord(s.conn, s.incoming)
@@ -362,6 +366,11 @@ func (s *PeerSession) readLoop(ctx context.Context, handler PeerRecordHandler) e
 		}
 		if err := handler(ctx, s.peer, record); err != nil {
 			return err
+		}
+		if s.stream != nil && record.Kind == StreamRecordAcknowledgement {
+			// The record handler authenticated this ACK against the session
+			// identity and the active term before reporting success.
+			s.stream.acknowledged(acknowledgementIndex(record.Encoded))
 		}
 	}
 }

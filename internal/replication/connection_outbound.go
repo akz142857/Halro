@@ -6,6 +6,8 @@ import (
 	"sort"
 )
 
+// PeerRecordSender borrows encoded only for the duration of the call.
+// A sender retaining bytes asynchronously must take its own copy.
 type PeerRecordSender interface {
 	SendFrame(peer string, index uint64, encoded []byte) error
 	SendCommitNotice(peer string, confirmedIndex uint64, encoded []byte) error
@@ -13,9 +15,8 @@ type PeerRecordSender interface {
 
 // ConnectionOutbound fans each frame/notice to every configured Replica while
 // requiring only one successful enqueue: Primary plus one Replica is quorum in
-// both supported topologies. The coordinator retains bytes until ACK/applied
-// progress, so a disconnected peer is caught up by RetryPending after its
-// session returns rather than turning a healthy three-member quorum off.
+// both supported topologies. Each reconnecting stream independently
+// replays missing frames from the authenticated ordering prefix.
 type ConnectionOutbound struct {
 	peers  []string
 	sender PeerRecordSender
@@ -51,11 +52,11 @@ func (o *ConnectionOutbound) broadcast(encoded []byte, send func(peer string, en
 	if len(encoded) == 0 {
 		return errors.New("connection outbound record is empty")
 	}
-	var failures []error
+	var failures [2]error
 	succeeded := 0
-	for _, peer := range o.peers {
-		if err := send(peer, append([]byte(nil), encoded...)); err != nil {
-			failures = append(failures, fmt.Errorf("queue replication record for %s: %w", peer, err))
+	for i, peer := range o.peers {
+		if err := send(peer, encoded); err != nil {
+			failures[i] = err
 			continue
 		}
 		succeeded++
@@ -63,5 +64,8 @@ func (o *ConnectionOutbound) broadcast(encoded []byte, send func(peer string, en
 	if succeeded > 0 {
 		return nil
 	}
-	return errors.Join(failures...)
+	for i, peer := range o.peers {
+		failures[i] = fmt.Errorf("queue replication record for %s: %w", peer, failures[i])
+	}
+	return errors.Join(failures[:]...)
 }

@@ -12,6 +12,12 @@
 - 有些账务和吊销写必须等待副本确认；副本数不足时这些操作失败关闭。`durable_index`、`confirmed_index`、`applied_index` 是不同阶段，不能把“节点可连接”当作“已追平”。
 - 进程重启、成员故障或网络分区不会触发自动选主。计划交接用 `stepdown`；非计划提升必须先从 Halro 外部隔离旧 Primary，再由人工执行 `promote`。
 
+### 写入口和故障恢复
+
+对每个成员的 Gateway 直接探测 `GET /health/writable`，只将业务流量发给唯一返回 200 的成员。`/health/ready` 用于成员就绪检查，健康 Replica 也会返回 200。Kubernetes 示例的客户端 Service 初始指向 `halro-0`，换主后要[更新选择器](../../deploy/kubernetes/README.md#ha-statefulset)。支持主动探测的负载均衡器可按写探针自动调整路由。
+
+首次建立任期要求所有副本建立认证会话。已有当前任期日志的 Primary 重启时，三成员中只需一个副本重新确认恢复时的日志前缀。最后一个副本断连后，Primary 的就绪和写探针返回 503，存活探针保持 200。新写请求会在入口被拒绝。重连后必须收到覆盖重连时日志头的本任期 ACK 才恢复写入。更高任期或持久承诺仍会让旧主退位。主机故障时按第 6 节隔离旧主并提升候选。
+
 ## 2. 准备二进制、配置和数据
 
 在仓库根目录为**隔离的测试环境**构建当前源码，并确认 CLI 确实包含 HA 命令：
@@ -22,10 +28,12 @@ go build -trimpath -o ./bin/halro ./cmd/halro
 ./bin/halro help cluster
 ```
 
+通过安装包部署时，运行 `halro config reference` 即可离线查看与当前二进制匹配的中英文参数说明和集群示例。它不会读取本机配置。只复制需要覆盖的项，避免固定原本随其他配置调整的默认值。
+
 如果看到 `unknown command "cluster"`，先核对正在执行的二进制路径与构建来源；当前目录里的旧 `bin/halro` 不会因为 Git 更新而自动替换。生产使用制品还须完成独立的发布与验收门禁。
 下文命令以仓库根目录中的 `./bin/halro` 为例；在各主机上应替换为实际安装的二进制路径。
 
-先按 [普通部署与初始化流程](operator-guide.md)准备一个已有管理员、可正常启动的 Standalone 数据目录，随后停止进程。以完整的 [`configs/config.example.yaml`](../../configs/config.example.yaml) 为基础，为每个成员准备完整配置；不能只保存下面的片段。每个成员只在自己的配置中加入 `replication` 块。`halro-0` 的示意片段如下，其余成员调换 `node_id` 和 `peers`：
+先按 [普通部署与初始化流程](operator-guide.md)准备一个已有管理员、可正常启动的 Standalone 数据目录，随后停止进程。以 [首次启动模板](../../internal/config/default.yaml) 为基础，按 [完整参考](../../configs/config.example.yaml) 补齐部署所需的 TLS 和存储配置。每个成员只在自己的配置中加入 `replication` 块。`halro-0` 的示意片段如下，其余成员调换 `node_id` 和 `peers`：
 
 ```yaml
 replication:
@@ -131,7 +139,7 @@ Kubernetes 的 [`halro-ha-statefulset.yaml`](../../deploy/kubernetes/halro-ha-st
    ```
 
 3. 旧 Primary 先撤销 readiness、等待已接纳的 HTTP 处理结束，才冻结复制前缀、持久承诺更高 term 并退出。若 drain 期间索引前进，命令会因 `--expect-index` 过期而拒绝；重新启动目标 Replica 让它追平，再停止目标、读取新状态并用新值重试。**不能把拒绝当作已切换**。
-4. 命令成功后启动新 Primary `halro-1`，等 `/health/ready` 返回 200；再把旧 `halro-0` 作为 Replica 启动。分别核对所有成员的角色、term、三个索引与客户端访问，最终应只有一个可服务的 Primary、Replica 追平。如果旧 Primary 的元数据投影检查拒绝启动，先调查或按批准的流程重新播种，不能手改 `cluster/state.json`。
+4. 命令成功后启动新 Primary `halro-1`，等 Gateway 的 `/health/writable` 返回 200；再把旧 `halro-0` 作为 Replica 启动。分别核对所有成员的角色、term、三个索引与客户端访问，最终应只有一个可服务的 Primary、Replica 追平。如果旧 Primary 的元数据投影检查拒绝启动，先调查或按批准的流程重新播种，不能手改 `cluster/state.json`。
 
 `promotion requires the local Halro process to be stopped: data directory is already locked by another process` 表示目标进程仍在持有数据目录。先停止 `--config` 指向的目标成员并等待退出；不要杀错旧 Primary，也不要删锁文件。
 

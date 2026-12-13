@@ -1023,6 +1023,22 @@ func TestBatchWindowIsBoundedAndDoesNotSlide(t *testing.T) {
 	if got := q.window(1, batchCompletion); got != base {
 		t.Fatalf("serial completion delay = %v", got)
 	}
+	q.replicated, q.lastSize, q.lastCost = true, 64, 50*time.Millisecond
+	for _, phase := range []batchPhase{batchClaim, batchFollowup, batchCompletion} {
+		for n := 1; n <= 64; n++ {
+			want := base
+			if n == 1 {
+				want = 12 * time.Millisecond
+			}
+			if got := q.window(n, phase); got != want {
+				t.Fatalf("phase=%d n=%d window=%v want=%v", phase, n, got, want)
+			}
+		}
+	}
+	q.lastCost = 3 * time.Millisecond
+	if q.window(1, batchFollowup) != q.lastCost {
+		t.Fatal("ignored measured commit cost")
+	}
 
 }
 
@@ -1235,5 +1251,44 @@ func TestWriterCannotSkipAnUnappliedJournalFrame(t *testing.T) {
 	}
 	if _, err := reopened.PutProject(ctx, domain.Project{ID: "next", Name: "next", Enabled: true}, 0, nil); err != nil {
 		t.Fatalf("write after recovery: %v", err)
+	}
+}
+
+func TestReplicatedInferenceBatchKeepsEachConfirmationBoundary(t *testing.T) {
+	store := openJournalledStore(t, filepath.Join(t.TempDir(), "metadata.db"))
+	var writes, waits int
+	if err := store.SetMetadataJournalAfterDurable(func(metadatajournal.DurableBatch) (uint64, error) {
+		writes++
+		return 55, nil
+	}, func(ctx context.Context, index uint64) error {
+		if index != 55 {
+			t.Fatalf("replication index=%d", index)
+		}
+		waits++
+		return ctx.Err()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	makeCall := func(id, status string) *batchCall {
+		return &batchCall{done: make(chan batchOutcome, 1), fn: func(tx *Tx) error {
+			return tx.Bucket(bucketProviderResources).Put([]byte(id), []byte(fmt.Sprintf(`{"creation_status":%q}`, status)))
+		}}
+	}
+	first, second, third := makeCall("a", "in_flight"), makeCall("b", "reserved"), makeCall("c", "in_flight")
+	store.commitBatch([]*batchCall{first, second, third})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var failed *MetadataConfirmationError
+	if err := store.finishBatchOutcome(ctx, <-first.done); !errors.As(err, &failed) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("first confirmation=%v", err)
+	}
+	if err := store.finishBatchOutcome(ctx, <-second.done); err != nil {
+		t.Fatalf("reserve inherited confirmation: %v", err)
+	}
+	if err := store.finishBatchOutcome(t.Context(), <-third.done); err != nil {
+		t.Fatalf("sibling confirmation=%v", err)
+	}
+	if writes != 1 || waits != 2 {
+		t.Fatalf("writes=%d waits=%d", writes, waits)
 	}
 }

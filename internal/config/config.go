@@ -214,8 +214,7 @@ type TLSCertificate struct {
 
 // Replication is present only for a member of one Primary/Replica group.
 // Absence is the Standalone contract: no cluster listener, no role state and no
-// behavior change. Phase 0b validates the identity and trust boundary here;
-// the listener and protocol are activated by the later replication phase.
+// behavior change. Membership and trust must match authenticated state.
 type Replication struct {
 	ClusterID string            `yaml:"cluster_id"`
 	NodeID    string            `yaml:"node_id"`
@@ -777,12 +776,32 @@ func Decode(r io.Reader) (Config, error) {
 	decoder := yaml.NewDecoder(bytes.NewReader(source))
 	decoder.KnownFields(true)
 
-	var cfg Config
-	// Ledger sealing defaults to enabled (and compressed) even when a minimal
-	// YAML omits the ledger.seal section, matching config.Default(). An explicit
-	// `enabled: false` or `compress: false` in YAML overwrites these defaults.
-	cfg.Ledger.Seal.Enabled = true
-	cfg.Ledger.Seal.Compress = true
+	// Seed only fields that can safely be omitted. In particular, do not
+	// inherit listeners, key custody, metrics enablement or the loopback
+	// workbench policy. YAML overrides even a positive default with an
+	// explicit zero, which still goes through validation.
+	defaults := Default()
+	cfg := Config{
+		Server: Server{
+			ReadHeaderTimeout: defaults.Server.ReadHeaderTimeout,
+			ReadBodyTimeout:   defaults.Server.ReadBodyTimeout,
+			MaxHeaderBytes:    defaults.Server.MaxHeaderBytes,
+			MaxRequestBytes:   defaults.Server.MaxRequestBytes,
+		},
+		Gateway: Gateway{
+			RouteTotalTimeout:            defaults.Gateway.RouteTotalTimeout,
+			AttemptConnectTimeout:        defaults.Gateway.AttemptConnectTimeout,
+			AttemptResponseHeaderTimeout: defaults.Gateway.AttemptResponseHeaderTimeout,
+			DownstreamWriteTimeout:       defaults.Gateway.DownstreamWriteTimeout,
+			StreamMaxDuration:            defaults.Gateway.StreamMaxDuration,
+			MaxTotalAttempts:             defaults.Gateway.MaxTotalAttempts,
+			PricingUnknownPolicy:         defaults.Gateway.PricingUnknownPolicy,
+			FailureCapture:               defaults.Gateway.FailureCapture,
+		},
+		Ledger:  defaults.Ledger,
+		Logging: Logging{ErrorFile: defaults.Logging.ErrorFile},
+		Audit:   defaults.Audit,
+	}
 	if err := decoder.Decode(&cfg); err != nil {
 		return Config{}, fmt.Errorf("decode config: %w", err)
 	}
@@ -798,6 +817,7 @@ func Decode(r io.Reader) (Config, error) {
 
 func (c *Config) Normalize() error {
 	var err error
+	defaults := Default()
 	// Existing configuration files predate server.shutdown_timeout. In that
 	// case inherit the effective route budget rather than falling back to a
 	// fixed duration that could be shorter than an operator's longest request.
@@ -899,121 +919,126 @@ func (c *Config) Normalize() error {
 		}
 	}
 	if c.Retry.MaxAttemptsPerTarget == 0 {
-		c.Retry.MaxAttemptsPerTarget = 1
+		c.Retry.MaxAttemptsPerTarget = defaults.Retry.MaxAttemptsPerTarget
 	}
 	if c.Retry.BaseDelay == 0 {
-		c.Retry.BaseDelay = Duration(100 * time.Millisecond)
+		c.Retry.BaseDelay = defaults.Retry.BaseDelay
 	}
 	if c.Retry.MaxDelay == 0 {
-		c.Retry.MaxDelay = Duration(2 * time.Second)
+		c.Retry.MaxDelay = defaults.Retry.MaxDelay
 	}
 	if c.Metrics.MaxConcurrentScrapes == 0 {
-		c.Metrics.MaxConcurrentScrapes = 2
+		c.Metrics.MaxConcurrentScrapes = defaults.Metrics.MaxConcurrentScrapes
 	}
 	// A config file written before logging existed has an empty block, and an
 	// empty level would otherwise validate as "not a level" and refuse to start.
 	if c.Logging.Level == "" {
-		c.Logging.Level = "info"
+		c.Logging.Level = defaults.Logging.Level
 	}
 	if c.Logging.Format == "" {
-		c.Logging.Format = LogFormatJSON
+		c.Logging.Format = defaults.Logging.Format
 	}
 	if c.Logging.Output == "" {
-		c.Logging.Output = LogOutputStderr
+		c.Logging.Output = defaults.Logging.Output
 	}
 	if c.Logging.MaxSizeMB == 0 {
-		c.Logging.MaxSizeMB = 64
+		c.Logging.MaxSizeMB = defaults.Logging.MaxSizeMB
 	}
 	if c.Logging.MaxFiles == 0 {
-		c.Logging.MaxFiles = 5
+		c.Logging.MaxFiles = defaults.Logging.MaxFiles
 	}
 	if c.Metrics.WriteTimeout == 0 {
-		c.Metrics.WriteTimeout = Duration(5 * time.Second)
+		c.Metrics.WriteTimeout = defaults.Metrics.WriteTimeout
 	}
 	if c.Gateway.HealthProbeInterval == 0 {
-		c.Gateway.HealthProbeInterval = Duration(30 * time.Second)
+		c.Gateway.HealthProbeInterval = defaults.Gateway.HealthProbeInterval
 	}
 	if c.Routing.AvailabilityFailures == 0 {
-		c.Routing.AvailabilityFailures = 5
+		c.Routing.AvailabilityFailures = defaults.Routing.AvailabilityFailures
 	}
 	if c.Routing.SuspendFor == 0 {
-		c.Routing.SuspendFor = Duration(30 * time.Second)
+		c.Routing.SuspendFor = defaults.Routing.SuspendFor
 	}
 	if c.Routing.MaxSuspendFor == 0 {
-		c.Routing.MaxSuspendFor = Duration(5 * time.Minute)
+		c.Routing.MaxSuspendFor = defaults.Routing.MaxSuspendFor
 	}
 	if c.Routing.ProbeRequests == 0 {
-		c.Routing.ProbeRequests = 1
+		c.Routing.ProbeRequests = defaults.Routing.ProbeRequests
 	}
 	if c.Alerts.QueueCapacity == 0 {
-		c.Alerts.QueueCapacity = 1024
+		c.Alerts.QueueCapacity = defaults.Alerts.QueueCapacity
 	}
 	if c.Alerts.Workers == 0 {
-		c.Alerts.Workers = 2
+		c.Alerts.Workers = defaults.Alerts.Workers
 	}
 	if c.Alerts.Timeout == 0 {
-		c.Alerts.Timeout = Duration(5 * time.Second)
+		c.Alerts.Timeout = defaults.Alerts.Timeout
 	}
 	if c.Alerts.MaxAttempts == 0 {
-		c.Alerts.MaxAttempts = 3
+		c.Alerts.MaxAttempts = defaults.Alerts.MaxAttempts
 	}
 	if c.Alerts.BaseDelay == 0 {
-		c.Alerts.BaseDelay = Duration(250 * time.Millisecond)
+		c.Alerts.BaseDelay = defaults.Alerts.BaseDelay
 	}
 	if c.Alerts.MaxDelay == 0 {
-		c.Alerts.MaxDelay = Duration(5 * time.Second)
+		c.Alerts.MaxDelay = defaults.Alerts.MaxDelay
 	}
 	if c.Alerts.DedupCooldown == 0 {
-		c.Alerts.DedupCooldown = Duration(time.Minute)
+		c.Alerts.DedupCooldown = defaults.Alerts.DedupCooldown
 	}
 	if c.Usage.WALQueueCapacity == 0 {
-		c.Usage.WALQueueCapacity = 4096
+		c.Usage.WALQueueCapacity = defaults.Usage.WALQueueCapacity
 	}
 	if c.Usage.AnalyticsQueueCapacity == 0 {
-		c.Usage.AnalyticsQueueCapacity = 4096
+		c.Usage.AnalyticsQueueCapacity = defaults.Usage.AnalyticsQueueCapacity
 	}
 	if c.Usage.WALMaxBatch == 0 {
-		c.Usage.WALMaxBatch = 128
+		c.Usage.WALMaxBatch = min(defaults.Usage.WALMaxBatch, c.Usage.WALQueueCapacity)
 	}
 	if c.Usage.WALFlushInterval == 0 {
-		c.Usage.WALFlushInterval = Duration(2 * time.Millisecond)
+		c.Usage.WALFlushInterval = defaults.Usage.WALFlushInterval
+		if c.Replication != nil && c.Usage.Durability == "balanced" {
+			// The writer uses this ceiling only for returning bursts.
+			// Quiet traffic keeps the standalone collection interval.
+			c.Usage.WALFlushInterval = Duration(12 * time.Millisecond)
+		}
 	}
 	if c.Usage.CheckpointInterval == 0 {
-		c.Usage.CheckpointInterval = Duration(time.Minute)
+		c.Usage.CheckpointInterval = defaults.Usage.CheckpointInterval
 	}
 	if c.Usage.ParquetInterval == 0 {
-		c.Usage.ParquetInterval = Duration(time.Hour)
+		c.Usage.ParquetInterval = defaults.Usage.ParquetInterval
 	}
 	if c.Usage.RetentionDays == 0 {
-		c.Usage.RetentionDays = 90
+		c.Usage.RetentionDays = defaults.Usage.RetentionDays
 	}
 	if c.Usage.ConsoleWindowDays == 0 {
-		c.Usage.ConsoleWindowDays = DefaultConsoleWindowDays
+		c.Usage.ConsoleWindowDays = defaults.Usage.ConsoleWindowDays
 	}
 	if c.Usage.ExportFormat == "" {
-		c.Usage.ExportFormat = UsageExportFormatParquet
+		c.Usage.ExportFormat = defaults.Usage.ExportFormat
 	}
 	if c.Ledger.Seal.MaxActiveBytes == 0 {
-		c.Ledger.Seal.MaxActiveBytes = DefaultLedgerSealMaxActiveBytes
+		c.Ledger.Seal.MaxActiveBytes = defaults.Ledger.Seal.MaxActiveBytes
 	}
 	if c.Ledger.MaxHotStateBytes == 0 {
-		c.Ledger.MaxHotStateBytes = DefaultLedgerMaxHotStateBytes
+		c.Ledger.MaxHotStateBytes = defaults.Ledger.MaxHotStateBytes
 	}
 	if c.Admin.SessionTTL == 0 {
-		c.Admin.SessionTTL = Duration(8 * time.Hour)
+		c.Admin.SessionTTL = defaults.Admin.SessionTTL
 	}
 	if c.Admin.IdleTimeout == 0 {
-		c.Admin.IdleTimeout = Duration(30 * time.Minute)
+		c.Admin.IdleTimeout = min(defaults.Admin.IdleTimeout, c.Admin.SessionTTL)
 	}
 	if c.Admin.LoginRPM == 0 {
-		c.Admin.LoginRPM = 5
+		c.Admin.LoginRPM = defaults.Admin.LoginRPM
 	}
 	if c.Admin.SetupTokenTTL == nil {
 		value := Duration(DefaultAdminSetupTokenTTL)
 		c.Admin.SetupTokenTTL = &value
 	}
 	if c.Admin.MFAPolicy == "" {
-		c.Admin.MFAPolicy = "optional"
+		c.Admin.MFAPolicy = defaults.Admin.MFAPolicy
 	}
 	if c.Admin.DeveloperWorkbench == "" {
 		host, _, err := net.SplitHostPort(c.Server.AdminListen)
@@ -1034,7 +1059,7 @@ func (c *Config) Normalize() error {
 		zero := Duration(0)
 		c.Admin.ReauthElevationWindow = &zero
 	}
-	defaultDetection := Default().Admin.ModelCapabilityDetection
+	defaultDetection := defaults.Admin.ModelCapabilityDetection
 	if c.Admin.ModelCapabilityDetection.FreshTTL == 0 {
 		c.Admin.ModelCapabilityDetection.FreshTTL = defaultDetection.FreshTTL
 	}
@@ -1059,7 +1084,7 @@ func (c *Config) Normalize() error {
 	if c.Admin.ModelCapabilityDetection.CreateRPM == 0 {
 		c.Admin.ModelCapabilityDetection.CreateRPM = defaultDetection.CreateRPM
 	}
-	defaultCatalog := Default().ModelCatalog
+	defaultCatalog := defaults.ModelCatalog
 	if c.ModelCatalog.RefreshInterval == 0 {
 		c.ModelCatalog.RefreshInterval = defaultCatalog.RefreshInterval
 	}
