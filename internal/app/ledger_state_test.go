@@ -349,6 +349,11 @@ func TestRuntimeShutdownWritesTheStateTheNextStartResumesFrom(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if err := runtime.accounting.MarkStarted(ctx, attempt); err != nil {
+			t.Fatal(err)
+		}
+		// Leave the request unfinalized to exercise the crash window after
+		// successful settlement, including the snapshot resume path.
 		if err := runtime.accounting.Settle(ctx, attempt, budget.Settlement{CommittedMicrosUSD: 5, Outcome: "success"}); err != nil {
 			t.Fatal(err)
 		}
@@ -374,6 +379,9 @@ func TestRuntimeShutdownWritesTheStateTheNextStartResumesFrom(t *testing.T) {
 	replayed := ledger.NewState()
 	if _, err := reopened.ledger.Replay(ledger.Watermark{}, replayed.Apply); err != nil {
 		t.Fatal(err)
+	}
+	if got := len(reopened.state.UnfinishedRequests()); got != 0 {
+		t.Fatalf("%d settled requests still open after restart", got)
 	}
 	// The reopened state may already hold the start's own events past the
 	// snapshot; what it must match is a full replay of the same Ledger.

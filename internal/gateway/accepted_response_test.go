@@ -12,6 +12,7 @@ import (
 	"github.com/akz142857/Halro/internal/domain"
 	"github.com/akz142857/Halro/internal/openaiapi"
 	"github.com/akz142857/Halro/internal/provider"
+	"github.com/akz142857/Halro/internal/provider/gemini"
 	openaiadapter "github.com/akz142857/Halro/internal/provider/openai"
 )
 
@@ -83,5 +84,49 @@ func TestAcceptedMalformedResponseIsNotRetriedAndSettlesConservatively(t *testin
 	}
 	if balance.ReservedMicrosUSD != 0 || balance.CommittedMicrosUSD == 0 {
 		t.Fatalf("accepted response did not settle conservatively: %#v", balance)
+	}
+}
+
+func TestGeminiPartialEmbeddingBillsOnlyDispatchedPrefix(t *testing.T) {
+	f := newFixture(t, 10_000)
+	defer f.close()
+	endpoint, _ := url.Parse("https://provider.example")
+	calls := 0
+	adapter, err := gemini.New(gemini.Options{Endpoint: endpoint, APIKey: []byte("fixture"), Client: &http.Client{
+		Transport: acceptedResponseTransport(func(req *http.Request) (*http.Response, error) {
+			calls++
+			code, body := 200, `{"embedding":{"values":[0.5]}}`
+			if calls == 2 {
+				code, body = 429, `{"error":{"message":"busy"}}`
+			}
+			return &http.Response{StatusCode: code, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+		}),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer adapter.Close()
+	manifest, _ := provider.BuiltinProfile(domain.ProfileGeminiText)
+	bridge, err := provider.NewLegacyAdapterBridge(adapter, manifest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry := provider.NewRegistry()
+	if err = registry.Register(provider.Target{
+		ID: "gemini", DeploymentID: "dep_gemini", PublicModel: "chat", ProviderModel: "gemini-embedding",
+		ProfileID: manifest.ID, AccessSurface: manifest.AccessSurface, Adapter: bridge, Capabilities: adapter.Capabilities(),
+		InputMicrosPerMillion: 1_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.registry.Replace(registry)
+	_, err = f.service.Embeddings(t.Context(), f.plaintext, openaiapi.EmbeddingRequest{Model: "chat", Input: []byte(`["hello","world","never sent"]`)})
+	events := settlementsInLog(t, f.log)
+	if err == nil || calls != 2 || len(events) != 1 || f.state.PendingReservations() != 0 || activeRequestsAfterReplay(t, f.log) != 0 {
+		t.Fatalf("calls=%d settlements=%d err=%v", calls, len(events), err)
+	}
+	e := events[0]
+	if e.ProviderInputTokens != 3 || !e.TokenEstimated || !e.CostEstimated || *e.CommittedMicrosUSD != 3 || !e.Ambiguous {
+		t.Fatalf("partial settlement=%+v", e)
 	}
 }

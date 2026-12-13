@@ -325,6 +325,7 @@ func DecodeResponseUsage(usage *openaiapi.ResponseUsage) *semantic.Usage {
 	// input_tokens already counts the cached span on the Responses API, so the
 	// cached detail is a subset and must not be added onto the total.
 	decoded := &semantic.Usage{
+		InputIncomplete: usage.InputIncomplete, OutputIncomplete: usage.OutputIncomplete,
 		InputTokens:           usage.InputTokens,
 		CachedInputTokens:     usage.InputTokensDetails.CachedTokens,
 		CacheWriteInputTokens: usage.InputTokensDetails.CacheWriteTokens,
@@ -341,6 +342,7 @@ func DecodeResponseUsage(usage *openaiapi.ResponseUsage) *semantic.Usage {
 			decoded.CacheWriteTTLPair = semantic.CacheWriteTTL30m12h
 		}
 	}
+	retainUsageSubsets(decoded)
 	if sum := decoded.InputTokens + decoded.OutputTokens; decoded.TotalTokens < sum {
 		decoded.TotalTokens = sum
 	}

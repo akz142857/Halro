@@ -9,11 +9,11 @@ import "testing"
 // and drops the thinking span entirely.
 func TestGeminiUsageFoldsThinkingIntoOutputAndKeepsCacheASubset(t *testing.T) {
 	usage := openAIUsage(usageMetadata{
-		PromptTokenCount:        20_000,
+		PromptTokenCount:        new(int64(20_000)),
 		CachedContentTokenCount: 15_000,
-		CandidatesTokenCount:    400,
+		CandidatesTokenCount:    new(int64(400)),
 		ThoughtsTokenCount:      1_100,
-		TotalTokenCount:         21_500,
+		TotalTokenCount:         new(int64(21_500)),
 	})
 	if usage == nil {
 		t.Fatal("usage was discarded")
@@ -41,7 +41,7 @@ func TestGeminiUsageFoldsThinkingIntoOutputAndKeepsCacheASubset(t *testing.T) {
 
 func TestGeminiUsageWithoutCacheOrThinkingIsUnchanged(t *testing.T) {
 	usage := openAIUsage(usageMetadata{
-		PromptTokenCount: 900, CandidatesTokenCount: 120, TotalTokenCount: 1_020,
+		PromptTokenCount: new(int64(900)), CandidatesTokenCount: new(int64(120)), TotalTokenCount: new(int64(1_020)),
 	})
 	if usage == nil {
 		t.Fatal("usage was discarded")

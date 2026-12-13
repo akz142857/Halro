@@ -294,6 +294,9 @@ func (a *Aggregate) Apply(record ledger.Record) error {
 		return nil
 	}
 	accumulator := a.requests[event.RequestID]
+	// A recovery settlement may follow a legacy premature final. Its
+	// attempt still counts, but it must not reopen or count the request twice.
+	lateRecovery := accumulator == nil && event.Kind == ledger.EventAttemptSettled && (event.Outcome == "recovered_not_started" || event.Outcome == "recovered_started_unknown_result")
 	if accumulator == nil {
 		accumulator = &pendingRequest{Summary: RequestSummary{
 			RequestID: event.RequestID, ProjectID: event.ProjectID, KeyID: event.KeyID,
@@ -314,7 +317,7 @@ func (a *Aggregate) Apply(record ledger.Record) error {
 			return err
 		}
 	}
-	if event.Kind == ledger.EventRequestFinalized || event.CompleteResourceRequest {
+	if lateRecovery || event.Kind == ledger.EventRequestFinalized || event.CompleteResourceRequest {
 		delete(a.requests, event.RequestID)
 	} else {
 		a.requests[event.RequestID] = accumulator

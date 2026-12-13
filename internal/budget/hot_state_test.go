@@ -62,6 +62,9 @@ func TestHotStateLimitRefusesNewWorkAndLetsAdmittedWorkFinish(t *testing.T) {
 	}
 	second := reserve()
 	for _, attempt := range []Attempt{first, second} {
+		if err := manager.MarkStarted(ctx, attempt); err != nil {
+			t.Fatal(err)
+		}
 		if err := manager.Settle(ctx, attempt, Settlement{CommittedMicrosUSD: 30, ProviderInputTokens: 10, ProviderOutputTokens: 10, Outcome: "success"}); err != nil {
 			t.Fatal(err)
 		}

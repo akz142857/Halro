@@ -183,11 +183,32 @@ func (s *Service) settleBatchStatus(ctx context.Context, resource domain.Provide
 		estimatedOutput += bound.Output
 		return nil
 	}
-	addReported := func(usage *semantic.Usage) error {
+	addReported := func(usage *semantic.Usage, bound batchItemBound, rejected bool) error {
 		item := domain.BilledTokens{Input: usage.InputTokens, CachedInput: usage.CachedInputTokens,
 			CacheWrite: usage.CacheWriteInputTokens, CacheWriteLong: usage.CacheWriteLongInputTokens, Output: usage.OutputTokens}
-		costEstimated = costEstimated || tier.CacheWriteCostEstimated(item, usage.CacheWriteTTLPair != "")
-		return record(item)
+		costEstimated = costEstimated || usage.Inconsistent || tier.CacheWriteCostEstimated(item, usage.CacheWriteTTLPair != "")
+		// For input-only operations a reported total gives the input exactly.
+		if bound.Output == 0 && usage.InputIncomplete && usage.TotalTokens > 0 {
+			item.Input, item.Output = usage.TotalTokens, 0
+			return record(item)
+		}
+		// A refusal never adds work to the reported count. A positive
+		// total with an unknown split still needs to be allocated.
+		if rejected && usage.TotalTokens == item.Input+item.Output {
+			if item.Input == 0 && item.Output == 0 {
+				return nil
+			}
+			return record(item)
+		}
+		costEstimated = costEstimated || usage.InputIncomplete || usage.OutputIncomplete
+		if err := record(item); err != nil {
+			return err
+		}
+		in, out := usageEstimate(*usage, domain.BilledTokens{Input: bound.Input, Output: bound.Output})
+		if in != 0 || out != 0 {
+			return useEstimate(batchItemBound{Input: in, Output: out})
+		}
+		return nil
 	}
 	read := func(raw []byte) error {
 		var line struct {
@@ -211,21 +232,22 @@ func (s *Service) settleBatchStatus(ctx context.Context, resource domain.Provide
 			return nil // Repeated result lines must not add a second charge.
 		}
 		delete(remaining, key)
-		if usage, ok := collected.reported[line.ID]; ok && validSemanticUsage(&usage) {
-			return addReported(&usage)
-		}
-		if line.Response != nil && len(line.Response.Body.Usage) > 0 {
-			if usage := decodeBatchUsage(line.Response.Body.Usage); validSemanticUsage(usage) {
-				return addReported(usage)
-			}
-		}
+		rejected := line.Response != nil && line.Response.StatusCode >= 400 && line.Response.StatusCode < 500
 		if line.Error != nil {
 			switch line.Error.Code {
 			case "batch_expired", "batch_cancelled", "batch_canceled", "expired", "cancelled", "invalid_request_error", "invalid_request":
-				return nil
+				rejected = true
 			}
 		}
-		if line.Response != nil && line.Response.StatusCode >= 400 && line.Response.StatusCode < 500 {
+		if usage, ok := collected.reported[line.ID]; ok && validSemanticUsage(&usage) {
+			return addReported(&usage, bound, rejected)
+		}
+		if line.Response != nil && len(line.Response.Body.Usage) > 0 {
+			if usage := decodeBatchUsage(line.Response.Body.Usage); validSemanticUsage(usage) {
+				return addReported(usage, bound, rejected)
+			}
+		}
+		if rejected {
 			return nil
 		}
 		return useEstimate(bound)
@@ -266,27 +288,34 @@ func (s *Service) settleBatchStatus(ctx context.Context, resource domain.Provide
 }
 
 func decodeBatchUsage(data []byte) *semantic.Usage {
-	hasCounter := func(value json.RawMessage) bool {
-		return value != nil && !bytes.Equal(value, []byte("null"))
+	var fields struct {
+		Prompt        json.RawMessage `json:"prompt_tokens"`
+		Completion    json.RawMessage `json:"completion_tokens"`
+		Input         json.RawMessage `json:"input_tokens"`
+		Output        json.RawMessage `json:"output_tokens"`
+		InputDetails  json.RawMessage `json:"input_tokens_details"`
+		OutputDetails json.RawMessage `json:"output_tokens_details"`
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
+	if json.Unmarshal(data, &fields) != nil {
 		return nil
 	}
-	if hasCounter(fields["input_tokens"]) || hasCounter(fields["output_tokens"]) {
+	present := func(raw json.RawMessage) bool { return len(raw) != 0 && !bytes.Equal(raw, []byte("null")) }
+	// A complete counter pair outranks an incidental field from the
+	// other protocol, including the empty details objects some proxies add.
+	chat := present(fields.Prompt) || present(fields.Completion)
+	responses := present(fields.Input) || present(fields.Output)
+	if (present(fields.Input) && present(fields.Output)) || (responses && !(present(fields.Prompt) && present(fields.Completion))) || (!chat && (present(fields.InputDetails) || present(fields.OutputDetails))) {
 		var usage openaiapi.ResponseUsage
-		if hasCounter(fields["input_tokens"]) && hasCounter(fields["output_tokens"]) &&
-			json.Unmarshal(data, &usage) == nil {
-			return openaiwire.DecodeResponseUsage(&usage)
+		if json.Unmarshal(data, &usage) != nil {
+			return nil
 		}
-		return nil
+		return openaiwire.DecodeResponseUsage(&usage)
 	}
 	var usage openaiapi.Usage
-	if hasCounter(fields["prompt_tokens"]) && (hasCounter(fields["completion_tokens"]) || hasCounter(fields["total_tokens"])) &&
-		json.Unmarshal(data, &usage) == nil {
-		return openaiwire.DecodeUsage(&usage)
+	if json.Unmarshal(data, &usage) != nil {
+		return nil
 	}
-	return nil
+	return openaiwire.DecodeUsage(&usage)
 }
 
 type batchBillingResults struct {

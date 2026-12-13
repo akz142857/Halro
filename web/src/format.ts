@@ -1,4 +1,4 @@
-import i18n from "./i18n";
+import i18n, { type Translate } from "./i18n";
 import { useAccountingTimeZone } from "./timezone";
 
 function locale() {
@@ -25,7 +25,18 @@ export function money(micros: number) {
     style: "currency",
     currency: "USD",
     minimumFractionDigits: micros > 0 && micros < 10_000 ? 4 : 2,
+    maximumFractionDigits: 6,
   }).format((micros || 0) / 1_000_000);
+}
+
+export function costDetail(t: Translate, { estimated_cost_micros_usd: estimated = 0, unknown_attempts: unknown = 0 }: {
+  estimated_cost_micros_usd?: number;
+  unknown_attempts?: number;
+}) {
+  const parts: string[] = [];
+  if (estimated > 0) parts.push(t("dashboard.estimatedCost", { cost: money(estimated) }));
+  if (unknown > 0) parts.push(t("dashboard.unknownCostExcluded", { count: unknown }));
+  return parts.length ? parts.join(" · ") : t("dashboard.allCostKnown");
 }
 
 export type InstantStyle = "dateTime" | "dateTimeYear" | "date" | "full";

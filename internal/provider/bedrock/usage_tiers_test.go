@@ -8,11 +8,11 @@ import "testing"
 // uncached remainder alone.
 func TestBedrockConverseUsageCountsBothCacheTiers(t *testing.T) {
 	usage, err := openAIUsage(tokenUsage{
-		InputTokens:           2_000,
+		InputTokens:           new(int64(2_000)),
 		CacheReadInputTokens:  40_000,
 		CacheWriteInputTokens: 8_000,
-		OutputTokens:          500,
-		TotalTokens:           50_500,
+		OutputTokens:          new(int64(500)),
+		TotalTokens:           new(int64(50_500)),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -36,10 +36,10 @@ func TestBedrockConverseUsageCountsBothCacheTiers(t *testing.T) {
 // "no usage reported" and silently downgraded to a local estimate.
 func TestBedrockFullyCachedUsageIsNotMistakenForMissingUsage(t *testing.T) {
 	usage, err := openAIUsage(tokenUsage{
-		InputTokens:          0,
+		InputTokens:          new(int64(0)),
 		CacheReadInputTokens: 30_000,
-		OutputTokens:         0,
-		TotalTokens:          0,
+		OutputTokens:         new(int64(0)),
+		TotalTokens:          new(int64(0)),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -53,7 +53,7 @@ func TestBedrockFullyCachedUsageIsNotMistakenForMissingUsage(t *testing.T) {
 }
 
 func TestBedrockUsageRejectsNegativeCacheTiers(t *testing.T) {
-	if _, err := openAIUsage(tokenUsage{InputTokens: 10, CacheReadInputTokens: -1}); err == nil {
+	if _, err := openAIUsage(tokenUsage{InputTokens: new(int64(10)), CacheReadInputTokens: -1}); err == nil {
 		t.Fatal("negative cache tier was accepted")
 	}
 }

@@ -43,8 +43,15 @@ func (p Period) Stamp(event *ledger.Event) {
 	event.PeriodID = p.ID
 	event.PeriodTimezone = p.Timezone
 	event.PeriodTimezoneVersion = p.TimezoneVersion
-	event.PeriodStartMicros = p.Start.UnixMicro()
-	event.PeriodEndMicros = p.End.UnixMicro()
+	// Older records may omit UTC limits. Round-trip those omissions
+	// instead of inventing a year-one timestamp during recovery.
+	event.PeriodStartMicros, event.PeriodEndMicros = 0, 0
+	if !p.Start.IsZero() {
+		event.PeriodStartMicros = p.Start.UnixMicro()
+	}
+	if !p.End.IsZero() {
+		event.PeriodEndMicros = p.End.UnixMicro()
+	}
 }
 
 // PeriodFromEvent reconstructs the period an event was filed under, using only

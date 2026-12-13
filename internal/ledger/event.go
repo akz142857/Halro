@@ -596,11 +596,6 @@ type State struct {
 	peaks mapPeaks
 }
 
-type requestAttribution struct {
-	WorkUnitID string
-	RunID      string
-}
-
 type GovernanceIdempotency struct {
 	ProjectID          string
 	Operation          string
@@ -673,7 +668,7 @@ func (s *State) Apply(record Record) error {
 	}
 	key := BalanceKey{ProjectID: event.ProjectID, PeriodID: event.PeriodID, TimezoneVersion: event.PeriodTimezoneVersion}
 	balance := s.balances[key]
-	if event.Kind <= EventRequestFinalized && (len(s.requestRuns) != 0 || event.WorkUnitID != "" || event.RunID != "") {
+	if event.Kind <= EventRequestFinalized {
 		attribution, exists := s.requestRuns[event.RequestID]
 		if event.Kind == EventRequestAccepted {
 			if exists && (attribution.WorkUnitID != event.WorkUnitID || attribution.RunID != event.RunID) {
@@ -685,12 +680,13 @@ func (s *State) Apply(record Record) error {
 					run.Status != domain.RunActive || !event.OccurredAt.Before(run.ExpiresAt) {
 					return errors.New("request run attribution is not active in this project")
 				}
-				s.requestRuns[event.RequestID] = requestAttribution{WorkUnitID: event.WorkUnitID, RunID: event.RunID}
+
 				if s.activeByWorkUnit[event.WorkUnitID] == nil {
 					s.activeByWorkUnit[event.WorkUnitID] = make(map[string]struct{})
 				}
 				s.activeByWorkUnit[event.WorkUnitID][event.RequestID] = struct{}{}
 			}
+			s.requestRuns[event.RequestID] = requestIdentity(event)
 		} else if exists {
 			if attribution.WorkUnitID != event.WorkUnitID || attribution.RunID != event.RunID {
 				return errors.New("request event changed run attribution")
@@ -776,6 +772,10 @@ func (s *State) Apply(record Record) error {
 				return err
 			}
 		}
+		// State owns the frozen terms. Neither the caller nor an observer of
+		// this record may mutate the reservation after validation.
+		event = cloneLease(event)
+		record.Event = event
 		s.reservations[event.AttemptID] = attemptReservation{Key: key, Amount: amount, Lease: event}
 		if event.WorkUnitID != "" {
 			if s.pendingByWorkUnit[event.WorkUnitID] == nil {
@@ -807,6 +807,9 @@ func (s *State) Apply(record Record) error {
 		if !exists {
 			return fmt.Errorf("attempt %q has no reservation", event.AttemptID)
 		}
+		if reservation.Lease.RequestID != event.RequestID || reservation.Lease.KeyID != event.KeyID {
+			return fmt.Errorf("attempt %q settlement changed request or key", event.AttemptID)
+		}
 		if reservation.Key != key {
 			return fmt.Errorf("attempt %q settlement changed project or period", event.AttemptID)
 		}
@@ -819,23 +822,8 @@ func (s *State) Apply(record Record) error {
 		if event.FixedFeeExempt != reservation.Lease.FixedFeeExempt {
 			return fmt.Errorf("attempt %q settlement changed fixed-fee eligibility", event.AttemptID)
 		}
-		if event.RouteID != reservation.Lease.RouteID ||
-			event.DeploymentID != reservation.Lease.DeploymentID ||
-			event.ProviderID != reservation.Lease.ProviderID ||
-			event.OfferingID != reservation.Lease.OfferingID ||
-			event.ProfileID != reservation.Lease.ProfileID ||
-			event.AccountRegionID != reservation.Lease.AccountRegionID ||
-			event.ProviderModel != reservation.Lease.ProviderModel ||
-			event.ProviderPrimitive != reservation.Lease.ProviderPrimitive {
-			return fmt.Errorf("attempt %q settlement changed provider attribution", event.AttemptID)
-		}
-		if reservation.Lease.PriceSnapshot != nil {
-			if event.PriceSnapshot == nil || !samePriceSnapshot(*reservation.Lease.PriceSnapshot, *event.PriceSnapshot) {
-				return fmt.Errorf("attempt %q settlement changed its price snapshot", event.AttemptID)
-			}
-			if event.LeaseMode != reservation.Lease.LeaseMode {
-				return fmt.Errorf("attempt %q settlement changed its lease mode", event.AttemptID)
-			}
+		if err := reservation.checkProvider(event); err != nil {
+			return err
 		}
 		if balance.ReservedMicrosUSD < reservation.Amount {
 			return fmt.Errorf("attempt %q reservation exceeds project balance", event.AttemptID)
@@ -897,14 +885,8 @@ func (s *State) Apply(record Record) error {
 			s.workUnitCosts[event.WorkUnitID] = cost
 		}
 	}
-	if event.Kind == EventRequestFinalized || event.CompleteResourceRequest {
-		if attribution, ok := s.requestRuns[event.RequestID]; ok {
-			delete(s.activeByWorkUnit[attribution.WorkUnitID], event.RequestID)
-			if len(s.activeByWorkUnit[attribution.WorkUnitID]) == 0 {
-				delete(s.activeByWorkUnit, attribution.WorkUnitID)
-			}
-		}
-		delete(s.requestRuns, event.RequestID)
+	if event.Kind <= EventRequestFinalized {
+		s.trackRequest(event)
 	}
 
 	s.balances[key] = balance
@@ -1083,6 +1065,19 @@ func (s *State) PendingReservations() int {
 	return len(s.reservations)
 }
 
+func cloneLease(e Event) Event {
+	if e.PriceSnapshot != nil {
+		e.PriceSnapshot = new(e.PriceSnapshot.Clone())
+	}
+	if e.ReservationMicrosUSD != nil {
+		e.ReservationMicrosUSD = new(*e.ReservationMicrosUSD)
+	}
+	if e.UnknownPolicyEvidence != nil {
+		e.UnknownPolicyEvidence = new(*e.UnknownPolicyEvidence)
+	}
+	return e
+}
+
 func (s *State) PendingLeaseRecord(attemptID string) (Record, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -1090,6 +1085,7 @@ func (s *State) PendingLeaseRecord(attemptID string) (Record, bool) {
 		return Record{}, false
 	}
 	record, ok := s.leaseRecords[attemptID]
+	record.Event = cloneLease(record.Event)
 	return record, ok
 }
 
@@ -1098,7 +1094,7 @@ func (s *State) PendingLeases() []PendingLease {
 	defer s.mu.RUnlock()
 	items := make([]PendingLease, 0, len(s.reservations))
 	for _, reservation := range s.reservations {
-		items = append(items, PendingLease{Reservation: reservation.Lease, Started: reservation.Started})
+		items = append(items, PendingLease{Reservation: cloneLease(reservation.Lease), Started: reservation.Started})
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Reservation.AttemptID < items[j].Reservation.AttemptID })
 	return items
@@ -1127,6 +1123,7 @@ func (s *State) AccountingLease(attemptID string) (Record, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	record, ok := s.leaseRecords[attemptID]
+	record.Event = cloneLease(record.Event)
 	return record, ok
 }
 

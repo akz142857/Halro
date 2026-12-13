@@ -17,7 +17,7 @@ import (
 
 // StateSnapshotVersion is the format of a state snapshot. A snapshot of any
 // other version is not read: the state is rebuilt from the Ledger instead.
-const StateSnapshotVersion = 2
+const StateSnapshotVersion = 3
 
 var (
 	stateSnapshotMACLabel = []byte("halro:ledger-hot-state:v1\x00")
@@ -87,9 +87,8 @@ type snapshotRunOrder struct {
 }
 
 type snapshotRequestRun struct {
-	RequestID  string `json:"request_id"`
-	WorkUnitID string `json:"work_unit_id"`
-	RunID      string `json:"run_id"`
+	RequestID   string             `json:"request_id"`
+	Attribution requestAttribution `json:"attribution"`
 }
 
 type snapshotMembers struct {
@@ -189,7 +188,7 @@ func (s *State) copySnapshotLocked() stateSnapshot {
 		snapshot.RunOrder = append(snapshot.RunOrder, snapshotRunOrder{WorkUnitID: workUnitID, RunIDs: append([]string(nil), runIDs...)})
 	}
 	for requestID, attribution := range s.requestRuns {
-		snapshot.RequestRuns = append(snapshot.RequestRuns, snapshotRequestRun{RequestID: requestID, WorkUnitID: attribution.WorkUnitID, RunID: attribution.RunID})
+		snapshot.RequestRuns = append(snapshot.RequestRuns, snapshotRequestRun{RequestID: requestID, Attribution: attribution})
 	}
 	for workUnitID, cost := range s.workUnitCosts {
 		snapshot.WorkUnitCosts = append(snapshot.WorkUnitCosts, snapshotWorkUnitCost{WorkUnitID: workUnitID, Cost: cost})
@@ -293,7 +292,7 @@ func unmarshalStateSnapshot(encoded []byte) (*State, StateSnapshotChain, error) 
 		state.runsByWorkUnit[item.WorkUnitID] = item.RunIDs
 	}
 	for _, item := range snapshot.RequestRuns {
-		state.requestRuns[item.RequestID] = requestAttribution{WorkUnitID: item.WorkUnitID, RunID: item.RunID}
+		state.requestRuns[item.RequestID] = item.Attribution
 	}
 	for _, item := range snapshot.ActiveByWorkUnit {
 		state.activeByWorkUnit[item.WorkUnitID] = setOf(item.Members)

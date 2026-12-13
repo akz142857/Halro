@@ -141,7 +141,7 @@ func (s *responsesStreamState) accept(e openaiapi.ResponseStreamEvent, includeUs
 		}
 	}
 	if e.Response != nil {
-		s.usage = openaiwire.DecodeResponseUsage(e.Response.Usage)
+		s.usage = openaiwire.MergeStreamUsage(s.usage, openaiwire.DecodeResponseUsage(e.Response.Usage))
 	}
 	if e.Type == "error" || e.Type == "response.failed" {
 		return false, errors.New("upstream Responses stream failed")

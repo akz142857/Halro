@@ -192,6 +192,9 @@ func TestAdmissionIsConservativeWhileASettlementIsInFlight(t *testing.T) {
 	if reserved := state.Balance("project_inflight", period.ID, period.TimezoneVersion).ReservedMicrosUSD; reserved != 50 {
 		t.Fatalf("reserved=%d, want 50", reserved)
 	}
+	if err := manager.MarkStarted(ctx, attempt); err != nil {
+		t.Fatal(err)
+	}
 	if err := manager.Settle(ctx, attempt, Settlement{
 		Outcome: "success", ProviderInputTokens: 10, ProviderOutputTokens: 20, CommittedMicrosUSD: 50,
 	}); err != nil {

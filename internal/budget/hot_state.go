@@ -39,8 +39,7 @@ const (
 )
 
 // openRequests are the requests this process admitted and has not finalized.
-// A request adds nothing to the Ledger state until it reserves, so the
-// estimate prices each of these as a reservation from the moment it is let in.
+// The estimate prices each of these as a reservation from the moment it is let in.
 // It is a set rather than a count: a request can be finalized on more than one
 // path, and only the first may release it.
 type openRequests struct {
@@ -79,7 +78,7 @@ func (m *Manager) admitRequest(requestID string) error {
 		m.openRequests.ids = map[string]struct{}{}
 	}
 	if _, open := m.openRequests.ids[requestID]; open {
-		return nil
+		return errors.New("request already admitted")
 	}
 	if m.hotStateLimit > 0 && m.state.HotStateBytes(len(m.openRequests.ids)+1) > m.hotStateLimit {
 		m.hotStateRejections[hotStateRequest].Add(1)

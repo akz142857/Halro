@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	openaiwire "github.com/akz142857/Halro/internal/compatibility/openai"
 	"github.com/akz142857/Halro/internal/domain"
 	"github.com/akz142857/Halro/internal/openaiapi"
 	"github.com/akz142857/Halro/internal/provider"
@@ -65,18 +66,13 @@ type converseRequest struct {
 }
 
 type tokenUsage struct {
-	InputTokens  int64 `json:"inputTokens"`
-	OutputTokens int64 `json:"outputTokens"`
-	TotalTokens  int64 `json:"totalTokens"`
+	InputTokens  *int64 `json:"inputTokens"`
+	OutputTokens *int64 `json:"outputTokens"`
+	TotalTokens  *int64 `json:"totalTokens"`
 	// Converse reports the cache tiers alongside inputTokens rather than inside
 	// it, the same shape the underlying Anthropic models use.
 	CacheReadInputTokens  int64 `json:"cacheReadInputTokens,omitempty"`
 	CacheWriteInputTokens int64 `json:"cacheWriteInputTokens,omitempty"`
-}
-
-// promptTokens is every prompt token the request consumed, cache tiers included.
-func (u tokenUsage) promptTokens() int64 {
-	return u.InputTokens + u.CacheReadInputTokens + u.CacheWriteInputTokens
 }
 
 type credentialDocument struct {
@@ -496,7 +492,7 @@ func (a *Adapter) ChatStream(ctx context.Context, call provider.ChatCall, emit f
 			return usage, err
 		}
 		if eventUsage != nil {
-			usage = eventUsage
+			usage = openaiwire.MergeChatUsage(usage, eventUsage)
 		}
 		if eventType == "messageStop" {
 			sawStop = true
@@ -740,23 +736,20 @@ func responseBlocksText(blocks []json.RawMessage) (string, error) {
 }
 
 func openAIUsage(value tokenUsage) (*openaiapi.Usage, error) {
-	if value.InputTokens < 0 || value.OutputTokens < 0 || value.TotalTokens < 0 ||
+	if (value.InputTokens != nil && *value.InputTokens < 0) || (value.OutputTokens != nil && *value.OutputTokens < 0) || (value.TotalTokens != nil && *value.TotalTokens < 0) ||
 		value.CacheReadInputTokens < 0 || value.CacheWriteInputTokens < 0 {
 		return nil, malformed("Bedrock usage contains negative tokens", nil)
 	}
-	// A fully cache-served request can report zero uncached input, so emptiness
-	// has to be judged on the cache tiers too or its usage is discarded and the
-	// attempt falls back to a local estimate.
-	if value.promptTokens() == 0 && value.OutputTokens == 0 && value.TotalTokens == 0 {
+	if value.InputTokens == nil && value.OutputTokens == nil && value.TotalTokens == nil && value.CacheReadInputTokens == 0 && value.CacheWriteInputTokens == 0 {
 		return nil, nil
 	}
-	prompt := value.promptTokens()
-	usage := &openaiapi.Usage{
-		PromptTokens:     prompt,
-		CompletionTokens: value.OutputTokens,
-		TotalTokens:      max(value.TotalTokens, prompt+value.OutputTokens),
-		CacheWriteTokens: value.CacheWriteInputTokens,
+	// Input excludes cache tiers. A total-derived prompt already includes them.
+	input := value.InputTokens
+	if input != nil {
+		input = new(*input + value.CacheReadInputTokens + value.CacheWriteInputTokens)
 	}
+	usage := openaiapi.NewUsage(input, value.OutputTokens, value.TotalTokens)
+	usage.CacheWriteTokens = value.CacheWriteInputTokens
 	usage.SetCachedPromptTokens(value.CacheReadInputTokens)
 	return usage, nil
 }

@@ -3,11 +3,10 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { api } from "../api";
 import { EmptyState, ErrorState, Loading, Metric, SegmentedChoice, SegmentedTabs } from "../components";
-import { compactNumber, money } from "../format";
-import type { Translate } from "../i18n";
+import { compactNumber, costDetail, money } from "../format";
 import { Link } from "../navigation";
 import { periodTrendPoints, type TrendMetric } from "../trend";
-import type { SummaryGroup, SummaryMetrics, UsageSummary } from "../types";
+import type { SummaryGroup, UsageSummary } from "../types";
 
 const TrendChart = lazy(() => import("../TrendChart"));
 
@@ -180,7 +179,7 @@ export function UsageSummaryPanel() {
         <Metric
           label={t("dashboard.knownCost")}
           value={money(totals.cost_micros_usd)}
-          detail={summaryCostDetail(t, totals)}
+          detail={costDetail(t, totals)}
           alert={totals.unknown_attempts > 0}
         />
       </section>
@@ -314,7 +313,11 @@ function SummaryGroupTable({ dimension, groups, labels, range, sort, ascending, 
                   {compactNumber(tokens)}
                   {estimated > 0 && <small>{t("usage.summary.estimatedTokens", { count: compactNumber(estimated) })}</small>}
                 </td>
-                <td>{money(group.cost_micros_usd)}{group.unknown_attempts > 0 && <small>{t("usage.summary.unknownAttempts", { count: group.unknown_attempts })}</small>}</td>
+                <td>
+                  {money(group.cost_micros_usd)}
+                  {group.estimated_cost_micros_usd > 0 && <small>{t("dashboard.estimatedCost", { cost: money(group.estimated_cost_micros_usd) })}</small>}
+                  {group.unknown_attempts > 0 && <small>{t("usage.summary.unknownAttempts", { count: group.unknown_attempts })}</small>}
+                </td>
                 <td>
                   {!folded && range && (
                     <Link href={detailHref(dimension, group.key, range)}>{t("usage.summary.viewAttempts")} →</Link>
@@ -361,17 +364,6 @@ function failedRequestsHref(range: { start: string; end: string } | null) {
   return `/admin/usage?${new URLSearchParams({
     tab: "failures", start: range.start, end: range.end,
   })}`;
-}
-
-function summaryCostDetail(t: Translate, totals: SummaryMetrics) {
-  const parts: string[] = [];
-  if (totals.estimated_cost_micros_usd > 0) {
-    parts.push(t("dashboard.estimatedCost", { cost: money(totals.estimated_cost_micros_usd) }));
-  }
-  if (totals.unknown_attempts > 0) {
-    parts.push(t("dashboard.unknownCostExcluded", { count: totals.unknown_attempts }));
-  }
-  return parts.length ? parts.join(" · ") : t("dashboard.allCostKnown");
 }
 
 // The export is built from the response already on the page, so what an

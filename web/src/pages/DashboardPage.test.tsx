@@ -15,6 +15,17 @@ describe("DashboardPage", () => {
 
   afterEach(() => vi.restoreAllMocks());
 
+  it("keeps micro-dollar estimates visible alongside excluded attempts", async () => {
+    const data = dashboard();
+    Object.assign(data.usage.today, { cost_micros_usd: 43, estimated_cost_micros_usd: 7, unknown_attempts: 1 });
+    vi.spyOn(api, "dashboard").mockResolvedValue(data);
+    renderPage();
+
+    const metrics = await screen.findByLabelText("今日关键指标");
+    expect(metrics).toHaveTextContent("US$0.000043");
+    expect(metrics).toHaveTextContent("其中 US$0.000007 为估算 · 1 次尝试费用未知，未计入");
+  });
+
   it("walks a never-used instance through the configuration chain", async () => {
     vi.spyOn(api, "dashboard").mockResolvedValue(dashboard({ first_value_reached: false }));
     renderPage();

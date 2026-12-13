@@ -280,7 +280,7 @@ func (adapter legacyEmbeddingPrimitive) EmbedSemantic(ctx context.Context, call 
 	}
 	wireResult, err := adapter.adapter.Embed(ctx, EmbeddingCall{RequestID: call.RequestID, ProviderModel: call.ProviderModel, Request: wireRequest})
 	if err != nil {
-		return semantic.EmbeddingResult{}, err
+		return semantic.EmbeddingResult{Usage: openaiwire.DecodeUsage(wireResult.Usage)}, err
 	}
 	result, err := openaiwire.DecodeEmbeddingResult(wireResult)
 	if err != nil {

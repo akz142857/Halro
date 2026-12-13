@@ -163,6 +163,31 @@ func TestLedgerStateIsRebuiltDuringOpen(t *testing.T) {
 	if got := runtime.state.Balance(event.ProjectID, event.PeriodID, event.PeriodTimezoneVersion).ReservedMicrosUSD; got != 0 || runtime.state.PendingReservations() != 0 {
 		t.Fatalf("pending pre-I/O reservation was not recovered: reserved=%d pending=%d", got, runtime.state.PendingReservations())
 	}
+	if len(runtime.state.UnfinishedRequests()) != 0 {
+		t.Fatal("legacy request left open after recovery")
+	}
+	var settlements, finals int
+	if _, err := runtime.ledger.Replay(ledger.Watermark{}, func(r ledger.Record) error {
+		e := r.Event
+		if e.RequestID != event.RequestID {
+			return nil
+		}
+		if e.PeriodStartMicros != 0 || e.PeriodEndMicros != 0 {
+			t.Errorf("legacy period bounds changed: %d to %d", e.PeriodStartMicros, e.PeriodEndMicros)
+		}
+		if e.Kind == ledger.EventAttemptSettled {
+			settlements++
+			if e.CommittedMicrosUSD == nil || *e.CommittedMicrosUSD != 0 {
+				t.Error("unstarted reservation charged")
+			}
+		}
+		if e.Kind == ledger.EventRequestFinalized {
+			finals++
+		}
+		return nil
+	}); err != nil || settlements != 1 || finals != 1 {
+		t.Fatalf("settlements=%d finals=%d err=%v", settlements, finals, err)
+	}
 }
 
 func TestOpenRejectsWrongMasterKey(t *testing.T) {

@@ -748,7 +748,11 @@ func TestChatStreamParsesSemanticChunksAndUsage(t *testing.T) {
 			"",
 			`data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":"stop"}]}`,
 			"",
-			`data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`,
+			`data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[],"usage":{"prompt_tokens":2,"prompt_tokens_details":{"cached_tokens":1}}}`,
+			"",
+			`data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[],"usage":{"completion_tokens":1}}`,
+			"",
+			`data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-test","choices":[],"usage":{}}`,
 			"",
 			"data: [DONE]",
 			"",
@@ -782,7 +786,7 @@ func TestChatStreamParsesSemanticChunksAndUsage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(chunks) != 3 || usage == nil || usage.TotalTokens != 3 {
+	if len(chunks) != 5 || usage == nil || usage.TotalTokens != 3 || usage.PromptTokens != 2 || usage.CachedPromptTokens() != 1 || usage.CompletionTokens != 1 || usage.InputIncomplete || usage.OutputIncomplete {
 		t.Fatalf("chunks=%d usage=%#v", len(chunks), usage)
 	}
 }

@@ -807,9 +807,11 @@ func DecodeMessage(payload []byte) (Message, error) {
 	if err := json.Unmarshal(payload, &wire); err != nil {
 		return Message{}, err
 	}
-	message.UsageMissing = wire.Usage == nil || wire.Usage.Input == nil || wire.Usage.Output == nil
+	message.UsageMissing = wire.Usage == nil
 	if wire.Usage != nil {
 		message.Usage = wire.Usage.Usage
+		message.Usage.InputIncomplete = wire.Usage.Input == nil
+		message.Usage.OutputIncomplete = wire.Usage.Output == nil
 		if wire.Usage.Input != nil {
 			message.Usage.InputTokens = *wire.Usage.Input
 		}

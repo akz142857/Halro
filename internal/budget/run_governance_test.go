@@ -38,6 +38,9 @@ func TestRunGovernanceLifecycleAttributesSettlement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := manager.MarkStarted(ctx, attempt); err != nil {
+		t.Fatal(err)
+	}
 	if err := manager.Settle(ctx, attempt, Settlement{CommittedMicrosUSD: 30, ProviderInputTokens: 10, ProviderOutputTokens: 10, Outcome: "success"}); err != nil {
 		t.Fatal(err)
 	}
@@ -149,6 +152,9 @@ func TestRunGovernanceSettlementAndCrossPeriodKeepLifetimeCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := manager.MarkStarted(ctx, attempt); err != nil {
+		t.Fatal(err)
+	}
 	if err := manager.Settle(ctx, attempt, Settlement{CommittedMicrosUSD: 60, Outcome: "success"}); err != nil {
 		t.Fatal(err)
 	}
@@ -248,6 +254,9 @@ func TestRunGovernanceRejectsUnknownPriceAndIntegerOverflow(t *testing.T) {
 	}
 	attempt, err := manager.ReserveAttemptDetailed(ctx, request, 0, 1, AttemptMetadata{})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.MarkStarted(ctx, attempt); err != nil {
 		t.Fatal(err)
 	}
 	if err := manager.Settle(ctx, attempt, Settlement{CommittedMicrosUSD: math.MaxInt64, Outcome: "provider_overage", FailurePhase: "accounting"}); err != nil {

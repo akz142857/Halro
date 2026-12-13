@@ -142,7 +142,7 @@ describe("RunGovernancePage", () => {
     expect(screen.getByLabelText("Token 构成")).toHaveTextContent("输出 Token2");
     expect(screen.getByText("1 次调用")).toBeVisible();
     expect(screen.getAllByText("可用").length).toBeGreaterThan(0);
-    expect(screen.getByText(/已归集 US\$0\.13 · 已预留 US\$0\.03/)).toBeVisible();
+    expect(screen.getByText("已归集 US$0.125 · 已预留 US$0.025")).toBeVisible();
   });
 
   it("renders complete cost evidence and creates an immutable Definition version", async () => {

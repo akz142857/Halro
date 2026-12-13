@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "../api";
 import { ErrorState, Loading, Metric, PageHeader, SegmentedTabs, StatusDot } from "../components";
 import { FirstRunChecklist } from "./FirstRunChecklist";
-import { compactNumber, money, useInstantFormatter } from "../format";
+import { compactNumber, costDetail, money, useInstantFormatter } from "../format";
 import type { Translate } from "../i18n";
 import { navigate } from "../navigation";
 import { adoptTimeContext, useAccountingTimeZone } from "../timezone";
@@ -59,7 +59,6 @@ export function DashboardPage() {
   const reportedOutputTokens = Math.max(0, today.output_tokens - estimatedOutputTokens);
   const reportedTokens = reportedInputTokens + reportedOutputTokens;
   const estimatedTokens = estimatedInputTokens + estimatedOutputTokens;
-  const estimatedCost = today.estimated_cost_micros_usd ?? 0;
   const requestSuccessRate = today.requests ? (today.requests - today.request_errors) / today.requests : 1;
   const accountingHealthy = dashboard.accounting_status === 0;
   const acceptingTraffic = dashboard.runtime?.accepting_traffic ?? accountingHealthy;
@@ -116,7 +115,7 @@ export function DashboardPage() {
             <Metric label={t("dashboard.requestSuccessRate")} value={`${(requestSuccessRate * 100).toFixed(1)}%`} detail={t("dashboard.failedRequests", { count: today.request_errors })} alert={today.request_errors > 0} />
             <Metric label={t("dashboard.requestP95")} value={today.request_latency_samples ? `${today.request_latency_p95_millis} ms` : "—"} detail={today.request_latency_samples ? t("dashboard.finalRequestLatency") : t("dashboard.noLatencySamples")} />
             <Metric label={t("dashboard.reportedTokens")} value={compactNumber(reportedTokens)} detail={estimatedTokens > 0 ? t("dashboard.estimatedTokensSeparate", { count: compactNumber(estimatedTokens) }) : t("dashboard.tokenDetail", { input: compactNumber(reportedInputTokens), output: compactNumber(reportedOutputTokens) })} />
-            <Metric label={t("dashboard.knownCost")} value={money(today.cost_micros_usd)} detail={costDetail(t, estimatedCost, today.unknown_attempts ?? 0)} alert={(today.unknown_attempts ?? 0) > 0} />
+            <Metric label={t("dashboard.knownCost")} value={money(today.cost_micros_usd)} detail={costDetail(t, today)} alert={(today.unknown_attempts ?? 0) > 0} />
           </section>
 
           <AttentionPanel items={attention} />
@@ -259,11 +258,6 @@ function AnomalyList({ items, labels, empty }: { items: UsageAnomaly[]; labels: 
 
 function StatusRow({ label, ok, value }: { label: string; ok?: boolean; value: string }) {
   return <div className="status-row"><span>{ok !== undefined && <StatusDot ok={ok} />}{label}</span><strong>{value}</strong></div>;
-}
-
-function costDetail(t: Translate, estimated: number, unknown: number) {
-  if (unknown > 0) return t("dashboard.unknownCostExcluded", { count: unknown, estimated: estimated > 0 ? money(estimated) : "" });
-  return estimated > 0 ? t("dashboard.estimatedCost", { cost: money(estimated) }) : t("dashboard.allCostKnown");
 }
 
 function buildAttention(input: { acceptingTraffic: boolean; accountingHealthy: boolean; unknownAttempts: number; budgetItems: GovernancePressureItem[]; capacityItems: GovernancePressureItem[]; pricingQuarantined: number; pricingUnknown: number; alertHealthy: boolean; walHealthy: boolean; recentAnomalies: UsageAnomaly[]; t: Translate }): AttentionItem[] {

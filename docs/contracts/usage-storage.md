@@ -41,6 +41,54 @@ duration-based asynchronous video. Earlier partitions read both columns as
 zero. Video seconds are separate from token totals. Schema 11 adds
 `estimated_input_tokens` for estimates alongside reported input or output.
 
+## Token and cost estimates
+
+A metered reservation records the prepared input and output counts and a
+price snapshot. The settled attempt records the charge at those frozen
+rates. Adding the reservation to the settled cost would count it twice.
+
+For OpenAI-compatible Chat and Responses, Gemini and Bedrock, an absent or null counter
+is missing evidence. An explicit zero is a measurement. When a total and
+one side are present and consistent, subtraction recovers the other side.
+When only a positive total is available, the gateway uses the local prompt
+estimate and output limit to split that total, preserving observed cache and
+reasoning subsets. The split is estimated. An embedding has only input,
+so its total determines the input directly. For generation, any positive
+gap between the reported total and the observed components is allocated
+once and priced as an estimate. A reported reasoning count is a lower
+bound on output. Conflicting counts make the charge an estimate.
+
+Chat limits apply per candidate. Reservation and the fallback upper bound
+multiply output by the number of candidates, counting the prompt once.
+For synchronous and batch generation, only the unreported portion of
+input is assigned to the most expensive applicable input tier. Reported
+cache reads and writes retain their own rates.
+
+Anthropic input excludes cache reads and writes. Either side can be
+missing independently. A Gemini embedding array issues one upstream
+request per item. After partial execution Halro retains a local estimate
+for the successful prefix and any ambiguous last item, stops automatic
+retry and excludes undispatched items.
+
+If no usable total is available, local estimates fill only missing counts.
+Streams use observed output to limit that estimate when available. Batch
+items use their own prepared counts. Definitively rejected work gets no
+additional estimate. Text length is a proxy for token count, so the estimate
+can differ from a provider tokenizer, especially for code and non-ASCII text.
+
+For a fully estimated attempt, `token_usage_source=gateway_estimated`
+marks both token totals as estimates. For mixed attempts, the
+`estimated_input_tokens` and `estimated_output_tokens` fields identify
+the estimated subsets. Rollups include both kinds. Their
+`estimated_cost_micros_usd` sums the full known charge of each attempt
+flagged `cost_estimated`, including attempts with uncertain pricing terms.
+That sum is already part of `cost_micros_usd`. Unknown charges are counted
+separately. The console can display one micro-USD as `$0.000001`.
+
+The [arithmetic model](../review/261213/usage-estimates.smt2) checks
+subtraction, preservation of total tokens and the gap calculation. It makes
+no assumptions about how accurately a provider reports its usage.
+
 ## The console checkpoint
 
 The aggregate the console reads is checkpointed into `metadata.db` so a restart
@@ -127,3 +175,29 @@ FROM read_parquet('data/usage/date=*/usage-*.parquet', hive_partitioning=true)
 GROUP BY 1
 ORDER BY 1;
 ```
+
+### Request recovery
+
+Each request retains its project, key, model, period and optional Run until
+its last reservation settles and the request closes. Only a started attempt
+can carry a charge. A pre-dispatch failure may release a lease at zero.
+Concurrent terminal operations on one request are serialized through
+local apply. A repeated start, settlement or close fails before append.
+
+On startup, recovery settles interrupted attempts and then closes ordinary
+requests without pending leases, including a request interrupted between
+settlement and finalization. Asynchronous jobs retained for polling keep
+their leases. A started legacy attempt without a price snapshot falls back
+to the reserved amount as an estimate. A recorded settlement is never
+repriced during this process.
+
+Ledger state snapshot version 3 stores these request identities and pending
+counts. The first startup with an older snapshot rebuilds state from the
+authenticated Ledger. The WAL format is unchanged. This does not repair
+arbitrary malformed records or reconcile historical estimates against
+external provider invoices.
+
+[Settlement model](../review/261213/settlement.smt2) checks the local
+transition rules and arithmetic bounds with one writer, fresh attempt IDs,
+a valid initial prefix and ordered local apply. It does not model physical
+storage faults, adapter behavior or upstream invoices.

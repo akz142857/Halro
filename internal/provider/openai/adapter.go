@@ -961,8 +961,9 @@ func (a *Adapter) ChatStream(
 			}
 		}
 		if chunk.Usage != nil {
-			copyUsage := *chunk.Usage
-			usage = &copyUsage
+			// Some compatible streams put prompt and completion counters in
+			// separate frames. An empty trailer cannot erase earlier evidence.
+			usage = openaiwire.MergeChatUsage(usage, chunk.Usage)
 		}
 		if len(chunk.Choices) != 0 || chunk.Usage != nil {
 			receivedGeneration = true

@@ -601,12 +601,14 @@ func DecodeUsage(usage anthropicapi.Usage) semantic.Usage {
 			}
 		}
 	}
+	output := max(usage.OutputTokens, usage.ReasoningTokens())
 	return semantic.Usage{
-		InputTokens: prompt, CachedInputTokens: usage.CacheReadInputTokens,
+		Inconsistent: !usage.OutputIncomplete && output != usage.OutputTokens,
+		InputTokens:  prompt, CachedInputTokens: usage.CacheReadInputTokens,
 		CacheWriteInputTokens: usage.CacheCreationInputTokens, CacheWriteLongInputTokens: long,
 		CacheWriteTTLPair: ttlPair, InputIncomplete: usage.InputIncomplete, OutputIncomplete: usage.OutputIncomplete,
-		OutputTokens: usage.OutputTokens, ReasoningTokens: usage.ReasoningTokens(),
-		TotalTokens: prompt + usage.OutputTokens, Source: semantic.UsageProviderReported,
+		OutputTokens: output, ReasoningTokens: usage.ReasoningTokens(),
+		TotalTokens: prompt + output, Source: semantic.UsageProviderReported,
 	}
 }
 

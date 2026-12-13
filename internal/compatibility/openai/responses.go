@@ -390,6 +390,7 @@ func renderResponseUsage(usage *semantic.Usage) *openaiapi.ResponseUsage {
 		}
 	}
 	return &openaiapi.ResponseUsage{
+		InputIncomplete: usage.InputIncomplete, OutputIncomplete: usage.OutputIncomplete,
 		InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens, TotalTokens: usage.TotalTokens,
 		InputTokensDetails: inputDetails, OutputTokensDetails: openaiapi.ResponseTokenDetails{ReasoningTokens: usage.ReasoningTokens},
 	}

@@ -13,8 +13,8 @@ const (
 	hotReservationBytes = 3072
 	// A lease kept after its reservation settled (pin_commit_failed).
 	hotLeaseBytes = 2048
-	// An in-flight request attributed to a Run.
-	hotAttributionBytes = 256
+	// An in-flight request and its optional Run attribution.
+	hotAttributionBytes = 352
 	// A Work Unit with its cost totals and its Run list.
 	hotWorkUnitBytes = 448
 	// A Run.
@@ -33,8 +33,7 @@ const (
 )
 
 // HotStateBytes estimates the heap the state holds. openRequests is how many
-// requests the caller has admitted and not yet finalized: a request adds
-// nothing to the state until it reserves, so each one is priced as a
+// requests the caller has admitted and not yet finalized: each one is priced as a
 // reservation from admission, and a burst admitted before any of it reserves
 // is counted as it arrives.
 func (s *State) HotStateBytes(openRequests int) int64 {
@@ -45,7 +44,7 @@ func (s *State) HotStateBytes(openRequests int) int64 {
 	return hotDigestWindowBytes +
 		int64(inFlight)*hotReservationBytes +
 		int64(leases)*hotLeaseBytes +
-		int64(len(s.requestRuns))*hotAttributionBytes +
+		int64(max(openRequests, len(s.requestRuns)))*hotAttributionBytes +
 		int64(len(s.workUnits))*hotWorkUnitBytes +
 		int64(len(s.runs))*hotRunBytes +
 		int64(len(s.governanceIdempotency))*hotIdempotencyBytes +

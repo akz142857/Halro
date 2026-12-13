@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/akz142857/Halro/internal/compatibility"
+	openaiwire "github.com/akz142857/Halro/internal/compatibility/openai"
 	"github.com/akz142857/Halro/internal/domain"
 	"github.com/akz142857/Halro/internal/openaiapi"
 	"github.com/akz142857/Halro/internal/provider"
@@ -75,9 +76,9 @@ type candidate struct {
 }
 
 type usageMetadata struct {
-	PromptTokenCount     int64 `json:"promptTokenCount"`
-	CandidatesTokenCount int64 `json:"candidatesTokenCount"`
-	TotalTokenCount      int64 `json:"totalTokenCount"`
+	PromptTokenCount     *int64 `json:"promptTokenCount"`
+	CandidatesTokenCount *int64 `json:"candidatesTokenCount"`
+	TotalTokenCount      *int64 `json:"totalTokenCount"`
 	// promptTokenCount already counts cachedContentTokenCount, so the cached
 	// figure is a subset. thoughtsTokenCount is not counted in
 	// candidatesTokenCount and is billed at the output rate, so it has to be
@@ -383,8 +384,8 @@ func (a *Adapter) ChatStream(ctx context.Context, call provider.ChatCall, emit f
 		if chunkUsage != nil {
 			// Usage can accompany a content chunk before the final candidate.
 			// A later terminal chunk without usage cannot finalize that count.
-			chunkUsage.OutputIncomplete = len(finished) < expectedCandidates
-			usage = chunkUsage
+			usage = openaiwire.MergeChatUsage(usage, chunkUsage)
+			usage.OutputIncomplete = usage.OutputIncomplete || len(finished) < expectedCandidates
 		}
 		if len(semanticEvent.Outputs) == 0 {
 			continue
@@ -414,18 +415,42 @@ func (a *Adapter) Embed(ctx context.Context, call provider.EmbeddingCall) (opena
 			OutputDimensionality *int64  `json:"outputDimensionality,omitempty"`
 		}{Content: content{Parts: []part{{Text: input}}}, OutputDimensionality: call.Request.Dimensions}
 		var response embeddingResponse
-		if err := a.postJSON(ctx, call.ProviderModel, "embedContent", call.RequestID, body, &response); err != nil {
-			return openaiapi.EmbeddingResponse{}, err
+		err := a.postJSON(ctx, call.ProviderModel, "embedContent", call.RequestID, body, &response)
+		if err == nil && len(response.Embedding.Values) == 0 {
+			err = malformed("Gemini embedding response is empty", nil)
 		}
-		if len(response.Embedding.Values) == 0 {
-			return openaiapi.EmbeddingResponse{}, malformed("Gemini embedding response is empty", nil)
+		if err != nil {
+			// Never estimate the undispatched suffix. Retrying an array
+			// after partial execution would repeat earlier successful calls.
+			served := index
+			var classified *provider.Error
+			if !errors.As(err, &classified) {
+				classified = malformed("Gemini embedding interrupted", err)
+			}
+			if classified.Ambiguous {
+				served++
+			}
+			if served == 0 {
+				return openaiapi.EmbeddingResponse{}, err
+			}
+			partial := *classified
+			partial.Ambiguous, partial.Retryable = true, false
+			request := call.Request
+			if served < len(inputs) {
+				request.Input, _ = json.Marshal(inputs[:served])
+			}
+			return openaiapi.EmbeddingResponse{Usage: estimatedUsage(request)}, &partial
 		}
 		encoded, _ := json.Marshal(response.Embedding.Values)
 		result.Data = append(result.Data, openaiapi.EmbeddingData{Object: "embedding", Embedding: encoded, Index: index})
 	}
-	inputTokens := call.Request.EstimatedInputTokens()
-	result.Usage = &openaiapi.Usage{PromptTokens: inputTokens, TotalTokens: inputTokens}
+	result.Usage = estimatedUsage(call.Request)
 	return result, nil
+}
+
+func estimatedUsage(request openaiapi.EmbeddingRequest) *openaiapi.Usage {
+	input := request.EstimatedInputTokens()
+	return &openaiapi.Usage{PromptTokens: input, TotalTokens: input, LocallyEstimated: true}
 }
 
 func translateChat(request openaiapi.ChatCompletionRequest) (generateRequest, error) {
@@ -634,18 +659,16 @@ func embeddingInputs(raw json.RawMessage) ([]string, error) {
 }
 
 func openAIUsage(source usageMetadata) *openaiapi.Usage {
-	if source.PromptTokenCount == 0 && source.CandidatesTokenCount == 0 && source.TotalTokenCount == 0 {
+	if source.PromptTokenCount == nil && source.CandidatesTokenCount == nil && source.TotalTokenCount == nil && source.ThoughtsTokenCount == 0 && source.CachedContentTokenCount == 0 {
 		return nil
 	}
-	// Thinking tokens sit outside candidatesTokenCount but bill at the output
-	// rate, so folding them in is what makes the completion figure chargeable.
-	completion := source.CandidatesTokenCount + source.ThoughtsTokenCount
-	total := max(source.TotalTokenCount, source.PromptTokenCount+completion)
-	usage := &openaiapi.Usage{
-		PromptTokens:     source.PromptTokenCount,
-		CompletionTokens: completion,
-		TotalTokens:      total,
+	// Candidates exclude thoughts. Only add them when candidates were
+	// actually measured. A completion derived by subtraction includes both.
+	output := source.CandidatesTokenCount
+	if output != nil {
+		output = new(*output + source.ThoughtsTokenCount)
 	}
+	usage := openaiapi.NewUsage(source.PromptTokenCount, output, source.TotalTokenCount)
 	usage.SetCachedPromptTokens(source.CachedContentTokenCount)
 	usage.SetReasoningTokens(source.ThoughtsTokenCount)
 	return usage

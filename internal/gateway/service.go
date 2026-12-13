@@ -221,6 +221,7 @@ type ServiceOptions struct {
 }
 
 type requestRun struct {
+	unfinished                  *activeAttempt
 	service                     *Service
 	principal                   auth.AuthResult
 	policyLease                 *limiter.Lease
@@ -547,6 +548,17 @@ func (s *Service) resolveRunAttribution(ctx context.Context, principal auth.Auth
 }
 
 func (run *requestRun) close() {
+	// If the adapter unwinds before returning, close the started attempt
+	// on its frozen bounds and release concurrency. The panic still propagates.
+	if a := run.unfinished; a != nil {
+		failure := &provider.Error{Class: provider.ErrorUnknown, Ambiguous: true, Message: "provider attempt interrupted"}
+		lease := a.accounting
+		estimate := settlementForResult(semantic.GenerateResult{}, failure, lease.PreparedInputTokens, lease.PreparedOutputTokens, a.pricingTarget, lease.ReservationMicrosUSD)
+		if err := a.finish(failure, estimate); err == nil {
+			_ = run.finalize("provider_error")
+		}
+	}
+
 	// A request that was accepted into the ledger but never finalized stays
 	// "in flight" forever: the usage aggregate keeps its entry, the entry is
 	// checkpointed into bbolt, and halro_active_requests never comes back
@@ -766,6 +778,7 @@ func (s *Service) startAttempt(
 	}
 	var attempt budget.Attempt
 	if snapshot == nil {
+		metadata.PreparedInputTokens, metadata.PreparedOutputTokens = inputTokens, outputTokens
 		attempt, err = s.accounting.ReserveAttemptDetailed(ctx, run.requestLease, run.principal.Project.DailyBudgetMicrosUSD, reservation, metadata)
 	} else {
 		attempt, err = s.accounting.ReserveLeaseDetailed(ctx, run.requestLease, run.principal.Project.DailyBudgetMicrosUSD, budget.LeaseSpec{
@@ -844,10 +857,14 @@ func (s *Service) startAttempt(
 		run.fallbackCount = targetIndex
 	}
 	run.lastTarget = pricedTarget
-	return &activeAttempt{
+	active := &activeAttempt{
 		service: s, run: run, accounting: attempt, gate: gateLease, firstDispatch: firstDispatch,
 		concurrency: providerLease, startedAt: s.now(), pricingTarget: pricedTarget,
-	}, nil
+	}
+	if attempt.ProviderResourceID == "" {
+		run.unfinished = active
+	}
+	return active, nil
 }
 
 func accountingTermsFromSnapshot(price domain.DeploymentPriceVersion, snapshot domain.PriceSnapshot, target provider.Target, inputTokens, outputTokens int64) (int64, ledger.LeaseMode, *domain.PriceSnapshot, provider.Target, error) {
@@ -909,6 +926,7 @@ func (s *Service) prepareAccountingLease(ctx context.Context, target provider.Ta
 }
 
 func (attempt *activeAttempt) prepareSettlement(providerErr error, settlement budget.Settlement) budget.Settlement {
+	attempt.run.unfinished = nil
 	attempt.logProviderFailure(providerErr)
 	// The upstream's own answer, kept for the capture store and nowhere else.
 	// The log deliberately refuses it — a provider body is the one place a
@@ -1041,6 +1059,7 @@ func providerFailureReason(classified *provider.Error) string {
 // Every caller of startAttempt needs this on its local-failure paths. Writing it
 // out five times is how three of them came to be missing it.
 func (attempt *activeAttempt) abort(outcome string) error {
+	attempt.run.unfinished = nil
 	attempt.concurrency.Release()
 	attempt.gate.Abandon()
 	// phasePreProvider, because that is what abort is for: the attempt exists
@@ -1494,7 +1513,7 @@ func (s *Service) executeGenerate(
 	if err != nil {
 		return semantic.GenerateResult{}, gatewayError("token_limit_exceeded", "requested token count is too large", 400, err)
 	}
-	targets = filterTokenCapabilities(targets, inputTokens, outputTokens)
+	targets = filterTokenCapabilities(targets, inputTokens, outputTokens/candidateCount(canonical))
 	if len(targets) == 0 {
 		return semantic.GenerateResult{}, gatewayError("token_limit_exceeded", "request exceeds the model deployment token limits", 400, nil)
 	}
@@ -2738,7 +2757,7 @@ func (s *Service) generateStream(
 	if err != nil {
 		return gatewayError("token_limit_exceeded", "requested token count is too large", 400, err)
 	}
-	targets = filterTokenCapabilities(targets, inputTokens, outputTokens)
+	targets = filterTokenCapabilities(targets, inputTokens, outputTokens/candidateCount(canonical))
 	if len(targets) == 0 {
 		return gatewayError("token_limit_exceeded", "request exceeds the model deployment token limits", 400, nil)
 	}
@@ -3678,34 +3697,36 @@ func settlementForResult(
 		if !ambiguousProviderFailure(providerErr) {
 			return result
 		}
-		if validSemanticUsage(response.Usage) {
-			result.ProviderInputTokens = response.Usage.InputTokens
-			result.ProviderOutputTokens = response.Usage.OutputTokens
-			recordUsageTiers(&result, *response.Usage, target)
-			setSettlementCost(&result, target, reservationMicrosUSD, prepared)
-			return result
-		}
-		result.ProviderInputTokens = estimatedInputTokens
-		result.ProviderOutputTokens = estimatedOutputTokens
-		result.PreparedOutputTokens = estimatedOutputTokens
-		result.TokenEstimated = true
-		result.CostEstimated = true
-		setSettlementCost(&result, target, reservationMicrosUSD, prepared)
-		return result
 	}
-	if !validSemanticUsage(response.Usage) {
+	if validSemanticUsage(response.Usage) {
+		recordGenerationUsage(&result, *response.Usage, target, prepared)
+	} else {
 		result.ProviderInputTokens = estimatedInputTokens
 		result.ProviderOutputTokens = estimatedOutputTokens
 		result.PreparedOutputTokens = estimatedOutputTokens
-		result.TokenEstimated = true
-		result.CostEstimated = true
-	} else {
-		result.ProviderInputTokens = response.Usage.InputTokens
-		result.ProviderOutputTokens = response.Usage.OutputTokens
-		recordUsageTiers(&result, *response.Usage, target)
+		result.TokenEstimated, result.CostEstimated = true, true
 	}
 	setSettlementCost(&result, target, reservationMicrosUSD, prepared)
 	return result
+}
+
+// usageEstimate returns only the missing part. A reported total constrains
+// the split even when neither side was named. Preserve any reported subsets
+// and use the local prompt estimate, bounded by the possible output, to
+// divide the remainder. Never add a local estimate on top of that total.
+func usageEstimate(u semantic.Usage, bound domain.BilledTokens) (input, output int64) {
+	if u.TotalTokens > u.InputTokens+u.OutputTokens {
+		remaining := u.TotalTokens - u.InputTokens - u.OutputTokens
+		output = min(remaining, max(0, bound.Output-u.OutputTokens), max(0, u.TotalTokens-u.OutputTokens-bound.Input))
+		return remaining - output, output
+	}
+	if u.InputIncomplete {
+		input = max(0, bound.Input-u.InputTokens)
+	}
+	if u.OutputIncomplete {
+		output = max(0, bound.Output-u.OutputTokens)
+	}
+	return input, output
 }
 
 // nativeAnthropicUsage translates a Messages usage block into the semantic
@@ -3722,14 +3743,22 @@ func nativeAnthropicUsage(usage anthropicapi.Usage) semantic.Usage {
 	return anthropicwire.DecodeUsage(usage)
 }
 
-// recordUsageTiers keeps token evidence independent of the confidence in the
-// rate or lifetime mix used to price those tokens.
-func recordUsageTiers(result *budget.Settlement, usage semantic.Usage, target provider.Target) {
+// Keep token evidence independent of the confidence in the rate or lifetime mix.
+func recordGenerationUsage(result *budget.Settlement, usage semantic.Usage, target provider.Target, bound domain.BilledTokens) {
+	input, output := usageEstimate(usage, bound)
+	result.ProviderInputTokens = usage.InputTokens + input
+	result.ProviderOutputTokens = usage.OutputTokens + output
+	if usage.InputIncomplete && usage.OutputIncomplete && usage.InputTokens == 0 && usage.OutputTokens == 0 {
+		result.TokenEstimated = true
+		result.PreparedOutputTokens = result.ProviderOutputTokens
+	} else {
+		result.EstimatedInputTokens, result.EstimatedOutputTokens = input, output
+	}
 	result.ProviderCachedInputTokens = usage.CachedInputTokens
 	result.ProviderCacheWriteInputTokens = usage.CacheWriteInputTokens
 	result.ProviderCacheWriteLongInputTokens = usage.CacheWriteLongInputTokens
 	result.ProviderReasoningTokens = usage.ReasoningTokens
-	result.CostEstimated = target.PriceTier().CacheWriteCostEstimated(domain.BilledTokens{
+	result.CostEstimated = usage.Inconsistent || input > 0 || output > 0 || usage.InputIncomplete || usage.OutputIncomplete || target.PriceTier().CacheWriteCostEstimated(domain.BilledTokens{
 		CacheWrite: usage.CacheWriteInputTokens, CacheWriteLong: usage.CacheWriteLongInputTokens,
 	}, usage.CacheWriteTTLPair != "")
 }
@@ -3749,8 +3778,16 @@ func setSettlementCost(result *budget.Settlement, target provider.Target, reserv
 		CacheWriteLong: result.ProviderCacheWriteLongInputTokens,
 		Output:         result.ProviderOutputTokens,
 	}
-	if result.TokenEstimated && !target.OrdinaryInputEstimate {
-		tokens = tier.ConservativeTokens(tokens.Input, tokens.Output)
+	if !target.OrdinaryInputEstimate {
+		if result.TokenEstimated {
+			tokens = tier.ConservativeTokens(tokens.Input, tokens.Output)
+		} else if result.EstimatedInputTokens > 0 {
+			// Only the missing span is uncertain. Keep all observed tiers.
+			extra := tier.ConservativeTokens(result.EstimatedInputTokens, 0)
+			tokens.CachedInput += extra.CachedInput
+			tokens.CacheWrite += extra.CacheWrite
+			tokens.CacheWriteLong += extra.CacheWriteLong
+		}
 	}
 	cost, err := tier.Calculate(tokens)
 	if err != nil {
@@ -3834,20 +3871,19 @@ func embeddingSettlement(
 		if !ambiguousProviderFailure(providerErr) {
 			return result
 		}
-		if validSemanticUsage(response.Usage) {
-			result.ProviderInputTokens = response.Usage.InputTokens
-			setSettlementCost(&result, target, reservationMicrosUSD, prepared)
-			return result
+	}
+	// Embeddings have no output side. A total alone describes the whole input.
+	if u := response.Usage; u != nil && u.Source == semantic.UsageLocallyEstimated && u.Validate() == nil && u.InputTokens > 0 && u.InputTokens <= maxAccountableTokens {
+		result.ProviderInputTokens = u.InputTokens
+		result.TokenEstimated, result.CostEstimated = true, true
+	} else if validSemanticUsage(u) && (!u.InputIncomplete || u.TotalTokens > 0) {
+		result.ProviderInputTokens = u.InputTokens
+		if u.InputIncomplete {
+			result.ProviderInputTokens = u.TotalTokens
 		}
-		result.ProviderInputTokens = estimatedInputTokens
-		result.TokenEstimated = true
-		result.CostEstimated = true
-	} else if !validSemanticUsage(response.Usage) {
-		result.ProviderInputTokens = estimatedInputTokens
-		result.TokenEstimated = true
-		result.CostEstimated = true
 	} else {
-		result.ProviderInputTokens = response.Usage.InputTokens
+		result.ProviderInputTokens = estimatedInputTokens
+		result.TokenEstimated, result.CostEstimated = true, true
 	}
 	setSettlementCost(&result, target, reservationMicrosUSD, prepared)
 	return result
@@ -3869,21 +3905,11 @@ func streamSettlement(
 		result.Outcome = "provider_error"
 	}
 	if validSemanticUsage(usage) {
-		result.ProviderInputTokens = usage.InputTokens
-		result.ProviderOutputTokens = usage.OutputTokens
-		recordUsageTiers(&result, *usage, target)
-		if usage.InputIncomplete {
-			// The cache counters are reported subsets. Estimate only the remaining ordinary input.
-			result.EstimatedInputTokens = max(0, estimatedInputTokens-usage.InputTokens)
-			result.ProviderInputTokens += result.EstimatedInputTokens
-			result.CostEstimated = true
+		bound := prepared
+		if providerErr == nil || emitted || deliveredOutputTokens > 0 {
+			bound.Output = min(estimatedOutputTokens, max(1, deliveredOutputTokens))
 		}
-		if usage.OutputIncomplete {
-			output := max(usage.OutputTokens, min(estimatedOutputTokens, deliveredOutputTokens))
-			result.EstimatedOutputTokens = output - usage.OutputTokens
-			result.ProviderOutputTokens = output
-			result.CostEstimated = true
-		}
+		recordGenerationUsage(&result, *usage, target, bound)
 	} else if providerErr == nil || emitted {
 		estimate := cappedOutputEstimate(estimatedOutputTokens, max(1, deliveredOutputTokens))
 		result.ProviderInputTokens = estimatedInputTokens
@@ -3962,6 +3988,9 @@ func validSemanticUsage(usage *semantic.Usage) bool {
 	if usage == nil || usage.Source != semantic.UsageProviderReported || usage.Validate() != nil {
 		return false
 	}
+	if usage.InputIncomplete && usage.OutputIncomplete && usage.TotalTokens == 0 {
+		return false
+	}
 	if usage.InputTokens > maxAccountableTokens ||
 		usage.OutputTokens > maxAccountableTokens ||
 		usage.TotalTokens > maxAccountableTokens {
@@ -3994,7 +4023,20 @@ func requestedOutputTokens(request semantic.GenerateRequest, projectLimit int64)
 			requested = projectLimit
 		}
 	}
-	return requested, nil
+	// Context and output limits are per candidate. Spend, TPM and the
+	// fallback estimate cover all generated candidates.
+	count := candidateCount(request)
+	if requested <= 0 || count <= 0 || requested > maxAccountableTokens/count {
+		return 0, gatewayError("token_limit_exceeded", "requested token count is too large", 400, nil)
+	}
+	return requested * count, nil
+}
+
+func candidateCount(r semantic.GenerateRequest) int64 {
+	if r.Candidates == nil {
+		return 1
+	}
+	return int64(*r.Candidates)
 }
 
 func estimateOutputFromBytes(bytes int64) int64 {

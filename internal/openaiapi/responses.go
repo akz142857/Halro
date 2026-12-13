@@ -304,6 +304,8 @@ func (content ResponseOutputContent) MarshalJSON() ([]byte, error) {
 }
 
 type ResponseUsage struct {
+	InputIncomplete     bool                 `json:"-"`
+	OutputIncomplete    bool                 `json:"-"`
 	InputTokens         int64                `json:"input_tokens"`
 	InputTokensDetails  ResponseTokenDetails `json:"input_tokens_details"`
 	OutputTokens        int64                `json:"output_tokens"`

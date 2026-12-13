@@ -75,8 +75,8 @@ func TestBatchBillingHoldsBudgetUntilTerminalUsageAndSettlesOnce(t *testing.T) {
 	ctx := context.Background()
 	adapter := &billedBatchAdapter{batchResultsAdapter: batchResultsAdapter{
 		inferenceResourcesAdapter: inferenceResourcesAdapter{providerType: string(domain.ProviderAnthropic)},
-		results: []byte("{\"custom_id\":\"b\",\"error\":{\"code\":\"expired\"}}\n" +
-			"{\"custom_id\":\"a\",\"response\":{\"status_code\":200,\"body\":{\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}}}\n"),
+		results: []byte("{\"custom_id\":\"b\",\"error\":{\"code\":\"expired\"},\"response\":{\"status_code\":400,\"body\":{\"usage\":{\"prompt_tokens\":0}}}}\n" +
+			"{\"custom_id\":\"a\",\"response\":{\"status_code\":200,\"body\":{\"usage\":{\"input_tokens\":null,\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}}}\n"),
 	}}
 	f := newInferenceResourcesServiceFixture(t, domain.ProfileAnthropicMessages, adapter, inferenceResourcesTargetFor("resources", adapter), nil)
 	defer f.close()
@@ -495,7 +495,7 @@ func TestBatchSettlementRetainsReportedUsageWhenAResultIsMissing(t *testing.T) {
 	ctx := context.Background()
 	adapter := &billedBatchAdapter{batchResultsAdapter: batchResultsAdapter{
 		inferenceResourcesAdapter: inferenceResourcesAdapter{providerType: string(domain.ProviderAnthropic)},
-		results:                   []byte("{\"custom_id\":\"reported\",\"response\":{\"status_code\":200,\"body\":{\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}}}\n"),
+		results:                   []byte("{\"custom_id\":\"reported\",\"response\":{\"status_code\":200,\"body\":{\"usage\":{\"prompt_tokens\":4,\"total_tokens\":6}}}}\n"),
 	}}
 	f := newInferenceResourcesServiceFixture(t, domain.ProfileAnthropicMessages, adapter, inferenceResourcesTargetFor("resources", adapter), nil)
 	defer f.close()

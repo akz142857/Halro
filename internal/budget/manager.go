@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"math"
 	"slices"
 	"sync"
@@ -79,6 +80,8 @@ type Request struct {
 }
 
 type AttemptMetadata struct {
+	// Legacy reservations have no price snapshot but still know the prepared bounds.
+	PreparedInputTokens, PreparedOutputTokens int64
 	domain.CacheWriteRateEvidence
 	ProviderResourceID string
 	FixedFeeExempt     bool
@@ -162,6 +165,9 @@ func (i GovernanceIntent) validate() error {
 
 type Manager struct {
 	resourceSettlementMu sync.Mutex
+	transitionSeed       maphash.Seed
+	requestLocks         [1024]sync.Mutex
+	reservationLocks     [1024]sync.Mutex
 	projectLocks         sync.Map
 	applyMu              sync.Mutex
 	applyWaiters         map[uint64]chan struct{}
@@ -239,11 +245,12 @@ func NewWithOptions(
 		options.Now = time.Now
 	}
 	manager := &Manager{
-		log:          log,
-		state:        state,
-		periods:      periods,
-		now:          options.Now,
-		applyWaiters: make(map[uint64]chan struct{}),
+		transitionSeed: maphash.MakeSeed(),
+		log:            log,
+		state:          state,
+		periods:        periods,
+		now:            options.Now,
+		applyWaiters:   make(map[uint64]chan struct{}),
 
 		hotStateLimit: options.MaxHotStateBytes,
 	}
@@ -644,6 +651,10 @@ type projectAdmission struct {
 	// pending is spend admitted but not yet visible in the Ledger's own balance,
 	// keyed by period so a request near midnight counts against its own day.
 	pending map[ledger.BalanceKey]int64
+	// Settlement arithmetic is independent of reservation admission.
+	settlementMu sync.Mutex
+	settling     map[ledger.BalanceKey]ledger.Balance
+	runSettling  map[string]int64
 	// runPending is the lifetime Run counterpart to pending. runAdmissions
 	// keeps a close operation behind reservations that won the decision first;
 	// closingRuns makes a close that won first reject later reservations while
@@ -678,12 +689,16 @@ func (m *Manager) beginRunClose(projectID, runID string) func() {
 	}
 }
 
-func (m *Manager) lockProject(projectID string) (*projectAdmission, func()) {
+func (m *Manager) projectAdmission(projectID string) *projectAdmission {
 	value, loaded := m.projectLocks.Load(projectID)
 	if !loaded {
 		value, _ = m.projectLocks.LoadOrStore(projectID, newProjectAdmission())
 	}
-	admission := value.(*projectAdmission)
+	return value.(*projectAdmission)
+}
+
+func (m *Manager) lockProject(projectID string) (*projectAdmission, func()) {
+	admission := m.projectAdmission(projectID)
 	waitStarted := time.Now()
 	admission.mu.Lock()
 	held := time.Now()
@@ -938,7 +953,7 @@ func (m *Manager) ReserveAttemptDetailed(
 	reservationMicrosUSD int64,
 	metadata AttemptMetadata,
 ) (Attempt, error) {
-	return m.reserveAttemptDetailed(ctx, request, dailyBudgetMicrosUSD, LeaseSpec{ReservationMicrosUSD: reservationMicrosUSD}, metadata)
+	return m.reserveAttemptDetailed(ctx, request, dailyBudgetMicrosUSD, LeaseSpec{ReservationMicrosUSD: reservationMicrosUSD, PreparedInputTokens: metadata.PreparedInputTokens, PreparedOutputTokens: metadata.PreparedOutputTokens}, metadata)
 }
 
 func (m *Manager) ReserveLeaseDetailed(ctx context.Context, request Request, dailyBudgetMicrosUSD int64, spec LeaseSpec, metadata AttemptMetadata) (Attempt, error) {
@@ -1281,7 +1296,7 @@ func (m *Manager) settlementEvent(eventID string, attempt Attempt, settlement Se
 		ProviderCacheWriteLongInputTokens: settlement.ProviderCacheWriteLongInputTokens,
 		ProviderReasoningTokens:           settlement.ProviderReasoningTokens,
 		PreparedOutputTokens:              settlement.PreparedOutputTokens,
-		CostEstimated:                     settlement.CostEstimated && attempt.LeaseMode != ledger.LeaseModeFree && attempt.LeaseMode != ledger.LeaseModeUnknownAllowed,
+		CostEstimated:                     (settlement.CostEstimated || settlement.TokenEstimated || settlement.EstimatedInputTokens > 0 || settlement.EstimatedOutputTokens > 0) && attempt.LeaseMode != ledger.LeaseModeFree && attempt.LeaseMode != ledger.LeaseModeUnknownAllowed,
 		TokenEstimated:                    settlement.TokenEstimated,
 		TokenUsageSource:                  tokenSource,
 		Outcome:                           settlement.Outcome,
@@ -1356,6 +1371,11 @@ func (m *Manager) RecoverPendingLeasesWithResources(ctx context.Context, decisio
 				settlement.VideoSeconds, settlement.ProviderOutputTokens = event.PreparedOutputTokens, 0
 				settlement.TokenEstimated = false
 			}
+			if event.LeaseMode == "" && event.PriceSnapshot == nil {
+				// A legacy started reservation has no frozen formula. Its
+				// reserved amount is the only surviving cost estimate.
+				settlement.CommittedMicrosUSD = attempt.ReservationMicrosUSD
+			}
 			if event.PriceSnapshot != nil && event.PriceSnapshot.CostValueStatus == domain.CostValueKnown {
 				// Embeddings and resource operations use ordinary input.
 				// Ambiguous prompt usage uses the frozen conservative split.
@@ -1390,6 +1410,18 @@ func (m *Manager) RecoverPendingLeasesWithResources(ctx context.Context, decisio
 			m.recovery.ReleasedNotStarted++
 		}
 		m.recoveryMu.Unlock()
+	}
+	// A crash can also fall before the first reservation or between
+	// settlement and finalization. Neither leaves a lease to recover.
+	for _, e := range m.state.UnfinishedRequests() {
+		request := Request{RequestID: e.RequestID, ProjectID: e.ProjectID, KeyID: e.KeyID, RequestedModel: e.RequestedModel, WorkUnitID: e.WorkUnitID, RunID: e.RunID, Period: PeriodFromEvent(e)}
+		outcome := e.Outcome
+		if outcome == "" {
+			outcome = "recovered_interrupted"
+		}
+		if err := m.Finalize(ctx, request, outcome); err != nil {
+			return fmt.Errorf("recover request %q: %w", e.RequestID, err)
+		}
 	}
 	return nil
 }
@@ -1467,9 +1499,6 @@ func (m *Manager) FinalizeRequest(ctx context.Context, attempt Attempt, outcome 
 }
 
 func (m *Manager) Finalize(ctx context.Context, request Request, outcome string) error {
-	// Released whether or not the event is written: a Ledger that cannot take
-	// it is unavailable, and refuses new work on that ground already.
-	defer m.openRequests.release(request.RequestID)
 	finalized, err := m.finalizationEvent(request, outcome)
 	if err != nil {
 		return err
@@ -1519,6 +1548,16 @@ func (m *Manager) SettleAndFinalize(ctx context.Context, attempt Attempt, settle
 	if err := m.applyFailure(); err != nil {
 		return err
 	}
+	unlock := m.lockTransition(settled)
+	defer unlock()
+	if err := m.state.CheckTransition(settled, true); err != nil {
+		return err
+	}
+	release, err := m.holdSettlement(settled)
+	if err != nil {
+		return err
+	}
+	defer release()
 	first, last, err := m.log.AppendSettlementAndFinalization(ctx, settled, final)
 	if err != nil {
 		return err
@@ -1529,7 +1568,6 @@ func (m *Manager) SettleAndFinalize(ctx context.Context, attempt Attempt, settle
 	if _, err := m.applyDurable(final, last); err != nil {
 		return err
 	}
-	m.openRequests.release(attempt.RequestID)
 	return nil
 }
 
@@ -1560,6 +1598,20 @@ func (m *Manager) appendApplyRecord(ctx context.Context, event ledger.Event) (le
 	return record, nil
 }
 
+// Serialize only conflicting transitions through local durability. Never
+// hold these locks while waiting for a replica or an upstream response.
+func (m *Manager) lockTransition(e ledger.Event) func() {
+	req := &m.requestLocks[maphash.String(m.transitionSeed, e.RequestID)%uint64(len(m.requestLocks))]
+	req.Lock()
+	if e.Kind == ledger.EventReservationCreated {
+		// Caller-supplied attempt IDs must also be unique across requests.
+		att := &m.reservationLocks[maphash.String(m.transitionSeed, e.AttemptID)%uint64(len(m.reservationLocks))]
+		att.Lock()
+		return func() { att.Unlock(); req.Unlock() }
+	}
+	return req.Unlock
+}
+
 func (m *Manager) appendApplyLocal(ctx context.Context, event ledger.Event) (ledger.Record, ledger.AppendReceipt, error) {
 	// A failed apply is terminal: the state machine advances in sequence order
 	// and can never get past the event it choked on. Appending anyway would
@@ -1568,6 +1620,20 @@ func (m *Manager) appendApplyLocal(ctx context.Context, event ledger.Event) (led
 	// unappliable records behind it every time. Refuse before the write.
 	if err := m.applyFailure(); err != nil {
 		return ledger.Record{}, ledger.AppendReceipt{}, err
+	}
+	if event.Kind <= ledger.EventRequestFinalized {
+		unlock := m.lockTransition(event)
+		defer unlock()
+		if err := m.state.CheckTransition(event, false); err != nil {
+			return ledger.Record{}, ledger.AppendReceipt{}, err
+		}
+	}
+	if event.Kind == ledger.EventAttemptSettled {
+		release, err := m.holdSettlement(event)
+		if err != nil {
+			return ledger.Record{}, ledger.AppendReceipt{}, err
+		}
+		defer release()
 	}
 	receipt, err := m.log.AppendWithReceipt(ctx, event)
 	if err != nil {
@@ -1629,7 +1695,7 @@ func (m *Manager) applyDurable(event ledger.Event, wm ledger.Watermark) (ledger.
 		close(next)
 	}
 	m.applyMu.Unlock()
-	if event.CompleteResourceRequest {
+	if event.CompleteResourceRequest || event.Kind == ledger.EventRequestFinalized {
 		m.openRequests.release(event.RequestID)
 	}
 	return record, nil

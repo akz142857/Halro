@@ -1997,7 +1997,14 @@ func TestAbortReleasesEverythingTheAttemptTook(t *testing.T) {
 	if abortErr := attempt.abort("unsupported_feature"); abortErr != nil {
 		t.Fatalf("abort could not settle the attempt: %v", abortErr)
 	}
-	replacement, err := f.service.startAttempt(ctx, run, target, provider.OperationChat, 10, 5, 0, 0, 3)
+	// abort finalized the first request. Exercise the same provider slot
+	// from a new request, as a real caller must.
+	next, err := f.service.beginRequestRun(ctx, principal, "chat", targets, 15, 10, 5, nil, admitFullRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.close()
+	replacement, err := f.service.startAttempt(ctx, next, target, provider.OperationChat, 10, 5, 0, 0, 1)
 	if err != nil {
 		t.Fatalf("the aborted attempt held its concurrency slot: %v", err)
 	}

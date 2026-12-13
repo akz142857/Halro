@@ -495,6 +495,9 @@ func decodeUsage(usage *openaiapi.Usage) *semantic.Usage {
 		TotalTokens:               usage.TotalTokens,
 		Source:                    semantic.UsageProviderReported,
 	}
+	if usage.LocallyEstimated {
+		decoded.Source = semantic.UsageLocallyEstimated
+	}
 	// DeepSeek partitions the prompt into hit and miss counters instead of
 	// nesting the read tier in prompt_tokens_details, and documents
 	// prompt_tokens = hit + miss — already the subset convention above, so the
@@ -507,6 +510,7 @@ func decodeUsage(usage *openaiapi.Usage) *semantic.Usage {
 	if partition := usage.PromptCacheHitTokens + usage.PromptCacheMissTokens; partition > decoded.InputTokens {
 		decoded.InputTokens = partition
 	}
+	retainUsageSubsets(decoded)
 	// The cache tiers partition InputTokens rather than adding to it, and
 	// semantic validation refuses a sum that overruns it — which would cost the
 	// attempt its provider-reported usage entirely. Clamping instead settles the
@@ -523,11 +527,80 @@ func decodeUsage(usage *openaiapi.Usage) *semantic.Usage {
 	}
 	return decoded
 }
+
+// A missing parent counter must not erase observed cache or reasoning tokens.
+func retainUsageSubsets(u *semantic.Usage) {
+	if u.InputIncomplete {
+		u.InputTokens = max(u.InputTokens, u.CachedInputTokens+u.CacheWriteInputTokens)
+	}
+	if u.ReasoningTokens > u.OutputTokens {
+		// Reasoning is an observed lower bound, never an extra charge
+		// on top of the output total.
+		u.Inconsistent = !u.OutputIncomplete
+		u.OutputTokens = u.ReasoningTokens
+	}
+	if !u.InputIncomplete && !u.OutputIncomplete && u.TotalTokens > 0 && u.TotalTokens != u.InputTokens+u.OutputTokens {
+		u.Inconsistent = true
+	}
+	// A reported total fully accounted for by those subsets leaves
+	// nothing to estimate. Check before normalizing a missing total.
+	if u.InputIncomplete && u.OutputIncomplete && u.TotalTokens > 0 &&
+		u.TotalTokens-u.InputTokens == u.OutputTokens {
+		u.InputIncomplete, u.OutputIncomplete = false, false
+	}
+}
+
+// MergeStreamUsage combines cumulative counters. Replace a side when it is reported,
+// otherwise retain the previous observation without summing frames.
+func MergeStreamUsage(prev, next *semantic.Usage) *semantic.Usage {
+	if prev == nil {
+		return next
+	}
+	if next == nil || (next.InputIncomplete && next.OutputIncomplete && next.TotalTokens == 0) {
+		return prev
+	}
+	if !next.InputIncomplete && !next.OutputIncomplete {
+		return next
+	}
+	merged := *next
+	if next.InputIncomplete && !prev.InputIncomplete && prev.InputTokens >= next.InputTokens {
+		merged.InputIncomplete = false
+		merged.InputTokens = prev.InputTokens
+		if next.CachedInputTokens == 0 && next.CacheWriteInputTokens == 0 {
+			merged.CachedInputTokens = prev.CachedInputTokens
+			merged.CacheWriteInputTokens = prev.CacheWriteInputTokens
+			merged.CacheWriteLongInputTokens = prev.CacheWriteLongInputTokens
+			merged.CacheWriteTTLPair = prev.CacheWriteTTLPair
+		}
+	}
+	if next.InputIncomplete && next.OutputIncomplete && !merged.InputIncomplete && next.TotalTokens > next.InputTokens+next.OutputTokens && next.TotalTokens-merged.InputTokens >= next.OutputTokens {
+		merged.OutputTokens = next.TotalTokens - merged.InputTokens
+		merged.OutputIncomplete = false
+	} else if next.OutputIncomplete && prev.OutputTokens > next.OutputTokens {
+		merged.OutputTokens = prev.OutputTokens
+		merged.ReasoningTokens = prev.ReasoningTokens
+	}
+	merged.TotalTokens = max(merged.TotalTokens, merged.InputTokens+merged.OutputTokens)
+	return &merged
+}
+
+// MergeChatUsage preserves the original provider fields for complete frames.
+func MergeChatUsage(prev, next *openaiapi.Usage) *openaiapi.Usage {
+	if next == nil {
+		return prev
+	}
+	if prev == nil || (!next.InputIncomplete && !next.OutputIncomplete) {
+		return next
+	}
+	return renderUsage(MergeStreamUsage(decodeUsage(prev), decodeUsage(next)))
+}
+
 func renderUsage(usage *semantic.Usage) *openaiapi.Usage {
 	if usage == nil {
 		return nil
 	}
 	rendered := &openaiapi.Usage{
+		LocallyEstimated:     usage.Source == semantic.UsageLocallyEstimated,
 		PromptTokens:         usage.InputTokens,
 		CompletionTokens:     usage.OutputTokens,
 		TotalTokens:          usage.TotalTokens,
