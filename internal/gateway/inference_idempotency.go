@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"time"
 
 	"github.com/akz142857/Halro/internal/auth"
@@ -34,8 +35,8 @@ type inferenceIdempotency struct {
 
 const inferenceRetryPending = "retry_pending"
 
-// inferenceClaimKey carries the live claim from admission to the one point that
-// can say the upstream was reached.
+// inferenceClaimKey carries the live claim from admission to the durable
+// dispatch boundary before AttemptStarted.
 //
 // It travels in the context for the same reason the key itself does: the
 // alternative is a parameter on executeGenerate, which the deferred worker also
@@ -51,30 +52,66 @@ func withInferenceClaim(ctx context.Context, claim *inferenceIdempotency) contex
 	return context.WithValue(ctx, inferenceClaimKey{}, claim)
 }
 
-// noteInferenceDispatch records that this request is about to reach the
-// upstream, so an interruption from here on is remembered as ambiguous rather
-// than as a reservation a retry may take over.
-//
-// Called immediately before the Provider call and nowhere else: everything
-// earlier — capability filtering, redaction, token limits, the Project budget,
-// the per-attempt reservation — refuses the request without the upstream ever
-// hearing of it, and a key those refusals had spent would answer the caller's
-// legitimate retry with a conflict for a day.
-//
-// Failing to record it fails the request. Dispatching without the mark would
-// leave a crash indistinguishable from a reservation, which is the one
-// ambiguity this state exists to remove.
-func noteInferenceDispatch(ctx context.Context) error {
-	claim, ok := ctx.Value(inferenceClaimKey{}).(*inferenceIdempotency)
-	if !ok || !claim.held || claim.record.CreationStatus == creationInFlight {
+type dispatchPinStore interface {
+	CanGroupInferenceDispatch() bool
+	CommitInferenceDispatch(context.Context, domain.ProviderResource, domain.PricePinIntent, uint64, time.Time) (domain.ProviderResource, error)
+}
+
+// protectDispatch precedes AttemptStarted. A started lease can be charged
+// after a crash, so its key must no longer be reclaimable at that point.
+// Only the first dispatch owns the transition. A fallback must never undo
+// a previous attempt's protection.
+func (s *Service) protectDispatch(ctx context.Context, pins PricePinStore, pin *domain.PricePinIntent, sequence uint64) (*inferenceIdempotency, error) {
+	claim, _ := ctx.Value(inferenceClaimKey{}).(*inferenceIdempotency)
+	if claim != nil && (!claim.held || claim.record.CreationStatus == creationInFlight) {
+		claim = nil
+	}
+	if pin != nil {
+		now := s.now().UTC()
+		// An embedding application can supply two different stores, even
+		// two of the same type. Only the same pointer can commit both.
+		store, ok := pins.(dispatchPinStore)
+		if ok && claim != nil && claim.record.DeploymentID == pin.DeploymentID &&
+			reflect.ValueOf(store).Kind() == reflect.Pointer && reflect.ValueOf(store) == reflect.ValueOf(s.resources) &&
+			store.CanGroupInferenceDispatch() {
+			record, err := store.CommitInferenceDispatch(ctx, claim.record, *pin, sequence, now)
+			if err != nil {
+				return nil, err
+			}
+			claim.record = record
+			return claim, nil
+		}
+		if _, err := pins.CommitDeploymentPricePin(ctx, pin.AttemptID, pin.SnapshotSHA256, sequence, now); err != nil {
+			return nil, err
+		}
+	}
+	if claim == nil {
+		return nil, nil
+	}
+	record, err := s.markInFlight(ctx, claim.record)
+	if err != nil {
+		return nil, err
+	}
+	claim.record = record
+	return claim, nil
+}
+
+// Only a proven local abort with a durable zero settlement can return a
+// protected key. A failed CAS leaves it protected. The outer defer still
+// handles retry_pending and revision-checked reservation cleanup.
+func (claim *inferenceIdempotency) undoDispatch(settleErr error) error {
+	if claim == nil || settleErr != nil {
 		return nil
 	}
-	inflight, err := claim.service.markInFlight(ctx, claim.record)
-	if err != nil {
-		return err
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer cancel()
+	record := claim.record
+	record.CreationStatus, record.UpdatedAt = creationReserved, claim.service.now()
+	updated, err := claim.service.resources.PutProviderResource(ctx, record, record.Revision)
+	if err == nil {
+		claim.record = updated
 	}
-	claim.record = inflight
-	return nil
+	return err
 }
 
 // admitInferenceIdempotency resolves the caller's Idempotency-Key against what
@@ -268,6 +305,12 @@ func (s *Service) reservationRefusal(ctx context.Context, projectID string, keyH
 // that could not be recorded replace the request's own result: the caller must
 // hear that the key is still protected rather than that it may retry.
 func (claim *inferenceIdempotency) settleInto(ctx context.Context, result *error) {
+	// A panic skips assignment to the named error result. Treating its
+	// zero value as success would tell retries an answer was delivered.
+	if cause := recover(); cause != nil {
+		_ = claim.settle(ctx, errors.New("inference interrupted"))
+		panic(cause)
+	}
 	if err := claim.settle(ctx, *result); err != nil {
 		*result = err
 	}

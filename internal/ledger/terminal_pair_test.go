@@ -106,11 +106,11 @@ func TestTerminalPairCarryPreservesFIFO(t *testing.T) {
 	l.appendQueue <- second
 	l.appendQueue <- third
 	scratch := make([]appendRequest, 3)
-	batch, carry := l.collectBatch(scratch, first)
+	batch, carry := l.collectBatch(scratch, first, batchHint{})
 	if len(batch) != 2 || batch[0].result != first.result || batch[1].result != first.final.result || carry.result != second.result {
 		t.Fatal("split or reordered first pair")
 	}
-	batch, carry = l.collectBatch(scratch, carry)
+	batch, carry = l.collectBatch(scratch, carry, batchHint{})
 	if len(batch) != 3 || batch[0].result != second.result || batch[1].result != second.final.result || batch[2].result != third.result || carry.result != nil {
 		t.Fatal("carried pair lost its place")
 	}
@@ -153,5 +153,36 @@ func TestTerminalPairCancellationAndCloseAwaitSync(t *testing.T) {
 	close(d.release)
 	if err := errors.Join(<-done, <-closed); err != nil || l.Stats().Records != 2 {
 		t.Fatalf("records=%d err=%v", l.Stats().Records, err)
+	}
+}
+
+func TestFollowupHintOnlyShortensLinger(t *testing.T) {
+	kind := []EventKind{EventRequestAccepted, EventReservationCreated, EventAttemptStarted, EventAttemptSettled, EventRequestFinalized}
+	for i, k := range kind {
+		prev := []appendRequest{{kind: k}, {kind: k}}
+		hint := followupHint(prev)
+		if i == len(kind)-1 {
+			if hint.count != 0 {
+				t.Fatal("a closed request predicted another wave")
+			}
+			break
+		}
+		if hint.count != 2 || hint.kind != kind[i+1] {
+			t.Fatalf("hint=%+v after %v", hint, k)
+		}
+		prev[1].kind = kind[i+1]
+		if followupHint(prev).count != 0 {
+			t.Fatal("mixed wave retained a hint")
+		}
+	}
+	l := Log{options: Options{MaxBatch: 4, FlushInterval: time.Second}, appendQueue: make(chan appendRequest, 4)}
+	follow := appendRequest{kind: EventAttemptStarted}
+	l.appendQueue <- follow
+	extra := appendRequest{kind: EventRequestAccepted}
+	l.appendQueue <- extra
+	before := time.Now()
+	batch, carry := l.collectBatch(make([]appendRequest, 4), follow, batchHint{follow.kind, 2})
+	if len(batch) != 3 || batch[2].kind != extra.kind || carry.result != nil || time.Since(before) >= time.Second {
+		t.Fatalf("follow-ups split or stalled: batch=%d elapsed=%s", len(batch), time.Since(before))
 	}
 }

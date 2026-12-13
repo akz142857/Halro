@@ -22,6 +22,7 @@ import (
 	"github.com/akz142857/Halro/internal/config"
 	"github.com/akz142857/Halro/internal/domain"
 	"github.com/akz142857/Halro/internal/ledger"
+	"github.com/akz142857/Halro/internal/metadatajournal"
 	"github.com/akz142857/Halro/internal/provider"
 )
 
@@ -577,4 +578,81 @@ func runOpsiqueCapacity(t *testing.T, loads ...opsiqueLoad) {
 	runtime.ReadMemStats(&memory)
 	t.Logf("settled=%d project_429=0 pending=0 upstream_connections_reused=%d/%d heap_at_end=%d CPU_threads=%d WAL_bytes=%d",
 		total, reused, total, memory.HeapAlloc, runtime.GOMAXPROCS(0), rt.ledger.ActiveBytes())
+}
+
+func TestInferenceDispatchCommit(t *testing.T) {
+	rt, boot, _ := openBootstrappedRuntimeShaped(t, "gpt-test", nil)
+	target, ok := rt.providers.Resolve("chat")
+	if !ok {
+		t.Fatal("no primary route")
+	}
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		opsiqueCompletion(w, "gpt-test")
+	}))
+	defer upstream.Close()
+	registry := provider.NewRegistry()
+	registerOpsiqueUpstream(t, rt, registry, target, upstream, &opsiqueAttemptTimings{requests: make(map[string][]opsiqueAttemptSample)})
+	rt.providers.Replace(registry)
+	server := httptest.NewServer(rt.gatewayHandler())
+	defer server.Close()
+	rt.accounting.AddObserver(func(r ledger.Record) {
+		if r.Event.Kind == ledger.EventAttemptStarted {
+			rows, err := rt.store.ListProviderResources(t.Context())
+			if err != nil || len(rows) != 1 || rows[0].CreationStatus != "in_flight" {
+				t.Errorf("started without dispatch protection: rows=%d err=%v", len(rows), err)
+			}
+		}
+	})
+	before := rt.store.MetadataWriteStats()
+	for _, status := range []int{http.StatusOK, http.StatusConflict} {
+		req := opsiqueRequest(t, server.URL, boot.GatewayKey, "first", `{"model":"chat","messages":[{"role":"user","content":"hello"}],"max_tokens":64}`)
+		resp, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != status {
+			t.Fatalf("status=%d want=%d", resp.StatusCode, status)
+		}
+	}
+	got := rt.store.MetadataWriteStats().BatchTransactions - before.BatchTransactions
+	if got != 4 || calls.Load() != 1 {
+		t.Errorf("metadata transactions=%d want 4, upstream attempts=%d want 1", got, calls.Load())
+	}
+	assertOpsiqueSettled(t, rt, 1, 1, func(ledger.Event) {})
+
+	// With replication the in-flight update must be acknowledged on
+	// its own. Losing that ACK must prevent both start and upstream I/O.
+	var index, waits atomic.Uint64
+	if err := rt.store.SetMetadataJournalAfterDurable(func(metadatajournal.DurableBatch) (uint64, error) {
+		return index.Add(1), nil
+	}, func(context.Context, uint64) error {
+		waits.Add(1)
+		return context.DeadlineExceeded
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rt.store.CanGroupInferenceDispatch() {
+		t.Fatal("grouping enabled during replication")
+	}
+	req := opsiqueRequest(t, server.URL, boot.GatewayKey, "unconfirmed", `{"model":"chat","messages":[{"role":"user","content":"hello"}],"max_tokens":64}`)
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || calls.Load() != 1 || waits.Load() != 1 || len(rt.state.PendingLeases()) != 0 {
+		t.Fatalf("response=%d calls=%d waits=%d pending=%d", resp.StatusCode, calls.Load(), waits.Load(), len(rt.state.PendingLeases()))
+	}
+	var starts int
+	if _, err := rt.ledger.Replay(ledger.Watermark{}, func(r ledger.Record) error {
+		if r.Event.Kind == ledger.EventAttemptStarted {
+			starts++
+		}
+		return nil
+	}); err != nil || starts != 1 {
+		t.Fatalf("starts=%d err=%v", starts, err)
+	}
 }

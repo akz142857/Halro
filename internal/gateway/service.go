@@ -286,6 +286,7 @@ func (run *requestRun) recordFinalization(outcome string, err error) {
 }
 
 type activeAttempt struct {
+	firstDispatch *inferenceIdempotency
 	service       *Service
 	run           *requestRun
 	accounting    budget.Attempt
@@ -705,6 +706,10 @@ func (s *Service) startAttempt(
 			var captured domain.PriceSnapshot
 			var intent domain.PricePinIntent
 			price, captured, intent, err = pinStore.PrepareDeploymentPricePin(ctx, target.DeploymentID, forcedAttemptID, pricingSelectedAt, pricingObservedAt, s.pricingClockRollbackTolerance, s.pricingClockForwardTolerance)
+			if err == nil && (intent.AttemptID != forcedAttemptID || intent.DeploymentID != target.DeploymentID) {
+				// Never commit or delete another attempt's price pin.
+				err = errors.New("price pin does not match the selected attempt and deployment")
+			}
 			if err == nil {
 				if intent.ClockForwardGapNanos > 0 {
 					s.logger.Warn("pricing clock observation gap accepted for unchanged free price", "deployment_id", target.DeploymentID, "price_version_id", intent.PriceVersionID, "clock_gap_ms", time.Duration(intent.ClockForwardGapNanos).Milliseconds())
@@ -802,27 +807,32 @@ func (s *Service) startAttempt(
 			errors.Join(err, finalizeErr),
 		)
 	}
-	if pinIntent != nil {
-		if _, err := pinStore.CommitDeploymentPricePin(ctx, attempt.AttemptID, pinIntent.SnapshotSHA256, attempt.ReservationSequence, s.now().UTC()); err != nil {
-			pricingUnlock()
-			providerLease.Release()
-			gateLease.Abandon()
-			cleanupErr := s.settleAttempt(attempt, budget.Settlement{Outcome: ledger.OutcomePinCommitFailed, FailurePhase: phaseAccounting})
-			finalizeErr := run.finalize("accounting_error")
-			return nil, gatewayError("accounting_unavailable", "accounting price pin could not be committed", 503, errors.Join(err, cleanupErr, finalizeErr))
-		}
-	}
+	firstDispatch, dispatchErr := s.protectDispatch(ctx, pinStore, pinIntent, attempt.ReservationSequence)
 	if pricingUnlock != nil {
 		pricingUnlock()
+	}
+	if dispatchErr != nil {
+		providerLease.Release()
+		gateLease.Abandon()
+		var markErr *Error
+		if errors.As(dispatchErr, &markErr) {
+			cleanupErr := s.settleAttempt(attempt, budget.Settlement{Outcome: "resource_store_unavailable", FailurePhase: phasePreProvider})
+			finalizeErr := run.finalize("resource_store_unavailable")
+			return nil, errors.Join(dispatchErr, cleanupErr, finalizeErr)
+		}
+		cleanupErr := s.settleAttempt(attempt, budget.Settlement{Outcome: ledger.OutcomePinCommitFailed, FailurePhase: phaseAccounting})
+		finalizeErr := run.finalize("accounting_error")
+		return nil, gatewayError("accounting_unavailable", "accounting price pin could not be committed", 503, errors.Join(dispatchErr, cleanupErr, finalizeErr))
 	}
 	if err := s.accounting.MarkStarted(ctx, attempt); err != nil {
 		providerLease.Release()
 		gateLease.Abandon()
 		cleanupErr := s.settleAttempt(attempt, budget.Settlement{Outcome: "start_failed", FailurePhase: phaseAccounting})
+		undoErr := firstDispatch.undoDispatch(cleanupErr)
 		finalizeErr := run.finalize("accounting_error")
 		return nil, gatewayError(
 			"accounting_unavailable", "accounting is unavailable", 503,
-			errors.Join(err, cleanupErr, finalizeErr),
+			errors.Join(err, cleanupErr, undoErr, finalizeErr),
 		)
 	}
 	// What the terminal failure record reports about the chain. Recorded here
@@ -835,7 +845,7 @@ func (s *Service) startAttempt(
 	}
 	run.lastTarget = pricedTarget
 	return &activeAttempt{
-		service: s, run: run, accounting: attempt, gate: gateLease,
+		service: s, run: run, accounting: attempt, gate: gateLease, firstDispatch: firstDispatch,
 		concurrency: providerLease, startedAt: s.now(), pricingTarget: pricedTarget,
 	}, nil
 }
@@ -938,32 +948,21 @@ func (attempt *activeAttempt) finish(providerErr error, settlement budget.Settle
 	return nil
 }
 
-// finishUnary is only for an attempt that got an upstream answer and
-// cannot retry. decide renders in memory and determines the caller outcome.
-// Strict and replicated logs settle before rendering as before.
-func (attempt *activeAttempt) finishUnary(settlement budget.Settlement, decide func() string) error {
+// Embeddings arrive here fully rendered. The final outcome is known
+// without running any more provider-dependent work before settlement.
+func (attempt *activeAttempt) finishEmbedding(settlement budget.Settlement) error {
+	const outcome = "success"
 	run := attempt.run
 	if !attempt.service.accounting.CanGroupSettlement() || attempt.accounting.ProviderResourceID != "" {
 		if err := attempt.finish(nil, settlement); err != nil {
 			return err
 		}
-		if err := run.finalize(decide()); err != nil {
+		if err := run.finalize(outcome); err != nil {
 			return gatewayError("accounting_unavailable", "request accounting could not be finalized", 503, err)
 		}
 		return nil
 	}
 	settlement = attempt.prepareSettlement(nil, settlement)
-	// Even if a renderer panics, the provider already served the request.
-	// Settle its actual usage before run.close finalizes during unwinding.
-	rendered := false
-	defer func() {
-		if !rendered {
-			_ = attempt.service.settleAttempt(attempt.accounting, settlement)
-			attempt.reportGate(nil)
-		}
-	}()
-	outcome := decide()
-	rendered = true
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
 	err := attempt.service.accounting.SettleAndFinalize(ctx, attempt.accounting, settlement, outcome)
@@ -1051,8 +1050,9 @@ func (attempt *activeAttempt) abort(outcome string) error {
 	cleanupErr := attempt.service.settleAttempt(attempt.accounting, budget.Settlement{
 		Outcome: outcome, FailurePhase: phasePreProvider,
 	})
+	undoErr := attempt.firstDispatch.undoDispatch(cleanupErr)
 	finalizeErr := attempt.run.finalize(outcome)
-	return errors.Join(cleanupErr, finalizeErr)
+	return errors.Join(cleanupErr, undoErr, finalizeErr)
 }
 
 // reportGate tells the gate what this attempt learned, except when the caller
@@ -1585,77 +1585,72 @@ func (s *Service) executeGenerate(
 				abortErr := attempt.abort("unsupported_feature")
 				return semantic.GenerateResult{}, gatewayError("unsupported_feature", "generation primitive is unavailable", 400, errors.Join(resolveErr, abortErr))
 			}
-			if markErr := noteInferenceDispatch(ctx); markErr != nil {
-				abortErr := attempt.abort("resource_store_unavailable")
-				return semantic.GenerateResult{}, errors.Join(markErr, abortErr)
-			}
 			semanticResponse, providerErr := generation.Generate(ctx, provider.GenerateCall{RequestID: requestID, ProviderModel: target.ProviderModel, CanonicalModelRef: target.CanonicalModelRef, Request: canonical})
 			settlement := settlementForResult(
 				semanticResponse, providerErr, inputTokens, outputTokens, attempt.pricingTarget, attempt.accounting.ReservationMicrosUSD,
 			)
+			// Rendering may panic, stall, or be interrupted by process death.
+			// Persist the actual upstream charge before touching its output.
+			if err := attempt.finish(providerErr, settlement); err != nil {
+				return semantic.GenerateResult{}, err
+			}
 			if providerErr == nil {
 				var failure error
-				finishErr := attempt.finishUnary(settlement, func() string {
-					semanticResponse, err = s.redactor.ProcessOutboundGenerateResult(
-						principal.Project.RedactionPolicyID, semanticResponse,
+				semanticResponse, err = s.redactor.ProcessOutboundGenerateResult(
+					principal.Project.RedactionPolicyID, semanticResponse,
+				)
+				// The caller is answered with the model they named. The
+				// upstream identifier never leaves this function: a public alias
+				// is the whole point of the route, and restoring it per facade
+				// would be one place per endpoint to forget.
+				semanticResponse.Model = publicModel
+				// Everything that can still refuse this answer runs before the
+				// ledger is told how the request ended. Redaction can rewrite an
+				// answer into one that no longer satisfies its own invariants — a
+				// replacement template that expands to nothing empties a citation
+				// URL — and a wire form can be unable to carry a content kind the
+				// upstream produced. Both used to be discovered by the facade,
+				// after finish and finalize had already committed the attempt, so
+				// the ledger recorded success for a request the caller saw fail.
+				// Neither a refund nor a retry is owed: the upstream call really
+				// happened and really cost money. What is owed is that the record
+				// and the answer say the same thing.
+				outcome := "success"
+				switch {
+				case err != nil:
+					outcome = "policy_rejected"
+					failure = gatewayError(
+						"sensitive_output_detected", "provider output violated redaction policy", 422, err,
 					)
-					// The caller is answered with the model they named. The
-					// upstream identifier never leaves this function: a public alias
-					// is the whole point of the route, and restoring it per facade
-					// would be one place per endpoint to forget.
-					semanticResponse.Model = publicModel
-					// Everything that can still refuse this answer runs before the
-					// ledger is told how the request ended. Redaction can rewrite an
-					// answer into one that no longer satisfies its own invariants — a
-					// replacement template that expands to nothing empties a citation
-					// URL — and a wire form can be unable to carry a content kind the
-					// upstream produced. Both used to be discovered by the facade,
-					// after finish and finalize had already committed the attempt, so
-					// the ledger recorded success for a request the caller saw fail.
-					// Neither a refund nor a retry is owed: the upstream call really
-					// happened and really cost money. What is owed is that the record
-					// and the answer say the same thing.
-					outcome := "success"
-					switch {
-					case err != nil:
+				default:
+					if invalidErr := semanticResponse.Validate(); invalidErr != nil {
+						// The policy did not reject this answer, it broke it.
+						// Saying so names the operator's rule as the thing to
+						// fix, where a provider error would send them upstream.
 						outcome = "policy_rejected"
 						failure = gatewayError(
-							"sensitive_output_detected", "provider output violated redaction policy", 422, err,
+							"redaction_policy_error",
+							"redaction rewrote the provider output into one that cannot be represented",
+							500, invalidErr,
 						)
-					default:
-						if invalidErr := semanticResponse.Validate(); invalidErr != nil {
-							// The policy did not reject this answer, it broke it.
-							// Saying so names the operator's rule as the thing to
-							// fix, where a provider error would send them upstream.
-							outcome = "policy_rejected"
-							failure = gatewayError(
-								"redaction_policy_error",
-								"redaction rewrote the provider output into one that cannot be represented",
-								500, invalidErr,
-							)
-						} else if renderErr := render(semanticResponse); renderErr != nil {
-							outcome = "provider_error"
-							// The upstream succeeded, but its prose is still
-							// untrusted. Capture only the safe response shape that
-							// explains why the wire renderer disagreed.
-							run.captureResponse(semanticResponse)
-							failure = gatewayError(
-								"provider_error", "provider response cannot be rendered safely", 502, renderErr,
-							)
-						}
+					} else if renderErr := render(semanticResponse); renderErr != nil {
+						outcome = "provider_error"
+						// The upstream succeeded, but its prose is still
+						// untrusted. Capture only the safe response shape that
+						// explains why the wire renderer disagreed.
+						run.captureResponse(semanticResponse)
+						failure = gatewayError(
+							"provider_error", "provider response cannot be rendered safely", 502, renderErr,
+						)
 					}
-					return outcome
-				})
-				if finishErr != nil {
-					return semantic.GenerateResult{}, finishErr
+				}
+				if err := run.finalize(outcome); err != nil {
+					return semantic.GenerateResult{}, gatewayError("accounting_unavailable", "request accounting could not be finalized", 503, err)
 				}
 				if failure != nil {
 					return semantic.GenerateResult{}, failure
 				}
 				return semanticResponse, nil
-			}
-			if err := attempt.finish(providerErr, settlement); err != nil {
-				return semantic.GenerateResult{}, err
 			}
 			lastErr = providerErr
 			upstream, rateLimited := definitiveRateLimit(providerErr, target)
@@ -1956,10 +1951,6 @@ func (s *Service) MessagesNative(ctx context.Context, plaintextKey, version stri
 		abortErr := attempt.abort("unsupported_feature")
 		return anthropicapi.Message{}, gatewayError("unsupported_feature", "native Messages primitive is unavailable", 400, errors.Join(err, abortErr))
 	}
-	if markErr := noteInferenceDispatch(ctx); markErr != nil {
-		abortErr := attempt.abort("resource_store_unavailable")
-		return anthropicapi.Message{}, errors.Join(markErr, abortErr)
-	}
 	result, providerErr := adapter.MessagesNative(ctx, provider.NativeMessageCall{RequestID: run.requestID, ProviderModel: target.ProviderModel, Version: version, Betas: betas, Payload: payload})
 	var message anthropicapi.Message
 	var semanticResult semantic.GenerateResult
@@ -2172,10 +2163,6 @@ func (s *Service) MessagesNativeStream(ctx context.Context, plaintextKey, versio
 	if err != nil {
 		abortErr := attempt.abort("unsupported_feature")
 		return gatewayError("unsupported_feature", "native Messages stream primitive is unavailable", 400, errors.Join(err, abortErr))
-	}
-	if markErr := noteInferenceDispatch(ctx); markErr != nil {
-		abortErr := attempt.abort("resource_store_unavailable")
-		return errors.Join(markErr, abortErr)
 	}
 	registry, _ := defaultAnthropicNativeSchemaRegistry()
 	identity := nativeIdentity(principal, target, request.Model)
@@ -2848,10 +2835,6 @@ func (s *Service) generateStream(
 				abortErr := attempt.abort("unsupported_feature")
 				return gatewayError("unsupported_feature", "generation primitive is unavailable", 400, errors.Join(resolveErr, abortErr))
 			}
-			if markErr := noteInferenceDispatch(ctx); markErr != nil {
-				abortErr := attempt.abort("resource_store_unavailable")
-				return errors.Join(markErr, abortErr)
-			}
 			semanticUsage, providerErr := generation.GenerateStream(ctx, provider.GenerateCall{
 				RequestID: requestID, ProviderModel: target.ProviderModel, CanonicalModelRef: target.CanonicalModelRef, Request: canonical,
 			}, func(event semantic.Event) error {
@@ -3121,10 +3104,6 @@ func (s *Service) Embeddings(
 				abortErr := attempt.abort("unsupported_feature")
 				return openaiapi.EmbeddingResponse{}, gatewayError("unsupported_feature", "embedding primitive is unavailable", 400, errors.Join(resolveErr, abortErr))
 			}
-			if markErr := noteInferenceDispatch(ctx); markErr != nil {
-				abortErr := attempt.abort("resource_store_unavailable")
-				return openaiapi.EmbeddingResponse{}, errors.Join(markErr, abortErr)
-			}
 			semanticResponse, providerErr := embedding.EmbedSemantic(ctx, provider.EmbedCall{RequestID: requestID, ProviderModel: target.ProviderModel, Request: canonical})
 			response := openaiapi.EmbeddingResponse{}
 			if providerErr == nil {
@@ -3137,7 +3116,7 @@ func (s *Service) Embeddings(
 				semanticResponse, providerErr, inputTokens, attempt.pricingTarget, attempt.accounting.ReservationMicrosUSD,
 			)
 			if providerErr == nil {
-				if err := attempt.finishUnary(settlement, func() string { return "success" }); err != nil {
+				if err := attempt.finishEmbedding(settlement); err != nil {
 					return openaiapi.EmbeddingResponse{}, err
 				}
 				response.Model = request.Model

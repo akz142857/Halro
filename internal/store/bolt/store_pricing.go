@@ -1009,36 +1009,11 @@ func (s *Store) CommitDeploymentPricePin(ctx context.Context, attemptID, snapsho
 	// cannot abort a batch shared with unrelated deployments' commits.
 	var outcome error
 	err := s.batch(func(tx *Tx) error {
-		intent, outcome = domain.PricePinIntent{}, nil
-		bucket := tx.Bucket(bucketDeploymentPricePins)
-		raw := bucket.Get([]byte(attemptID))
-		if raw == nil {
-			outcome = ErrNotFound
+		intent, outcome = commitPricePinTx(tx, attemptID, snapshotSHA256, ledgerSequence, committedAt, false)
+		if errors.Is(outcome, ErrNotFound) || errors.Is(outcome, ErrIdempotencyConflict) {
 			return nil
 		}
-		if err := json.Unmarshal(raw, &intent); err != nil {
-			return err
-		}
-		if intent.SnapshotSHA256 != snapshotSHA256 {
-			outcome = ErrIdempotencyConflict
-			return nil
-		}
-		if intent.State == domain.PricePinCommitted {
-			if intent.LedgerSequence != ledgerSequence {
-				outcome = ErrIdempotencyConflict
-			}
-			return nil
-		}
-		value := committedAt.UTC()
-		intent.State, intent.LedgerSequence, intent.CommittedAt = domain.PricePinCommitted, ledgerSequence, &value
-		if err := intent.Validate(); err != nil {
-			return err
-		}
-		encoded, err := json.Marshal(intent)
-		if err != nil {
-			return err
-		}
-		return bucket.Put([]byte(attemptID), encoded)
+		return outcome
 	})
 	if err != nil {
 		return domain.PricePinIntent{}, err
@@ -1047,6 +1022,39 @@ func (s *Store) CommitDeploymentPricePin(ctx context.Context, attemptID, snapsho
 		return domain.PricePinIntent{}, outcome
 	}
 	return intent, nil
+}
+
+// A standalone commit may repeat its original sequence. A grouped dispatch
+// must own a fresh transition: otherwise a second key could use the same pin.
+func commitPricePinTx(tx *Tx, attemptID, snapshotSHA256 string, ledgerSequence uint64, committedAt time.Time, requirePrepared bool) (domain.PricePinIntent, error) {
+	var intent domain.PricePinIntent
+	bucket := tx.Bucket(bucketDeploymentPricePins)
+	raw := bucket.Get([]byte(attemptID))
+	if raw == nil {
+		return intent, ErrNotFound
+	}
+	if err := json.Unmarshal(raw, &intent); err != nil {
+		return intent, err
+	}
+	if intent.AttemptID != attemptID || intent.SnapshotSHA256 != snapshotSHA256 || (requirePrepared && intent.State != domain.PricePinPrepared) {
+		return intent, ErrIdempotencyConflict
+	}
+	if intent.State == domain.PricePinCommitted {
+		if intent.LedgerSequence != ledgerSequence {
+			return intent, ErrIdempotencyConflict
+		}
+		return intent, nil
+	}
+	value := committedAt.UTC()
+	intent.State, intent.LedgerSequence, intent.CommittedAt = domain.PricePinCommitted, ledgerSequence, &value
+	if err := intent.Validate(); err != nil {
+		return intent, err
+	}
+	encoded, err := json.Marshal(intent)
+	if err != nil {
+		return intent, err
+	}
+	return intent, bucket.Put([]byte(attemptID), encoded)
 }
 
 func (s *Store) DeletePreparedDeploymentPricePin(ctx context.Context, attemptID string) error {

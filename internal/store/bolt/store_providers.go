@@ -408,7 +408,7 @@ func ensureCredentialUnreferenced(tx *Tx, credentialID string) error {
 }
 
 func (s *Store) PutProviderResource(ctx context.Context, resource domain.ProviderResource, expectedRevision uint64) (domain.ProviderResource, error) {
-	return s.putProviderResource(ctx, resource, expectedRevision, false)
+	return s.putProviderResource(ctx, resource, expectedRevision, false, nil)
 }
 
 // ReserveProviderFile checks both quotas in the transaction that records the
@@ -417,10 +417,38 @@ func (s *Store) ReserveProviderFile(ctx context.Context, resource domain.Provide
 	if !resource.UnusedFileReservation() || resource.ObjectBytes < 0 {
 		return domain.ProviderResource{}, errors.New("invalid file upload reservation")
 	}
-	return s.putProviderResource(ctx, resource, expectedRevision, true)
+	return s.putProviderResource(ctx, resource, expectedRevision, true, nil)
 }
 
-func (s *Store) putProviderResource(ctx context.Context, resource domain.ProviderResource, expectedRevision uint64, enforceFileQuota bool) (domain.ProviderResource, error) {
+// CanGroupInferenceDispatch keeps replicated metadata on its existing
+// independent confirmation path.
+func (s *Store) CanGroupInferenceDispatch() bool { return s.canBatchMetadataWrite() }
+
+// CommitInferenceDispatch publishes the reserved key's dispatch fence and
+// the matching price pin in one transaction. Only the gateway holding the
+// reservation can advance it. No provider call is allowed on any error.
+func (s *Store) CommitInferenceDispatch(ctx context.Context, claim domain.ProviderResource, pin domain.PricePinIntent, sequence uint64, now time.Time) (domain.ProviderResource, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.ProviderResource{}, err
+	}
+	if claim.Kind != domain.ResourceInferenceCall || claim.CreationStatus != "reserved" || claim.Revision == 0 ||
+		claim.DeploymentID != pin.DeploymentID || claim.IdempotencyKeyHash == ([32]byte{}) || pin.State != domain.PricePinPrepared || sequence == 0 {
+		return domain.ProviderResource{}, ErrIdempotencyConflict
+	}
+	claim.CreationStatus, claim.UpdatedAt = "in_flight", now
+	return s.putProviderResource(ctx, claim, claim.Revision, false, func(tx *Tx) error {
+		committed, err := commitPricePinTx(tx, pin.AttemptID, pin.SnapshotSHA256, sequence, now, true)
+		if err != nil {
+			return err
+		}
+		if committed.DeploymentID != claim.DeploymentID {
+			return ErrIdempotencyConflict
+		}
+		return nil
+	})
+}
+
+func (s *Store) putProviderResource(ctx context.Context, resource domain.ProviderResource, expectedRevision uint64, enforceFileQuota bool, commitPin func(*Tx) error) (domain.ProviderResource, error) {
 	if err := resource.Validate(); err != nil {
 		return domain.ProviderResource{}, err
 	}
@@ -433,7 +461,13 @@ func (s *Store) putProviderResource(ctx context.Context, resource domain.Provide
 		// In a replicated group, keep each dispatch confirmation independent
 		// of the other writes that might otherwise share its transaction.
 		write = func(fn func(*Tx) error) error {
-			return s.enqueueBatch(fn, expectedRevision == 0)
+			phase := batchFollowup
+			if expectedRevision == 0 {
+				phase = batchClaim
+			} else if resource.CreationStatus == "completed" {
+				phase = batchCompletion
+			}
+			return s.enqueueBatch(fn, phase)
 		}
 	}
 	stored := resource
@@ -557,6 +591,10 @@ func (s *Store) putProviderResource(ctx context.Context, resource domain.Provide
 				ProjectID          string                      `json:"project_id"`
 				Kind               domain.ProviderResourceKind `json:"kind"`
 				IdempotencyKeyHash [32]byte                    `json:"idempotency_key_hash"`
+				CreationStatus     string                      `json:"creation_status"`
+				ReservedBy         string                      `json:"reserved_by"`
+				DeploymentID       string                      `json:"deployment_id"`
+				RequestFingerprint [32]byte                    `json:"request_fingerprint"`
 			}
 			if err := json.Unmarshal(raw, &existing); err != nil {
 				return err
@@ -579,6 +617,17 @@ func (s *Store) putProviderResource(ctx context.Context, resource domain.Provide
 			encoded, err := json.Marshal(&stored)
 			if err != nil {
 				return err
+			}
+			if commitPin != nil {
+				if existing.CreationStatus != "reserved" || existing.ReservedBy != resource.ReservedBy || existing.DeploymentID != resource.DeploymentID ||
+					existing.RequestFingerprint != resource.RequestFingerprint {
+					return lostRace(ErrIdempotencyConflict)
+				}
+				// All expected conflicts above precede mutations. A failure
+				// from here on must roll back both writes, even in a batch.
+				if err := commitPin(tx); err != nil {
+					return err
+				}
 			}
 			return bucket.Put([]byte(resource.ID), encoded)
 		}

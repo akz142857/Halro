@@ -210,7 +210,7 @@ type batchCall struct {
 // failed attempt's operations never reach the journal, because the frame is
 // written after every surviving callback has run.
 func (s *Store) batch(fn func(*Tx) error) error {
-	return s.enqueueBatch(fn, false)
+	return s.enqueueBatch(fn, batchFollowup)
 }
 
 // A single budget decision can reject an entire wave of attempts. Group
@@ -229,7 +229,15 @@ func (s *Store) cleanupMetadata(ctx context.Context, fn func(*Tx) error) error {
 	return s.updateContext(ctx, fn)
 }
 
-func (s *Store) enqueueBatch(fn func(*Tx) error, newClaim bool) error {
+type batchPhase uint8
+
+const (
+	batchFollowup batchPhase = iota
+	batchClaim
+	batchCompletion
+)
+
+func (s *Store) enqueueBatch(fn func(*Tx) error, phase batchPhase) error {
 	s.batchCalls.Add(1)
 	call := &batchCall{fn: fn, done: make(chan batchOutcome, 1)}
 	q := &s.batches
@@ -237,9 +245,9 @@ func (s *Store) enqueueBatch(fn func(*Tx) error, newClaim bool) error {
 	q.pending = append(q.pending, call)
 	if !q.draining {
 		n := len(q.pending)
-		window := q.window(n, newClaim)
+		window := q.window(n, phase)
 		switch {
-		case q.ready(n, newClaim):
+		case q.ready(n, phase == batchClaim):
 			// Only one writer owns the next turn, even if the timer fired
 			// just before the last slot was filled.
 			if q.timer == nil || q.timer.Stop() {
@@ -333,7 +341,7 @@ func (q *batchState) ready(n int, newClaim bool) bool {
 // stages wake together from a ledger commit. Splitting the first group can
 // duplicate every subsequent sync. Bound the wait by measured commit cost
 // and a hard cap per stage (docs/review/261213/storage-performance.md).
-func (q *batchState) window(n int, newClaim bool) time.Duration {
+func (q *batchState) window(n int, phase batchPhase) time.Duration {
 	trigger := largeGroup
 	if q.lastSize >= largeGroup {
 		trigger = 1
@@ -344,8 +352,14 @@ func (q *batchState) window(n int, newClaim bool) time.Duration {
 		return q.delay
 	}
 	ceiling, allowance := 4*time.Millisecond, q.lastCost/4
-	if newClaim {
+	switch {
+	case phase == batchClaim:
 		ceiling, allowance = 9*time.Millisecond, q.lastCost/2
+	case phase == batchCompletion && q.lastSize >= largeGroup:
+		// A provider burst can finish in several ledger syncs. Allow the
+		// trailing callbacks one measured commit to catch up. The normal
+		// ready condition still closes a complete group immediately.
+		ceiling, allowance = 12*time.Millisecond, q.lastCost
 	}
 	if q.lastSize == 0 {
 		return max(q.delay, ceiling)

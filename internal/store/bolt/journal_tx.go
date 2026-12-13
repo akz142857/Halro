@@ -338,7 +338,7 @@ func metadataOpRequiresConfirmation(kind metadatajournal.OpKind, path []string, 
 		var record struct {
 			CreationStatus string `json:"creation_status"`
 		}
-		// in_flight is the last durable boundary before Provider I/O. It must
+		// in_flight protects dispatch before Provider I/O. It must
 		// belong to the confirmed prefix before the upstream can observe the
 		// call, otherwise promotion can recover the old reserved record and
 		// dispatch the same idempotency key again.

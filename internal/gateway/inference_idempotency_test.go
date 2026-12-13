@@ -816,3 +816,103 @@ func TestLateInferenceCleanupKeepsNewOwner(t *testing.T) {
 		t.Fatalf("lost replacement reservation: revision=%d status=%q err=%v", got.Revision, got.CreationStatus, err)
 	}
 }
+
+func TestDispatchProtectedBeforeStarted(t *testing.T) {
+	f := newDeferredFixture(t)
+	var starts int
+	f.accounting.AddObserver(func(r ledger.Record) {
+		if r.Event.Kind == ledger.EventAttemptStarted {
+			starts++
+			rows := f.store.all()
+			if len(rows) != 1 || rows[0].CreationStatus != creationInFlight {
+				t.Error("started lease can be recovered for a reclaimable key")
+			}
+		}
+	})
+	f.store.failInFlightWrite = true
+	ctx := keyed("protected-before-charge")
+	if _, err := f.service.Chat(ctx, f.plaintext, chatRequest()); err == nil || starts != 0 || f.adapter.calls != 0 {
+		t.Errorf("failed mark: starts=%d calls=%d err=%v", starts, f.adapter.calls, err)
+	}
+	if _, err := f.service.Chat(ctx, f.plaintext, chatRequest()); err != nil || starts != 1 || f.adapter.calls != 1 {
+		t.Fatalf("retry: starts=%d calls=%d err=%v", starts, f.adapter.calls, err)
+	}
+}
+
+func TestFailedStartConfirmationOnlyReleasesAfterZeroSettlement(t *testing.T) {
+	for _, failSettlement := range []bool{false, true} {
+		name := "settled"
+		if failSettlement {
+			name = "uncertain"
+		}
+		t.Run(name, func(t *testing.T) {
+			store := newInferenceResourcesMemoryStore()
+			startFailure := errors.New("start confirmation lost")
+			opts := ledger.Options{
+				AfterDurable: func(batch ledger.DurableBatch) (uint64, error) {
+					if failSettlement && batch.LastSequence == 4 {
+						return 0, errors.New("settlement replication failed")
+					}
+					return batch.LastSequence, nil
+				},
+				WaitConfirmed: func(_ context.Context, seq uint64) error {
+					if seq == 3 {
+						rows := store.all()
+						if len(rows) != 1 || rows[0].CreationStatus != creationInFlight {
+							t.Error("dispatch not protected at start confirmation")
+						}
+						return startFailure
+					}
+					return nil
+				},
+			}
+			f := newFixtureShaped(t, 1_000_000, opts, nil, nil, func(o *ServiceOptions) { o.Resources = store })
+			defer f.close()
+			ctx := keyed("failed-start")
+			_, err := f.service.Chat(ctx, f.plaintext, chatRequest())
+			if !errors.Is(err, startFailure) || f.adapter.calls != 0 {
+				t.Fatalf("start err=%v calls=%d", err, f.adapter.calls)
+			}
+			rows := store.all()
+			if failSettlement {
+				if len(rows) != 1 || rows[0].CreationStatus != creationUnknown {
+					t.Fatal("uncertain settlement lost dispatch protection")
+				}
+				return
+			}
+			if len(rows) != 0 || len(f.state.PendingLeases()) != 0 {
+				t.Fatal("clean zero settlement retained claim or lease")
+			}
+			if _, err := f.service.Chat(ctx, f.plaintext, chatRequest()); err != nil || f.adapter.calls != 1 {
+				t.Fatalf("retry err=%v calls=%d", err, f.adapter.calls)
+			}
+		})
+	}
+}
+
+type mismatchedDispatchPrice struct{ *fakePricePinStore }
+
+func (s mismatchedDispatchPrice) PrepareDeploymentPricePin(ctx context.Context, deployment, attempt string, selected, observed time.Time, rollback, forward time.Duration) (domain.DeploymentPriceVersion, domain.PriceSnapshot, domain.PricePinIntent, error) {
+	return s.fakePricePinStore.PrepareDeploymentPricePin(ctx, deployment, attempt+"_other", selected, observed, rollback, forward)
+}
+
+func TestDispatchRefusesAnotherAttemptsPrice(t *testing.T) {
+	f := newDeferredFixture(t)
+	now := time.Now().UTC()
+	pins := &fakePricePinStore{price: domain.DeploymentPriceVersion{
+		ID: "price_free", DeploymentID: "dep_target_1", Version: 1, Revision: 1,
+		BillingMode: domain.BillingModeFree, Currency: "USD", FormulaVersion: domain.PriceFormulaUSDTokensV1,
+		EffectiveFrom: now.Add(-time.Hour), CreatedBy: "test", CreatedAt: now.Add(-time.Hour),
+		Source: domain.PriceSource{Type: domain.PriceSourceManual, Assurance: domain.PriceAssuranceAsserted,
+			ReceivedAt: now.Add(-time.Hour), ContentSHA256: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			Reference: "test", AssertedWithoutArchive: true},
+	}}
+	f.service.pricing = mismatchedDispatchPrice{pins}
+	_, err := f.service.Chat(keyed("mismatched-price"), f.plaintext, chatRequest())
+	var refusal *Error
+	if !errors.As(err, &refusal) || refusal.Code != "accounting_unavailable" || pins.prepared.AttemptID == "" ||
+		pins.committed.AttemptID != "" || pins.deletes.Load() != 0 || f.adapter.calls != 0 ||
+		len(f.store.all()) != 0 || len(f.state.PendingLeases()) != 0 {
+		t.Fatalf("refusal=%v prepared=%s committed=%s deletes=%d calls=%d", err, pins.prepared.AttemptID, pins.committed.AttemptID, pins.deletes.Load(), f.adapter.calls)
+	}
+}

@@ -1,6 +1,6 @@
 # Halro 控制台与网关审查 · 2026-12-13
 
-本文记录第一轮结果。[第二轮存储、调度与容量复验](storage-performance.md)、[第三轮持久化审查](durability-review.md)、[第四轮后台队列审查](deferred-review.md)、[第五轮预算拒绝和恢复审查](refusal-recovery.md)与[第六轮账本写入审查](terminal-accounting.md)记录了后续修复，以及同机重新测量的对照数据。
+本文记录第一轮结果。[第二轮存储、调度与容量复验](storage-performance.md)、[第三轮持久化审查](durability-review.md)、[第四轮后台队列审查](deferred-review.md)、[第五轮预算拒绝和恢复审查](refusal-recovery.md)、[第六轮账本写入审查](terminal-accounting.md)与[第七轮派发和恢复审查](dispatch-recovery.md)记录了后续修复，以及同机重新测量的对照数据。
 
 基线为 `main` 的 `a94d84f2df24a102bf09dca6885ad059beb1dfec`。以下链接指向修复后的工作树。评审覆盖控制台公共外壳、资源列表、认证与二次验证、限流、模型发现、脱敏和一条本地 HTTP 计费路径。未对全仓每行代码或所有部署拓扑做形式验证。
 

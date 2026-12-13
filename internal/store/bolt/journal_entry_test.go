@@ -996,20 +996,34 @@ func TestBatchWindowIsBoundedAndDoesNotSlide(t *testing.T) {
 				if n == tc.trigger {
 					want = tc.want
 				}
-				if got := q.window(n, false); got != want {
+				if got := q.window(n, batchFollowup); got != want {
 					t.Fatalf("size %d: delay %v, want %v", n, got, want)
 				}
 			}
 		})
 	}
 	q := batchState{delay: base, lastSize: 32, lastCost: 100 * time.Millisecond}
-	if got := q.window(1, true); got != 9*time.Millisecond {
+	if got := q.window(1, batchClaim); got != 9*time.Millisecond {
 		t.Fatalf("new claim burst delay = %v", got)
 	}
+	if got := q.window(1, batchCompletion); got != 12*time.Millisecond {
+		t.Fatalf("completion ceiling = %v", got)
+	}
+	if got := q.window(2, batchCompletion); got != base {
+		t.Fatalf("completion window extended twice: %v", got)
+	}
 	q.lastCost = 6 * time.Millisecond
-	if got := q.window(1, true); got != 3*time.Millisecond {
+	if got := q.window(1, batchClaim); got != 3*time.Millisecond {
 		t.Fatalf("new claim delay on faster storage = %v", got)
 	}
+	if got := q.window(1, batchCompletion); got != q.lastCost {
+		t.Fatalf("completion on faster storage = %v", got)
+	}
+	q.lastSize = 1
+	if got := q.window(1, batchCompletion); got != base {
+		t.Fatalf("serial completion delay = %v", got)
+	}
+
 }
 
 // Force a partial last group and a failed callback in the first group.

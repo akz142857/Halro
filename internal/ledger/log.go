@@ -939,11 +939,15 @@ func (l *Log) writerLoop() {
 	// One writer owns the scratch space. Drop payloads and result channels
 	// before going idle, including after a failed write.
 	scratch := make([]appendRequest, l.options.MaxBatch)
+	var hint batchHint
 	flush := func(first appendRequest) {
 		for first.result != nil {
 			started := time.Now()
-			batch, carry := l.collectBatch(scratch, first)
+			batch, carry := l.collectBatch(scratch, first, hint)
 			l.writeBatch(batch, started)
+			if l.options.FlushInterval > 0 && l.CanGroupSettlement() {
+				hint = followupHint(batch)
+			}
 			clear(batch)
 			first = carry
 		}
@@ -968,10 +972,40 @@ func (l *Log) writerLoop() {
 	}
 }
 
+// A homogeneous commit often wakes a whole group for the next phase.
+// Once that many follow-ups arrive, drain what is already queued without
+// waiting out the timer. This is only a scheduling hint: no request has
+// to return and unrelated arrivals may still share the batch.
+type batchHint struct {
+	kind  EventKind
+	count int
+}
+
+func followupHint(batch []appendRequest) batchHint {
+	kind := batch[0].kind
+	for _, item := range batch[1:] {
+		if item.kind != kind {
+			return batchHint{}
+		}
+	}
+	switch kind {
+	case EventRequestAccepted:
+		return batchHint{EventReservationCreated, len(batch)}
+	case EventReservationCreated:
+		return batchHint{EventAttemptStarted, len(batch)}
+	case EventAttemptStarted:
+		return batchHint{EventAttemptSettled, len(batch)}
+	case EventAttemptSettled:
+		return batchHint{EventRequestFinalized, len(batch)}
+	default:
+		return batchHint{}
+	}
+}
+
 // A terminal pair counts as two frames against MaxBatch. If one slot
 // remains, carry the whole pair into the next batch ahead of the queue.
 // The writer drains that carry even when Close races this read.
-func (l *Log) collectBatch(scratch []appendRequest, first appendRequest) ([]appendRequest, appendRequest) {
+func (l *Log) collectBatch(scratch []appendRequest, first appendRequest, hint batchHint) ([]appendRequest, appendRequest) {
 	batch := scratch[:0]
 	var timeout <-chan time.Time
 	if l.options.FlushInterval > 0 {
@@ -989,6 +1023,12 @@ func (l *Log) collectBatch(scratch []appendRequest, first appendRequest) ([]appe
 		}
 		if len(batch) == l.options.MaxBatch {
 			break
+		}
+		if first.kind != hint.kind || first.final != nil {
+			hint = batchHint{}
+		}
+		if hint.count > 0 && len(batch) >= hint.count {
+			timeout = nil
 		}
 		if timeout == nil {
 			select {

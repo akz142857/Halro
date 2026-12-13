@@ -529,3 +529,80 @@ func TestReplicatedRefusalCleanupRemainsIndependent(t *testing.T) {
 		t.Fatalf("batched=%d frames=%d waits=%d", calls, frames, waits)
 	}
 }
+
+func TestDispatchAndPriceCommitAreAtomic(t *testing.T) {
+	s, p, d, project := tombstoneChain(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	if _, err := s.CreateDeploymentPriceVersion(ctx, newStoredPrice("price_dispatch", d.ID, now.Add(-time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	_, _, pin, err := s.PrepareDeploymentPricePin(ctx, d.ID, "att_dispatch", now, time.Now(), 2*time.Second, 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := keyedResource(project.ID, p.ID, d.ID, p.ProfileID, "idm_dispatch", sha256.Sum256([]byte("key")), now)
+	r.ReservedBy = "owner"
+	r, err = s.PutProviderResource(ctx, r, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedPricingDeployment(t, s, "dep_other", 0, 0, 0)
+	if _, err := s.CreateDeploymentPriceVersion(ctx, newStoredPrice("price_other", "dep_other", now.Add(-time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	_, _, other, err := s.PrepareDeploymentPricePin(ctx, "dep_other", "att_other", now, time.Now(), 2*time.Second, 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := r
+	second.ID, second.IdempotencyKeyHash, second.Revision = "idm_other", sha256.Sum256([]byte("second")), 0
+	second, err = s.PutProviderResource(ctx, second, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.MetadataJournalState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	try := func(claim domain.ProviderResource, intent domain.PricePinIntent, want error) {
+		t.Helper()
+		if _, err := s.CommitInferenceDispatch(ctx, claim, intent, 42, now); !errors.Is(err, want) {
+			t.Fatalf("got %v, want %v", err, want)
+		}
+	}
+	stale := r
+	stale.Revision++
+	try(stale, pin, ErrRevisionConflict)
+	stale = r
+	stale.ReservedBy = "other"
+	try(stale, pin, ErrIdempotencyConflict)
+	bad := pin
+	bad.SnapshotSHA256 = "bad"
+	try(r, bad, ErrIdempotencyConflict)
+	// Fail after writing the pin, but before writing the dispatch.
+	bad = other
+	bad.DeploymentID = d.ID
+	try(r, bad, ErrIdempotencyConflict)
+	stale = r
+	stale.RequestFingerprint = sha256.Sum256([]byte("wrong body"))
+	try(stale, pin, ErrIdempotencyConflict)
+	got, err := s.ProviderResource(ctx, r.ProjectID, r.ID)
+	if err != nil || got.CreationStatus != "reserved" || got.Revision != r.Revision {
+		t.Fatalf("claim=%v err=%v", got.CreationStatus, err)
+	}
+	marked, err := s.CommitInferenceDispatch(ctx, r, pin, 42, now)
+	if err != nil || marked.Revision != r.Revision+1 || marked.CreationStatus != "in_flight" {
+		t.Fatalf("claim=%v err=%v", marked.CreationStatus, err)
+	}
+	try(r, pin, ErrRevisionConflict)
+	try(second, pin, ErrIdempotencyConflict)
+	committed, err := s.CommitDeploymentPricePin(ctx, pin.AttemptID, pin.SnapshotSHA256, 42, now)
+	if err != nil || committed.State != domain.PricePinCommitted {
+		t.Fatalf("pin=%v err=%v", committed.State, err)
+	}
+	after, err := s.MetadataJournalState()
+	if err != nil || after.Sequence != before.Sequence+1 {
+		t.Fatalf("journal advanced by %d, want 1: %v", after.Sequence-before.Sequence, err)
+	}
+}
