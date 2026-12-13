@@ -328,7 +328,12 @@ describe("DeveloperPage", () => {
     formTab.focus();
     fireEvent.keyDown(formTab, { key: "ArrowRight" });
     const jsonTab = screen.getByRole("tab", { name: "JSON" });
-    await waitFor(() => expect(jsonTab).toHaveFocus());
+    expect(jsonTab).toHaveFocus();
+    // A subsequent Tab must win, even if the browser has not painted yet.
+    const endpoint = screen.getByLabelText("API 协议");
+    endpoint.focus();
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    expect(endpoint).toHaveFocus();
     const raw = screen.getByRole("textbox", { name: /请求 JSON/ });
     fireEvent.change(raw, { target: { value: '{"model":"custom","input":"hello","stream":true}' } });
     fireEvent.change(screen.getByLabelText("API 协议"), { target: { value: "chat" } });
@@ -959,7 +964,7 @@ describe("DeveloperPage", () => {
     curl.focus();
     fireEvent.keyDown(curl, { key: "ArrowRight" });
     const selected = within(drawer).getByRole("tab", { name: "JavaScript" });
-    await waitFor(() => expect(selected).toHaveFocus());
+    expect(selected).toHaveFocus();
     expect(selected).toHaveAttribute("aria-selected", "true");
     expect(selected).toHaveAttribute("tabindex", "0");
     expect(curl).toHaveAttribute("tabindex", "-1");

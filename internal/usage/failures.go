@@ -122,8 +122,40 @@ func (a *Aggregate) QueryFailedRequests(query FailureQuery) (FailurePage, error)
 	// first, so the default view reads a page and stops. A filter on attempt
 	// fields reads each candidate's attempts through the request index; the
 	// scan budget bounds what one page may examine either way.
-	page := FailurePage{Failures: make([]RequestFailure, 0, query.Limit+1)}
+	capacity := query.Limit + 1
+	if query.RequestID != "" {
+		capacity = 1
+	}
+	page := FailurePage{Failures: make([]RequestFailure, 0, capacity)}
 	err := a.history.db.View(func(tx *bbolt.Tx) error {
+		consider := func(summary RequestSummary) error {
+			if !summaryMatches(summary, query) {
+				return nil
+			}
+			attempts, err := a.history.requestAttempts(tx, summary.RequestID)
+			if err != nil || !attemptsMatch(attempts, query) {
+				return err
+			}
+			page.Failures = append(page.Failures, RequestFailure{
+				RequestID: summary.RequestID, ProjectID: summary.ProjectID, KeyID: summary.KeyID,
+				RequestedModel: summary.RequestedModel, Outcome: summary.Outcome,
+				Sequence: summary.Sequence, AcceptedAt: summary.AcceptedAt,
+				CompletedAt: summary.CompletedAt, Attempts: summary.Attempts,
+				Fallbacks: summary.Fallbacks, LastFailure: lastFailure(attempts),
+			})
+			return nil
+		}
+		if query.RequestID != "" {
+			summary, found, err := a.history.summaryByID(tx, query.RequestID)
+			if err != nil || !found || query.BeforeSequence != 0 && summary.Sequence >= query.BeforeSequence {
+				return err
+			}
+			indexed := tx.Bucket(historyFailed).Get(sequenceKey(summary.Sequence)) != nil
+			if indexed != (summary.Outcome != "success") {
+				return a.history.tampered()
+			}
+			return consider(summary)
+		}
 		scanned := 0
 		return walkSequencesBackward(tx.Bucket(historyFailed), query.BeforeSequence, func(sequence uint64, _ []byte) error {
 			scanned++
@@ -131,33 +163,16 @@ func (a *Aggregate) QueryFailedRequests(query FailureQuery) (FailurePage, error)
 			if err != nil {
 				return err
 			}
-			// The failed index carries no MAC of its own; the row it names
-			// must agree that the request failed.
 			if summary.Outcome == "success" {
 				return a.history.tampered()
 			}
-			if pastStart(summary.CompletedAt, query.Start) {
-				return errStopWalk
+			if err := consider(summary); err != nil {
+				return err
 			}
-			if summaryMatches(summary, query) {
-				attempts, err := a.history.requestAttempts(tx, summary.RequestID)
-				if err != nil {
-					return err
-				}
-				if attemptsMatch(attempts, query) {
-					page.Failures = append(page.Failures, RequestFailure{
-						RequestID: summary.RequestID, ProjectID: summary.ProjectID, KeyID: summary.KeyID,
-						RequestedModel: summary.RequestedModel, Outcome: summary.Outcome,
-						Sequence: summary.Sequence, AcceptedAt: summary.AcceptedAt,
-						CompletedAt: summary.CompletedAt, Attempts: summary.Attempts,
-						Fallbacks: summary.Fallbacks, LastFailure: lastFailure(attempts),
-					})
-					if len(page.Failures) == query.Limit+1 {
-						page.Failures = page.Failures[:query.Limit]
-						page.NextCursor = EncodeCursor(page.Failures[len(page.Failures)-1].Sequence)
-						return errStopWalk
-					}
-				}
+			if len(page.Failures) > query.Limit {
+				page.Failures = page.Failures[:query.Limit]
+				page.NextCursor = EncodeCursor(page.Failures[query.Limit-1].Sequence)
+				return errStopWalk
 			}
 			if scanned >= historyScanBudget {
 				page.NextCursor = EncodeCursor(sequence)
@@ -190,8 +205,7 @@ func attemptFiltered(query FailureQuery) bool {
 // them keeps every request, including the ones with no attempts at all — which
 // is what makes the unfiltered list add up to the summary card's count.
 func attemptsMatch(attempts []AttemptEvent, query FailureQuery) bool {
-	if query.ProviderID == "" && query.OfferingID == "" && query.AccountRegionID == "" &&
-		query.ProviderFailureReason == "" && query.DeploymentID == "" && query.ProviderModel == "" {
+	if !attemptFiltered(query) {
 		return true
 	}
 	for _, attempt := range attempts {
@@ -224,25 +238,19 @@ func attemptsMatch(attempts []AttemptEvent, query FailureQuery) bool {
 // same event stream. So a chain that ends in success carries no provider
 // context at all, exactly like a request that never reached an upstream.
 func lastFailure(attempts []AttemptEvent) *FailureContext {
-	if len(attempts) > 0 && attempts[len(attempts)-1].Status == "success" {
+	if len(attempts) == 0 || attempts[len(attempts)-1].Status == "success" {
 		return nil
 	}
-	for position := len(attempts) - 1; position >= 0; position-- {
-		attempt := attempts[position]
-		if attempt.Status == "success" {
-			continue
-		}
-		return &FailureContext{
-			AttemptID: attempt.AttemptID, AttemptNumber: attempt.AttemptNumber,
-			ErrorClass: attempt.ErrorClass, ProviderStatus: attempt.HTTPStatus,
-			ProviderID: attempt.ProviderID, DeploymentID: attempt.DeploymentID,
-			OfferingID: attempt.OfferingID, ProfileID: attempt.ProfileID,
-			AccountRegionID: attempt.AccountRegionID, ProviderModel: attempt.ProviderModel,
-			ProviderCode: attempt.ProviderCode, ProviderFailureReason: attempt.ProviderFailureReason,
-			ProviderRequestID: attempt.ProviderRequestID, FailurePhase: attempt.FailurePhase,
-			Retryable: attempt.Retryable, Ambiguous: attempt.Ambiguous,
-			FailureSemanticsRecorded: attempt.FailureSemanticsRecorded, CompletedAt: attempt.CompletedAt,
-		}
+	attempt := attempts[len(attempts)-1]
+	return &FailureContext{
+		AttemptID: attempt.AttemptID, AttemptNumber: attempt.AttemptNumber,
+		ErrorClass: attempt.ErrorClass, ProviderStatus: attempt.HTTPStatus,
+		ProviderID: attempt.ProviderID, DeploymentID: attempt.DeploymentID,
+		OfferingID: attempt.OfferingID, ProfileID: attempt.ProfileID,
+		AccountRegionID: attempt.AccountRegionID, ProviderModel: attempt.ProviderModel,
+		ProviderCode: attempt.ProviderCode, ProviderFailureReason: attempt.ProviderFailureReason,
+		ProviderRequestID: attempt.ProviderRequestID, FailurePhase: attempt.FailurePhase,
+		Retryable: attempt.Retryable, Ambiguous: attempt.Ambiguous,
+		FailureSemanticsRecorded: attempt.FailureSemanticsRecorded, CompletedAt: attempt.CompletedAt,
 	}
-	return nil
 }

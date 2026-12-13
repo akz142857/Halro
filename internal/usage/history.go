@@ -297,14 +297,31 @@ func (s *HistoryStore) putSealed(bucket *bbolt.Bucket, name, key []byte, value a
 // error, never skipped: a report that silently left rows out would be wrong in
 // a way nobody could see.
 func (s *HistoryStore) getSealed(name, key, raw []byte, target any) error {
+	body, err := s.authenticatedBody(name, key, raw)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(body, target)
+}
+
+func (s *HistoryStore) authenticatedBody(name, key, raw []byte) ([]byte, error) {
 	if len(raw) < historyMACSize {
-		return s.tampered()
+		return nil, s.tampered()
 	}
 	body, tag := raw[:len(raw)-historyMACSize], raw[len(raw)-historyMACSize:]
 	if !hmac.Equal(tag, s.mac(name, key, body)) {
-		return s.tampered()
+		return nil, s.tampered()
 	}
-	return json.Unmarshal(body, target)
+	return body, nil
+}
+
+// Keep the state integrity check even when there is nothing new to commit.
+// The in-memory state was decoded on restore or published by our own commit.
+func (s *HistoryStore) checkState() error {
+	return s.db.View(func(tx *bbolt.Tx) error {
+		_, err := s.authenticatedBody(historyMeta, historyKeyState, tx.Bucket(historyMeta).Get(historyKeyState))
+		return err
+	})
 }
 
 // tampered counts a row that failed authentication and returns the error the

@@ -421,6 +421,30 @@ describe("UsagePage view selection", () => {
 
     expect(await screen.findByRole("tab", { name: "汇总", selected: true })).toBeVisible();
     expect(screen.queryByRole("textbox", { name: "Request ID" })).toBeNull();
+    expect(api.usage).not.toHaveBeenCalled();
+    expect(api.routes).not.toHaveBeenCalled();
+    expect(api.projects).not.toHaveBeenCalled();
+    expect(api.deployments).not.toHaveBeenCalled();
+  });
+
+  it("keeps a drill-down in attempts after clearing its last filter", async () => {
+    window.history.replaceState({}, "", "/admin/usage?project_id=retired");
+    renderUsage();
+    expect(screen.getByRole("combobox", { name: "项目" })).toHaveValue("retired");
+    fireEvent.click(within(screen.getByLabelText("已应用筛选")).getByRole("button", { name: "清除筛选" }));
+    expect(window.location.search).toBe("?tab=attempts");
+    expect(screen.getByRole("tab", { selected: true })).toHaveTextContent("调用明细");
+  });
+
+  it("allows continuing a sparse page without claiming the search is over", async () => {
+    window.history.replaceState({}, "", "/admin/usage?tab=attempts");
+    vi.mocked(api.usage).mockResolvedValueOnce({ items: [], next_cursor: "next" });
+    renderUsage();
+    const more = await screen.findByRole("button", { name: "继续查找" });
+    expect(screen.queryByText("控制台时间窗口内没有调用记录")).toBeNull();
+    fireEvent.click(more);
+    expect(await screen.findByText("控制台时间窗口内没有调用记录")).toBeVisible();
+    expect(vi.mocked(api.usage).mock.calls.at(-1)?.[0]).toContain("cursor=next");
   });
 
   it("opens on the attempt log when the link carries a filter", async () => {

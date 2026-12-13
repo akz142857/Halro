@@ -278,6 +278,10 @@ func (a *Aggregate) Apply(record ledger.Record) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if _, exists := a.eventIDs[record.Event.EventID]; exists {
+		// A re-emitted event has a new ledger position but no new effect.
+		if record.Sequence == a.watermark.Sequence+1 {
+			a.watermark = ledger.Watermark{Generation: record.Generation, Offset: record.Offset, Sequence: record.Sequence}
+		}
 		return nil
 	}
 	if record.Sequence <= a.watermark.Sequence {
@@ -298,35 +302,102 @@ func (a *Aggregate) Apply(record ledger.Record) error {
 			PeriodID:              event.PeriodID,
 			PeriodTimezoneVersion: event.PeriodTimezoneVersion,
 		}}
-		a.requests[event.RequestID] = accumulator
 	}
-	a.dirtyRequests[event.RequestID] = struct{}{}
 	switch event.Kind {
 	case ledger.EventRequestAccepted:
 		accumulator.Summary.AcceptedAt = event.OccurredAt
 	case ledger.EventAttemptStarted:
 		a.started[event.AttemptID] = event.OccurredAt
 		a.dirtyStarted[event.AttemptID] = struct{}{}
-	case ledger.EventAttemptSettled:
-		if err := a.applySettled(record, accumulator); err != nil {
-			return err
-		}
-		if event.CompleteResourceRequest {
-			if err := a.applyFinalized(record, accumulator); err != nil {
-				return err
-			}
-		}
-	case ledger.EventRequestFinalized:
-		if err := a.applyFinalized(record, accumulator); err != nil {
+	case ledger.EventAttemptSettled, ledger.EventRequestFinalized:
+		if err := a.applyCompletion(record, accumulator); err != nil {
 			return err
 		}
 	}
+	if event.Kind == ledger.EventRequestFinalized || event.CompleteResourceRequest {
+		delete(a.requests, event.RequestID)
+	} else {
+		a.requests[event.RequestID] = accumulator
+	}
+	a.dirtyRequests[event.RequestID] = struct{}{}
 	a.rememberEventID(event.EventID)
 	a.watermark = ledger.Watermark{Generation: record.Generation, Offset: record.Offset, Sequence: record.Sequence}
 	return nil
 }
 
-func (a *Aggregate) applySettled(record ledger.Record, accumulator *pendingRequest) error {
+// One record can settle an attempt AND finish a resource request. Stage
+// both on value copies. An error must leave the entire previous prefix
+// flushable, including pending requests and every dimension of the rollup.
+type completion struct {
+	summary                    RequestSummary
+	attempt                    AttemptEvent
+	hour                       hourlyRow
+	totals                     Bucket
+	metrics                    Metrics
+	attemptDelta, requestDelta domain.DailyRollup
+}
+
+func (a *Aggregate) applyCompletion(record ledger.Record, accumulator *pendingRequest) error {
+	event := record.Event
+	hour := event.OccurredAt.UTC().Truncate(time.Hour)
+	next := completion{summary: accumulator.Summary, hour: a.hourly[hour.Unix()], totals: a.totals, metrics: a.metrics}
+	next.hour.Bucket.Hour = hour
+	settled := event.Kind == ledger.EventAttemptSettled
+	final := event.Kind == ledger.EventRequestFinalized || event.CompleteResourceRequest
+	if settled {
+		if err := next.settle(record, a.started[event.AttemptID]); err != nil {
+			return err
+		}
+	}
+	if final {
+		if err := next.finalize(record); err != nil {
+			return err
+		}
+	}
+	if err := a.mergeRollup(event, &next); err != nil {
+		return err
+	}
+	// No fallible work after publishing the rollups.
+	a.hourly[hour.Unix()], a.totals, a.metrics = next.hour, next.totals, next.metrics
+	accumulator.Summary = next.summary
+	if settled {
+		a.batchAttempts = append(a.batchAttempts, next.attempt)
+		if _, ok := a.started[event.AttemptID]; ok {
+			delete(a.started, event.AttemptID)
+			a.dirtyStarted[event.AttemptID] = struct{}{}
+		}
+		if event.Outcome == "success" {
+			for _, key := range []string{
+				successKey(successDeployment, event.DeploymentID),
+				successKey(successRoute, event.RouteID),
+				successKey(successProvider, event.ProviderID),
+			} {
+				if key == "" {
+					continue
+				}
+				if accumulator.Successes == nil {
+					accumulator.Successes = make(map[string]time.Time)
+				}
+				if event.OccurredAt.After(accumulator.Successes[key]) {
+					accumulator.Successes[key] = event.OccurredAt
+				}
+			}
+		}
+	}
+	if final {
+		a.batchSummaries = append(a.batchSummaries, next.summary)
+		if event.Outcome == "success" {
+			for key, at := range accumulator.Successes {
+				if at.After(a.successes[key]) {
+					a.successes[key] = at
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (c *completion) settle(record ledger.Record, startedAt time.Time) error {
 	event := record.Event
 	committedCost, costKnown := event.KnownCommittedMicrosUSD()
 	var committedCostValue *int64
@@ -346,12 +417,11 @@ func (a *Aggregate) applySettled(record ledger.Record, accumulator *pendingReque
 			inputCost, outputCost, fixedCost = &inputValue, &outputValue, &fixedValue
 		}
 	}
-	startedAt := a.started[event.AttemptID]
 	if startedAt.IsZero() {
 		startedAt = event.OccurredAt.Add(-time.Duration(event.LatencyMillis) * time.Millisecond)
 	}
 	cached, cacheWrite, cacheWriteLong := reportedCacheTierCounts(event)
-	attempt := AttemptEvent{
+	c.attempt = AttemptEvent{
 		EventID: event.EventID, RequestID: event.RequestID, AttemptID: event.AttemptID,
 		Sequence: record.Sequence, AttemptNumber: event.AttemptNumber,
 		ProjectID: event.ProjectID, KeyID: event.KeyID, RouteID: event.RouteID,
@@ -382,8 +452,7 @@ func (a *Aggregate) applySettled(record ledger.Record, accumulator *pendingReque
 		LatencyMillis:            event.LatencyMillis, RetryCount: event.RetryCount,
 		FallbackCount: event.FallbackCount,
 	}
-	a.batchAttempts = append(a.batchAttempts, attempt)
-	summary := &accumulator.Summary
+	summary := &c.summary
 	if err := addInt64(&summary.Attempts, 1); err != nil {
 		return err
 	}
@@ -404,24 +473,6 @@ func (a *Aggregate) applySettled(record ledger.Record, accumulator *pendingReque
 	if int64(event.FallbackCount) > summary.Fallbacks {
 		summary.Fallbacks = int64(event.FallbackCount)
 	}
-	if event.Outcome == "success" {
-		for _, key := range []string{
-			successKey(successDeployment, event.DeploymentID),
-			successKey(successRoute, event.RouteID),
-			successKey(successProvider, event.ProviderID),
-		} {
-			if key == "" {
-				continue
-			}
-			if accumulator.Successes == nil {
-				accumulator.Successes = make(map[string]time.Time)
-			}
-			if event.OccurredAt.After(accumulator.Successes[key]) {
-				accumulator.Successes[key] = event.OccurredAt
-			}
-		}
-	}
-
 	// The same contribution goes to the hour it finished in and to the running
 	// totals, so the two can never disagree about one attempt.
 	var contribution Bucket
@@ -445,75 +496,53 @@ func (a *Aggregate) applySettled(record ledger.Record, accumulator *pendingReque
 	if event.CostEstimated && costKnown {
 		contribution.EstimatedCostMicrosUSD = committedCost
 	}
-	hour := event.OccurredAt.UTC().Truncate(time.Hour)
-	row := a.hourly[hour.Unix()]
-	if err := row.add(hourlyRow{Bucket: contribution}); err != nil {
+	if err := c.hour.add(hourlyRow{Bucket: contribution}); err != nil {
 		return err
 	}
-	row.Bucket.Hour = hour
-	a.hourly[hour.Unix()] = row
-	if err := a.totals.add(contribution); err != nil {
+	if err := c.totals.add(contribution); err != nil {
 		return err
 	}
 
 	if !costKnown {
-		a.metrics.UnknownAttempts++
+		c.metrics.UnknownAttempts++
 	}
 	if !event.CompleteResourceRequest {
 		if event.Outcome != "success" {
-			a.metrics.AttemptsError++
+			c.metrics.AttemptsError++
 		} else {
-			a.metrics.AttemptsSuccess++
+			c.metrics.AttemptsSuccess++
 		}
-		if err := addUint64(&a.metrics.AttemptLatencyMillis, uint64(event.LatencyMillis)); err != nil {
+		if err := addUint64(&c.metrics.AttemptLatencyMillis, uint64(event.LatencyMillis)); err != nil {
 			return err
 		}
-		recordLatency(&a.metrics.AttemptLatencyBuckets, uint64(event.LatencyMillis))
+		recordLatency(&c.metrics.AttemptLatencyBuckets, uint64(event.LatencyMillis))
 	}
-	if err := addUint64(&a.metrics.InputTokens, uint64(event.ProviderInputTokens)); err != nil {
+	if err := addUint64(&c.metrics.InputTokens, uint64(event.ProviderInputTokens)); err != nil {
 		return err
 	}
-	if err := addUint64(&a.metrics.OutputTokens, uint64(event.ProviderOutputTokens)); err != nil {
+	if err := addUint64(&c.metrics.OutputTokens, uint64(event.ProviderOutputTokens)); err != nil {
 		return err
 	}
-	if err := addUint64(&a.metrics.CostMicrosUSD, uint64(committedCost)); err != nil {
+	if err := addUint64(&c.metrics.CostMicrosUSD, uint64(committedCost)); err != nil {
 		return err
 	}
-	if err := a.addAttemptRollup(event, record.Sequence, committedCost, costKnown); err != nil {
-		return err
-	}
-	if _, ok := a.started[event.AttemptID]; ok {
-		delete(a.started, event.AttemptID)
-		a.dirtyStarted[event.AttemptID] = struct{}{}
-	}
+	c.attemptDelta = attemptRollup(event, record.Sequence, committedCost, costKnown)
 	return nil
 }
 
-func (a *Aggregate) applyFinalized(record ledger.Record, accumulator *pendingRequest) error {
+func (c *completion) finalize(record ledger.Record) error {
 	event := record.Event
-	summary := accumulator.Summary
+	summary := &c.summary
 	summary.Outcome = event.Outcome
 	summary.CompletedAt = event.OccurredAt
 	summary.Sequence = record.Sequence
-	a.batchSummaries = append(a.batchSummaries, summary)
-	delete(a.requests, event.RequestID)
-	if event.Outcome == "success" {
-		for key, at := range accumulator.Successes {
-			if at.After(a.successes[key]) {
-				a.successes[key] = at
-			}
-		}
-	}
-
 	var latencyMillis uint64
 	// A job can settle days after admission and carries no HTTP request latency.
 	latencyKnown := !event.CompleteResourceRequest && !summary.AcceptedAt.IsZero() && event.OccurredAt.After(summary.AcceptedAt)
 	if latencyKnown {
 		latencyMillis = uint64(event.OccurredAt.Sub(summary.AcceptedAt).Milliseconds())
 	}
-	hour := event.OccurredAt.UTC().Truncate(time.Hour)
-	row := a.hourly[hour.Unix()]
-	row.Bucket.Hour = hour
+	row := &c.hour
 	if err := addInt64(&row.Bucket.Requests, 1); err != nil {
 		return err
 	}
@@ -532,27 +561,24 @@ func (a *Aggregate) applyFinalized(record ledger.Record, accumulator *pendingReq
 			row.RequestLatencyBuckets[index]++
 		}
 	}
-	a.hourly[hour.Unix()] = row
-	if err := addInt64(&a.totals.Requests, 1); err != nil {
+	if err := addInt64(&c.totals.Requests, 1); err != nil {
 		return err
 	}
 	if !event.CompleteResourceRequest {
 		if event.Outcome == "success" {
-			a.metrics.RequestsSuccess++
+			c.metrics.RequestsSuccess++
 		} else {
-			a.metrics.RequestsError++
+			c.metrics.RequestsError++
 		}
 	}
 	if latencyKnown {
-		if err := addUint64(&a.metrics.RequestLatencyMillis, latencyMillis); err != nil {
+		if err := addUint64(&c.metrics.RequestLatencyMillis, latencyMillis); err != nil {
 			return err
 		}
-		recordLatency(&a.metrics.RequestLatencyBuckets, latencyMillis)
+		recordLatency(&c.metrics.RequestLatencyBuckets, latencyMillis)
 	}
-	if err := a.addRequestRollup(event, record.Sequence, latencyMillis, latencyKnown); err != nil {
-		return err
-	}
-	return addUint64(&a.metrics.Fallbacks, uint64(summary.Fallbacks))
+	c.requestDelta = requestRollup(event, record.Sequence, latencyMillis, latencyKnown)
+	return addUint64(&c.metrics.Fallbacks, uint64(summary.Fallbacks))
 }
 
 // PendingRecords reports how many rows wait for the next flush.
@@ -580,6 +606,9 @@ func (a *Aggregate) Flush() error {
 	defer a.flushMu.Unlock()
 	batch, empty := a.takeBatch()
 	if empty {
+		if a.committed.Sequence != 0 {
+			return a.history.checkState()
+		}
 		return nil
 	}
 	if err := a.history.commit(batch); err != nil {
@@ -611,7 +640,9 @@ func (a *Aggregate) HistoryStats() HistoryStats {
 func (a *Aggregate) takeBatch() (*historyBatch, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.watermark.Sequence == 0 {
+	// Even a pending-only or governance event advances the watermark.
+	// Counting rows would miss those. Failed commits never advance committed.
+	if a.watermark == a.committed {
 		return nil, true
 	}
 	batch := &historyBatch{

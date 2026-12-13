@@ -1,5 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useMutation } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import type { Translate } from "../i18n";
 import { api, ApiError } from "../api";
@@ -60,7 +59,7 @@ export function FailureDetailDrawer({ title, facts, advice, identifiersUnrecorde
         )}
         {links && <p className="failure-links">{links}</p>}
 
-        {requestID && <CapturedPayload requestID={requestID} />}
+        {requestID && <CapturedPayload key={requestID} requestID={requestID} />}
       </div>
 
       {/* A sibling of the body, not the last thing inside it: the drawer pins
@@ -155,19 +154,15 @@ export function providerAttributionFacts(
 // wrote, the server audits every read of it, and loading it on open would file
 // an audit record for every failure an operator merely looked at.
 //
-// It is not retained — `gcTime: 0` evicts it as soon as the drawer unmounts,
-// which is the browser-side version of the storage decision this feature was
-// careful about. It does live in the query cache while the drawer is open;
-// there is nowhere else for it to be.
+// Each read creates an audit event. A user-triggered mutation gives the
+// open drawer its own result and never re-fetches on reconnect or cache
+// invalidation. Do not queue an offline reveal for automatic replay.
 function CapturedPayload({ requestID }: { requestID: string }) {
   const { t } = useTranslation();
-  const [requested, setRequested] = useState(false);
-  const payload = useQuery({
-    queryKey: ["usage-failure-payload", requestID],
-    queryFn: () => api.usageFailurePayload(requestID),
-    enabled: requested,
+  const payload = useMutation({
+    mutationFn: () => api.usageFailurePayload(requestID),
     gcTime: 0,
-    staleTime: 0,
+    networkMode: "always",
     retry: false,
   });
   const failure = payload.isError ? payloadReadFailure(payload.error, t) : undefined;
@@ -175,20 +170,20 @@ function CapturedPayload({ requestID }: { requestID: string }) {
   return (
     <section className="payload-panel">
       <h3>{t("usage.failures.payloadHeading")}</h3>
-      {!requested && (
+      {payload.isIdle && (
         <>
           <p className="payload-note">{t("usage.failures.payloadWarning")}</p>
-          <button type="button" className="button secondary" onClick={() => setRequested(true)}>
+          <button type="button" className="button secondary" onClick={() => payload.mutate()}>
             {t("usage.failures.revealPayload")}
           </button>
         </>
       )}
-      {requested && payload.isPending && <Loading />}
-      {requested && failure && (
+      {payload.isPending && <Loading />}
+      {failure && (
         <div role="alert">
           <p className="payload-note">{failure.message}</p>
           {failure.action === "retry" && (
-            <button type="button" className="button secondary" onClick={() => void payload.refetch()}>
+            <button type="button" className="button secondary" onClick={() => payload.mutate()}>
               {t("common.retry")}
             </button>
           )}
@@ -197,7 +192,7 @@ function CapturedPayload({ requestID }: { requestID: string }) {
           )}
         </div>
       )}
-      {requested && payload.data && (
+      {payload.data && (
         <>
           <PayloadSection
             label={t("usage.failures.payloadGatewayRequest")}

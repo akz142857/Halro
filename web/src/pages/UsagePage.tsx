@@ -1,13 +1,14 @@
+import { historyPage, UsageContinuation, useUsageFilters } from "./UsageHistory";
 import { moveSelection } from "../keyboard";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
+import { useMemo, useState, type KeyboardEvent } from "react";
 import { api } from "../api";
-import { EmptyState, ErrorState, Loading, LoadMore, Modal, PageHeader, StatusDot } from "../components";
+import { EmptyState, ErrorState, Loading, Modal, PageHeader, StatusDot } from "../components";
 import { compactNumber, exactNumber, money, useInstantFormatter } from "../format";
 import type { Translate } from "../i18n";
 import { Link, navigate } from "../navigation";
 import { useTranslation } from "react-i18next";
-import { isoToZonedInput, useAccountingTimeZone, zonedInputToISO } from "../timezone";
+import { isoToZonedInput, zonedInputToISO } from "../timezone";
 import { FailureDetailDrawer, providerAttributionFacts, providerIdentifierFacts } from "./FailureDetailDrawer";
 import { UsageFailuresPanel } from "./UsageFailuresPanel";
 import { UsageSummaryPanel } from "./UsageSummaryPanel";
@@ -19,15 +20,6 @@ import { FilterChips, ListRefresh, ListViews, useListQuery } from "../ListContro
 const usageTabs = ["summary", "failures", "attempts"] as const;
 type UsageTab = (typeof usageTabs)[number];
 type UsageTimeRange = "all" | "today" | "1h" | "24h" | "7d" | "custom";
-
-function useDebouncedValue<T>(value: T, delay = 300) {
-  const [debounced, setDebounced] = useState(value);
-  useEffect(() => {
-    const timer = window.setTimeout(() => setDebounced(value), delay);
-    return () => window.clearTimeout(timer);
-  }, [delay, value]);
-  return debounced;
-}
 
 function hasAbsoluteRange(params: URLSearchParams) {
   return Boolean(params.get("start") || params.get("end"));
@@ -41,8 +33,7 @@ const attemptFilterParams = [
   "status", "start", "end", "time_range",
 ];
 
-function usageTabFromURL(): UsageTab {
-  const params = new URLSearchParams(window.location.search);
+function usageTabFromURL(params: URLSearchParams): UsageTab {
   const requested = params.get("tab");
   if (usageTabs.includes(requested as UsageTab)) return requested as UsageTab;
   return attemptFilterParams.some((name) => params.get(name)) ? "attempts" : "summary";
@@ -53,98 +44,8 @@ const usagePanelID = (tab: UsageTab) => `usage-panel-${tab}`;
 
 export function UsagePage() {
   const { t } = useTranslation();
-  const { params, update } = useListQuery();
-  const tab = usageTabFromURL();
-  const dateTime = useInstantFormatter();
-  // Every project ever billed can show up in Usage history, including a
-  // disabled or since-deleted one, so this list is unfiltered — narrowing it
-  // to "currently enabled" would make an old project's calls unfindable.
-  const projects = useQuery({ queryKey: ["projects"], queryFn: api.projects });
-  // The model filter matches the requested model exactly (internal/usage,
-  // query.go), so the free-text box it replaces answered every typo with an
-  // empty table and no way to tell that apart from "no calls yet". The public
-  // aliases come from the routes, which is what a caller is able to ask for.
-  const routes = useQuery({ queryKey: ["routes"], queryFn: api.routes });
-  // Names for the deployment each attempt actually ran on. A deleted deployment
-  // is absent from this list and its history is not, so every read falls back to
-  // the ID — which is the value the ledger and the Parquet partitions carry, and
-  // the one to correlate with.
-  const deployments = useQuery({ queryKey: ["deployments"], queryFn: api.deployments });
-  const projectNames = useMemo(
-    () => Object.fromEntries((projects.data?.items ?? []).map((project) => [project.id, project.name])),
-    [projects.data?.items],
-  );
-  const deploymentNames = useMemo(
-    () => Object.fromEntries((deployments.data?.items ?? []).map((item) => [item.id, item.name])),
-    [deployments.data?.items],
-  );
-  const field = (key: string): [string, (value: string) => void] => [params.get(key) ?? "", (value) => update({ [key]: value })];
-  const [status, setStatus] = field("status");
-  const [model, setModel] = field("model");
-  const [providerModel, setProviderModel] = field("provider_model");
-  const [providerID, setProviderID] = field("provider_id");
-  const [offeringID, setOfferingID] = field("offering_id");
-  const [requestID, setRequestID] = field("request_id");
-  const [projectID, setProjectID] = field("project_id");
-  const [deploymentID, setDeploymentID] = field("deployment_id");
-  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
-  const timeZone = useAccountingTimeZone();
-  const requestedRange = params.get("time_range") as UsageTimeRange;
-  const timeRange: UsageTimeRange = ["today", "1h", "24h", "7d"].includes(requestedRange) && hasAbsoluteRange(params) ? requestedRange : hasAbsoluteRange(params) || requestedRange === "custom" ? "custom" : "all";
-  const start = isoToZonedInput(params.get("start") ?? undefined, timeZone);
-  const end = isoToZonedInput(params.get("end") ?? undefined, timeZone);
-  const setStart = (value: string) => update({ start: value ? zonedInputToISO(value, timeZone) : "", time_range: "custom" });
-  const setEnd = (value: string) => update({ end: value ? zonedInputToISO(value, timeZone) : "", time_range: "custom" });
-  // Keep exact instants from deep links and shortcuts. datetime-local fields
-  // display minutes, but must not truncate the query until the operator edits.
-  const startInstant = start ? new Date(params.get("start")!).toISOString() : "";
-  const endInstant = end ? new Date(params.get("end")!).toISOString() : "";
-  const debouncedRequestID = useDebouncedValue(requestID);
-  const debouncedProviderModel = useDebouncedValue(providerModel);
-  const usage = useInfiniteQuery({
-    queryKey: ["usage", status, model, debouncedProviderModel, providerID, offeringID, deploymentID, debouncedRequestID, projectID, startInstant, endInstant],
-    initialPageParam: "",
-    queryFn: ({ pageParam }) => api.usage(`?${new URLSearchParams({
-      limit: "100", ...(status ? { status } : {}), ...(model ? { model } : {}), ...(debouncedRequestID ? { request_id: debouncedRequestID } : {}),
-      ...(projectID ? { project_id: projectID } : {}),
-      ...(providerID ? { provider_id: providerID } : {}),
-      ...(offeringID ? { offering_id: offeringID } : {}),
-      ...(deploymentID ? { deployment_id: deploymentID } : {}),
-      ...(debouncedProviderModel ? { provider_model: debouncedProviderModel } : {}),
-      ...(startInstant ? { start: startInstant } : {}),
-      ...(endInstant ? { end: endInstant } : {}),
-      ...(pageParam ? { cursor: pageParam } : {}),
-    })}`),
-    getNextPageParam: (page) => page.next_cursor || undefined,
-  });
-  const attempts = usage.data?.pages.flatMap((page) => page.items) ?? [];
-  const activeFilterCount = [requestID, projectID, model, deploymentID, providerModel, status, providerID, offeringID]
-    .filter(Boolean).length + (start || end ? 1 : 0);
-  const clearFilters = () => update(Object.fromEntries(attemptFilterParams.map((key) => [key, ""])));
-  const selectTimeRange = (next: UsageTimeRange) => {
-    if (next === "custom") { update({ time_range: "custom" }); return; }
-    if (next === "all") { update({ start: "", end: "", time_range: "" }); return; }
-    const now = new Date();
-    const duration = next === "1h" ? 3600000 : next === "24h" ? 86400000 : 7 * 86400000;
-    const from = next === "today"
-      ? zonedInputToISO(`${isoToZonedInput(now.toISOString(), timeZone).slice(0, 10)}T00:00`, timeZone)
-      : new Date(now.getTime() - duration).toISOString();
-    update({ start: from, end: now.toISOString(), time_range: next }, false);
-  };
-  // A route that has since been deleted still has history, and its alias would
-  // otherwise be unreachable from here — the same reason the project list above
-  // is left unfiltered. The models actually present in the loaded rows are
-  // folded in, and so is the current selection, because a select whose value is
-  // absent from its options renders blank and looks like no filter is applied.
-  const models = useMemo(() => {
-    const aliases = new Set<string>();
-    for (const route of routes.data?.items ?? []) if (route.public_model) aliases.add(route.public_model);
-    for (const page of usage.data?.pages ?? []) {
-      for (const attempt of page.items) if (attempt.requested_model) aliases.add(attempt.requested_model);
-    }
-    if (model) aliases.add(model);
-    return [...aliases].sort((left, right) => left.localeCompare(right));
-  }, [routes.data?.items, usage.data?.pages, model]);
+  const { params } = useListQuery();
+  const tab = usageTabFromURL(params);
   const selectTab = (next: UsageTab) => {
     if (next === tab) return;
     const url = new URL(window.location.href);
@@ -157,41 +58,6 @@ export function UsagePage() {
     selectTab(usageTabs[next]);
     document.getElementById(usageTabID(usageTabs[next]))?.focus();
   };
-  const renderFilterFields = (showAdvanced: boolean) => (
-    <UsageAttemptFilterFields
-      projects={projects.data?.items ?? []}
-      deployments={deployments.data?.items ?? []}
-      models={models}
-      requestID={requestID} setRequestID={setRequestID}
-      projectID={projectID} setProjectID={setProjectID}
-      model={model} setModel={setModel}
-      status={status} setStatus={setStatus}
-      timeRange={timeRange} setTimeRange={selectTimeRange}
-      start={start} setStart={setStart}
-      end={end} setEnd={setEnd}
-      deploymentID={deploymentID} setDeploymentID={setDeploymentID}
-      providerModel={providerModel} setProviderModel={setProviderModel}
-      deploymentNames={deploymentNames}
-      showAdvanced={showAdvanced}
-    />
-  );
-  const appliedFilters = [
-    requestID ? { key: "request", label: `${t("usage.requestID")}: ${requestID}`, clear: () => setRequestID("") } : null,
-    projectID ? { key: "project", label: `${t("usage.project")}: ${projectNames[projectID] || projectID}`, clear: () => setProjectID("") } : null,
-    model ? { key: "model", label: `${t("usage.model")}: ${model}`, clear: () => setModel("") } : null,
-    status ? { key: "status", label: `${t("usage.status")}: ${status === "success" ? t("usage.success") : t("usage.error")}`, clear: () => setStatus("") } : null,
-    start || end ? {
-      key: "time", label: `${t("usage.timeRange")}: ${timeRange === "custom" ? `${start || "…"} – ${end || "…"}` : t(`usage.timeRanges.${timeRange}`)}`,
-      clear: () => selectTimeRange("all"),
-    } : null,
-    deploymentID ? { key: "deployment", label: `${t("usage.deployment")}: ${deploymentNames[deploymentID] || deploymentID}`, clear: () => setDeploymentID("") } : null,
-    providerModel ? { key: "provider-model", label: `${t("usage.actualModel")}: ${providerModel}`, clear: () => setProviderModel("") } : null,
-    providerID ? { key: "provider", label: t("usage.providerFilter", { provider: providerID }), clear: () => setProviderID("") } : null,
-    offeringID ? {
-      key: "offering", label: t("usage.offeringFilter", { offering: t(`providers.offerings.${offeringID}`, { defaultValue: offeringID }) }),
-      clear: () => setOfferingID(""),
-    } : null,
-  ].filter((filter): filter is { key: string; label: string; clear: () => void } => filter !== null);
   return (
     <>
       <PageHeader
@@ -223,15 +89,130 @@ export function UsagePage() {
         </section>
       )}
       {tab === "attempts" && (
-      <section className="usage-attempts-panel" role="tabpanel" id={usagePanelID("attempts")} aria-labelledby={usageTabID("attempts")}>
-      <div className="list-workbench">
+        <section className="usage-attempts-panel" role="tabpanel" id={usagePanelID("attempts")} aria-labelledby={usageTabID("attempts")}>
+          <UsageAttemptsPanel />
+        </section>
+      )}
+    </>
+  );
+}
+
+function UsageAttemptsPanel() {
+  const { t } = useTranslation();
+  const {
+    params, update, field, timeZone, query, editing,
+    requestID, setRequestID, projectID, setProjectID, deploymentID, setDeploymentID,
+    providerID, setProviderID, offeringID, setOfferingID, model, setModel,
+    providerModel, setProviderModel, start, setStart, end, setEnd,
+  } = useUsageFilters("attempts");
+  const dateTime = useInstantFormatter();
+  // Every project ever billed can show up in Usage history, including a
+  // disabled or since-deleted one, so this list is unfiltered — narrowing it
+  // to "currently enabled" would make an old project's calls unfindable.
+  const projects = useQuery({ queryKey: ["projects"], queryFn: api.projects });
+  // The model filter matches the requested model exactly (internal/usage,
+  // query.go), so the free-text box it replaces answered every typo with an
+  // empty table and no way to tell that apart from "no calls yet". The public
+  // aliases come from the routes, which is what a caller is able to ask for.
+  const routes = useQuery({ queryKey: ["routes"], queryFn: api.routes });
+  // Names for the deployment each attempt actually ran on. A deleted deployment
+  // is absent from this list and its history is not, so every read falls back to
+  // the ID — which is the value the ledger and the Parquet partitions carry, and
+  // the one to correlate with.
+  const deployments = useQuery({ queryKey: ["deployments"], queryFn: api.deployments });
+  const projectNames = useMemo(
+    () => Object.fromEntries((projects.data?.items ?? []).map((project) => [project.id, project.name])),
+    [projects.data?.items],
+  );
+  const deploymentNames = useMemo(
+    () => Object.fromEntries((deployments.data?.items ?? []).map((item) => [item.id, item.name])),
+    [deployments.data?.items],
+  );
+  const [status, setStatus] = field("status");
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const requestedRange = params.get("time_range") as UsageTimeRange;
+  const timeRange: UsageTimeRange = ["today", "1h", "24h", "7d"].includes(requestedRange) && hasAbsoluteRange(params) ? requestedRange : hasAbsoluteRange(params) || requestedRange === "custom" ? "custom" : "all";
+  if (status) query.set("status", status);
+  const search = query.toString();
+  const usage = useInfiniteQuery({
+    queryKey: ["usage", search],
+    enabled: !editing,
+    initialPageParam: "",
+    queryFn: ({ pageParam }) => api.usage(historyPage(search, pageParam)),
+    getNextPageParam: (page) => page.next_cursor || undefined,
+  });
+  const attempts = useMemo(() => usage.data?.pages.flatMap((page) => page.items) ?? [], [usage.data]);
+  const activeFilterCount = [requestID, projectID, model, deploymentID, providerModel, status, providerID, offeringID]
+    .filter(Boolean).length + (start || end ? 1 : 0);
+  const clearFilters = () => update(Object.fromEntries(attemptFilterParams.map((key) => [key, ""])));
+  const selectTimeRange = (next: UsageTimeRange) => {
+    if (next === "custom") { update({ time_range: "custom" }); return; }
+    if (next === "all") { update({ start: "", end: "", time_range: "" }); return; }
+    const now = new Date();
+    const duration = next === "1h" ? 3600000 : next === "24h" ? 86400000 : 7 * 86400000;
+    const from = next === "today"
+      ? zonedInputToISO(`${isoToZonedInput(now.toISOString(), timeZone).slice(0, 10)}T00:00`, timeZone)
+      : new Date(now.getTime() - duration).toISOString();
+    update({ start: from, end: now.toISOString(), time_range: next }, false);
+  };
+  // A route that has since been deleted still has history, and its alias would
+  // otherwise be unreachable from here — the same reason the project list above
+  // is left unfiltered. The models actually present in the loaded rows are
+  // folded in, and so is the current selection, because a select whose value is
+  // absent from its options renders blank and looks like no filter is applied.
+  const models = useMemo(() => {
+    const aliases = new Set<string>();
+    for (const route of routes.data?.items ?? []) if (route.public_model) aliases.add(route.public_model);
+    for (const page of usage.data?.pages ?? []) {
+      for (const attempt of page.items) if (attempt.requested_model) aliases.add(attempt.requested_model);
+    }
+    if (model) aliases.add(model);
+    return [...aliases].sort((left, right) => left.localeCompare(right));
+  }, [routes.data?.items, usage.data?.pages, model]);
+  const renderFilterFields = (showAdvanced: boolean) => (
+    <UsageAttemptFilterFields
+      projects={projects.data?.items ?? []}
+      deployments={deployments.data?.items ?? []}
+      models={models}
+      requestID={requestID} setRequestID={setRequestID}
+      projectID={projectID} setProjectID={setProjectID}
+      model={model} setModel={setModel}
+      status={status} setStatus={setStatus}
+      timeRange={timeRange} setTimeRange={selectTimeRange}
+      start={start} setStart={setStart}
+      end={end} setEnd={setEnd}
+      deploymentID={deploymentID} setDeploymentID={setDeploymentID}
+      providerModel={providerModel} setProviderModel={setProviderModel}
+      deploymentNames={deploymentNames}
+      showAdvanced={showAdvanced}
+    />
+  );
+  const appliedFilters = [
+    requestID ? { key: "request", label: `${t("usage.requestID")}: ${requestID}`, clear: () => setRequestID("") } : null,
+    projectID ? { key: "project", label: `${t("usage.project")}: ${projectNames[projectID] || projectID}`, clear: () => setProjectID("") } : null,
+    model ? { key: "model", label: `${t("usage.model")}: ${model}`, clear: () => setModel("") } : null,
+    status ? { key: "status", label: `${t("usage.status")}: ${status === "success" ? t("usage.success") : status === "error" ? t("usage.error") : status}`, clear: () => setStatus("") } : null,
+    start || end ? {
+      key: "time", label: `${t("usage.timeRange")}: ${timeRange === "custom" ? `${start || "…"} – ${end || "…"}` : t(`usage.timeRanges.${timeRange}`)}`,
+      clear: () => selectTimeRange("all"),
+    } : null,
+    deploymentID ? { key: "deployment", label: `${t("usage.deployment")}: ${deploymentNames[deploymentID] || deploymentID}`, clear: () => setDeploymentID("") } : null,
+    providerModel ? { key: "provider-model", label: `${t("usage.actualModel")}: ${providerModel}`, clear: () => setProviderModel("") } : null,
+    providerID ? { key: "provider", label: t("usage.providerFilter", { provider: providerID }), clear: () => setProviderID("") } : null,
+    offeringID ? {
+      key: "offering", label: t("usage.offeringFilter", { offering: t(`providers.offerings.${offeringID}`, { defaultValue: offeringID }) }),
+      clear: () => setOfferingID(""),
+    } : null,
+  ].filter((filter): filter is { key: string; label: string; clear: () => void } => filter !== null);
+  return (
+    <div className="list-workbench">
       <ListViews label={t("listControls.views")} value={status || "all"} items={[
         { key: "all", label: t("listControls.all"), icon: "all" },
         { key: "error", label: t("listControls.failures"), icon: "error" },
         { key: "success", label: t("usage.success"), icon: "check" },
       ]} onChange={(value) => update({ status: value === "all" ? "" : value }, false)} trailing={<><div className="list-time-views">
         {(["today", "1h"] as const).map((range) => <button type="button" className="list-view" key={range} aria-pressed={timeRange === range} onClick={() => selectTimeRange(range)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8v4l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" /></svg>{t(`usage.timeRanges.${range}`)}</button>)}
-      </div><ListRefresh busy={usage.isFetching} onRefresh={() => { if (["today", "1h", "24h", "7d"].includes(timeRange)) selectTimeRange(timeRange); else void usage.refetch(); }} /></>} />
+      </div><ListRefresh busy={editing || usage.isFetching} onRefresh={() => { if (["today", "1h", "24h", "7d"].includes(timeRange)) selectTimeRange(timeRange); else void usage.refetch(); }} /></>} />
       <div className="usage-filter-panel">
         <div className="usage-filter-content" id="usage-attempt-filters">
           <div className="usage-filter-toolbar">
@@ -265,7 +246,7 @@ export function UsagePage() {
       {/* Filtering to nothing rendered a table with only a header, which reads
           as a broken page rather than as an answer. Every other list here says
           so in words. */}
-      {usage.data && attempts.length === 0 && (
+      {usage.data && !usage.isError && !usage.hasNextPage && attempts.length === 0 && (
         <EmptyState
           title={t(activeFilterCount ? "usage.emptyTitle" : "usage.noCallsTitle")}
           action={activeFilterCount > 0 ? <button type="button" className="button ghost" onClick={clearFilters}>{t("usage.clearFilters")}</button> : undefined}
@@ -349,18 +330,12 @@ export function UsagePage() {
               ))}
             </tbody>
           </table>
-          {/* The shared control, so this list pages on scroll like the others
-              rather than only on a click. */}
-          {usage.hasNextPage && (
-            <LoadMore label={t("common.loadMore")} busy={usage.isFetchingNextPage} onLoad={() => usage.fetchNextPage()} />
-          )}
           </div>
         </div>
       )}
-      </div>
-      </section>
-      )}
-    </>
+      {usage.hasNextPage && <UsageContinuation sparse={!usage.data?.pages.at(-1)?.items.length}
+        busy={editing || usage.isFetching} load={() => void usage.fetchNextPage({ cancelRefetch: false })} />}
+    </div>
   );
 }
 
@@ -395,6 +370,7 @@ function UsageAttemptFilterFields({
           <span>{t("usage.project")}</span>
           <select value={projectID} onChange={(event) => setProjectID(event.target.value)}>
             <option value="">{t("usage.all")}</option>
+            {projectID && !projects.some((project) => project.id === projectID) && <option value={projectID}>{projectID}</option>}
             {projects.map((project) => <option key={project.id} value={project.id}>{project.name || project.id}</option>)}
           </select>
         </label>
@@ -411,6 +387,7 @@ function UsageAttemptFilterFields({
             <option value="">{t("usage.all")}</option>
             <option value="success">{t("usage.success")}</option>
             <option value="error">{t("usage.error")}</option>
+            {status && !["success", "error"].includes(status) && <option value={status}>{status}</option>}
           </select>
         </label>
         <label>

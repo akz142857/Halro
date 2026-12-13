@@ -107,9 +107,6 @@ func (a *Aggregate) QueryAttempts(query AttemptQuery) (AttemptPage, error) {
 		scanned := 0
 		consider := func(attempt AttemptEvent) error {
 			scanned++
-			if pastStart(attempt.CompletedAt, query.Start) {
-				return errStopWalk
-			}
 			if attemptMatches(attempt, query) {
 				page.Attempts = append(page.Attempts, attempt)
 				if len(page.Attempts) == query.Limit+1 {
@@ -163,14 +160,15 @@ func (a *Aggregate) QueryAttempts(query AttemptQuery) (AttemptPage, error) {
 	return page, nil
 }
 
-// startSlack is how far before a query's start a backward walk keeps reading.
-// Rows are walked in ledger order, which follows completion time closely but
-// not exactly — two requests finishing together can be appended in either
-// order — so the walk stops only once it is well past the start.
-const startSlack = time.Hour
-
-func pastStart(completed, start time.Time) bool {
-	return !start.IsZero() && completed.Before(start.Add(-startSlack))
+// Ledger order need not follow completion time. Time bounds are predicates,
+// never a reason to terminate the walk. The scan budget bounds sparse pages.
+// "error" is the console's failure group, including a failed fallback step.
+// Individual ledger outcomes are still available for exact filtering.
+func statusMatches(status, filter string) bool {
+	if filter == "error" {
+		return status != "success"
+	}
+	return filter == "" || status == filter
 }
 
 func attemptMatches(attempt AttemptEvent, query AttemptQuery) bool {
@@ -185,7 +183,7 @@ func attemptMatches(attempt AttemptEvent, query AttemptQuery) bool {
 		query.RequestID != "" && attempt.RequestID != query.RequestID ||
 		query.RequestedModel != "" && attempt.RequestedModel != query.RequestedModel ||
 		query.ProviderModel != "" && attempt.ProviderModel != query.ProviderModel ||
-		query.Status != "" && attempt.Status != query.Status ||
+		!statusMatches(attempt.Status, query.Status) ||
 		!query.Start.IsZero() && attempt.CompletedAt.Before(query.Start) ||
 		!query.End.IsZero() && !attempt.CompletedAt.Before(query.End))
 }
@@ -203,21 +201,11 @@ func (a *Aggregate) RequestDetail(requestID string) (RequestDetail, bool, error)
 	}
 	err := a.history.db.View(func(tx *bbolt.Tx) error {
 		if !found {
-			raw := tx.Bucket(historyRequestIndex).Get([]byte(requestID))
-			if raw == nil {
-				return nil
-			}
-			if len(raw) != 8 {
-				return a.history.tampered()
-			}
-			summary, err := a.history.summaryAt(tx, binary.BigEndian.Uint64(raw))
-			if err != nil {
+			var err error
+			result.Summary, found, err = a.history.summaryByID(tx, requestID)
+			if err != nil || !found {
 				return err
 			}
-			if summary.RequestID != requestID {
-				return a.history.tampered()
-			}
-			result.Summary, found = summary, true
 		}
 		attempts, err := a.history.requestAttempts(tx, requestID)
 		result.Attempts = attempts

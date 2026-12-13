@@ -1062,5 +1062,7 @@ function moveTab<T extends string>(event: KeyboardEvent<HTMLButtonElement>, item
   if (nextIndex < 0) return;
   const next = items[nextIndex];
   select(next);
-  requestAnimationFrame(() => document.getElementById(idPrefix + "-" + next)?.focus());
+  // Both tabs are mounted. Deferring focus steals the next keystroke
+  // when the operator has already moved into the panel.
+  document.getElementById(idPrefix + "-" + next)?.focus();
 }

@@ -164,6 +164,16 @@ async function inspect(page) {
       documentHeight: document.documentElement.scrollHeight,
       overflow: document.documentElement.scrollWidth > width + 1,
       // An implicit second column can squeeze the actions without overflowing the page.
+      squeezedRefresh: [...document.querySelectorAll('.usage-filter-row > .list-refresh')].filter(shown).some((button) => {
+        const fields = button.parentElement.querySelector('.usage-filter-grid');
+        const range = document.createRange();
+        range.selectNodeContents(button.lastChild);
+        const box = button.getBoundingClientRect();
+        return range.getClientRects().length > 1 || [...fields.querySelectorAll('input,select')].some((control) => {
+          const rect = control.getBoundingClientRect();
+          return rect.right > box.left && rect.left < box.right && rect.bottom > box.top && rect.top < box.bottom;
+        });
+      }),
       squeezedEndpoint: width <= 480 && [...document.querySelectorAll('.provider-row')].filter(shown).some((row) => {
         const endpoint = row.querySelector('.provider-fact-endpoint');
         return !endpoint || !shown(endpoint) || endpoint.clientWidth < row.clientWidth * 0.75;
@@ -233,6 +243,7 @@ async function runCase(context, scenario, locale, appearance, viewport, extra = 
       ...state.unknownRoutes.map((route) => `Missing fixture: ${route.method} ${route.pathname}`),
       ...state.blockedRequests.map((request) => `Blocked unexpected network: ${request.method} ${request.url}`),
       ...(observation.overflow ? [`Horizontal page overflow: ${observation.documentWidth}/${viewport.width}`] : []),
+      ...(observation.squeezedRefresh ? ['Usage refresh wraps or overlaps a filter'] : []),
       ...(observation.squeezedEndpoint ? ['Provider endpoint does not span the mobile card'] : []),
       ...(scenario.name.startsWith('developer') && observation.dialogHorizontalOverflow ? ['Developer overlay has horizontal overflow outside its code scroller'] : []),
       ...(observation.language !== locale ? [`Locale mismatch: ${observation.language}/${locale}`] : []),

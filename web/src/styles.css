@@ -1472,7 +1472,9 @@ th[aria-sort="ascending"] .column-sort i, th[aria-sort="descending"] .column-sor
 .usage-filter-row > .usage-filter-fields { min-width: 0; flex: 1 1 auto; }
 .usage-filter-row > .usage-result-count { flex: 0 0 auto; padding-bottom: .65rem; }
 /* Five fields, two of them datetime pickers that need the room. */
-.usage-filter-failures { grid-template-columns: minmax(13rem, 1.4fr) repeat(2, minmax(9rem, 1fr)) repeat(2, minmax(12rem, 1.2fr)); }
+.usage-filter-failures { grid-template-columns: minmax(0, 1.4fr) repeat(2, minmax(0, 1fr)) repeat(2, minmax(12rem, 1.3fr)); }
+.usage-filter-row > .list-refresh { flex: none; white-space: nowrap; }
+.usage-filter-row > .list-refresh + .usage-result-count { display: flex; align-items: center; min-height: 32px; padding-bottom: 0; }
 /* A segmented control, two dates and a dimension. */
 .usage-filter-summary { grid-template-columns: minmax(14rem, 1.2fr) repeat(2, minmax(9rem, 1fr)) minmax(10rem, 1fr); }
 .usage-filter-summary .filter-field { display: grid; min-width: 0; align-content: start; gap: var(--space-1); }
@@ -3715,7 +3717,8 @@ textarea { resize: vertical; }
     padding-inline: var(--space-4);
   }
   .provider-compact-icon { display: none; }
-  .usage-filter-row { align-items: start; }
+  .usage-filter-row { align-items: center; }
+  .usage-filter-row > .list-refresh, .usage-filter-row .usage-filter-grid :is(input, select) { min-height: var(--control-touch-block-size); }
 }
 
 .configuration-transfer {

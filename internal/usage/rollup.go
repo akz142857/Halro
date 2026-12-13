@@ -11,21 +11,6 @@ import (
 // a silently truncated tail.
 var _ = [domain.RollupLatencyBuckets]uint64([latencyBucketCount]uint64{})
 
-// rollupRow returns the pending increment for key, creating it stamped with
-// the event's accounting identity. The period comes off the event — stamped at
-// admission and inherited downstream — so the day a row belongs to is never
-// re-derived here from a completion timestamp.
-func (a *Aggregate) rollupRow(key domain.RollupKey, event ledger.Event, sequence uint64) *domain.DailyRollup {
-	if existing := a.rollupDelta[key]; existing != nil {
-		return existing
-	}
-	row := &domain.DailyRollup{FirstSequence: sequence}
-	row.Identity(event.PeriodID, event.PeriodTimezoneVersion, event.PeriodTimezone,
-		event.PeriodStartMicros, event.PeriodEndMicros)
-	a.rollupDelta[key] = row
-	return row
-}
-
 // rollupDimensions lists the rows one event contributes to. A dimension whose
 // value the event does not carry is skipped rather than stored under an empty
 // key: an empty key would collect unrelated traffic under one heading and then
@@ -59,10 +44,10 @@ func rollupDimensions(event ledger.Event, requestLevel bool) []domain.RollupKey 
 	return keys
 }
 
-// addAttemptRollup folds one settled attempt into every dimension it belongs
+// attemptRollup folds one settled attempt into every dimension it belongs
 // to. The contribution is built once and merged repeatedly so a dimension row
 // can never disagree with the total about the same attempt.
-func (a *Aggregate) addAttemptRollup(event ledger.Event, sequence uint64, committedCost int64, costKnown bool) error {
+func attemptRollup(event ledger.Event, sequence uint64, committedCost int64, costKnown bool) domain.DailyRollup {
 	contribution := domain.DailyRollup{
 		Attempts:      1,
 		InputTokens:   event.ProviderInputTokens,
@@ -103,7 +88,8 @@ func (a *Aggregate) addAttemptRollup(event ledger.Event, sequence uint64, commit
 			contribution.AttemptLatencyBuckets[index] = 1
 		}
 	}
-	return a.mergeRollup(rollupDimensions(event, false), contribution, event, sequence)
+	contribution.FirstSequence = sequence
+	return contribution
 }
 
 // Batch charges place estimated prompts into the most expensive tier of the
@@ -119,10 +105,10 @@ func reportedCacheTierCounts(event ledger.Event) (cached, write, long int64) {
 	return cached, write, long
 }
 
-// addRequestRollup folds one finalized request in. Request identity exists only
+// requestRollup folds one finalized request in. Request identity exists only
 // on this event, which names the project and the requested model and nothing
 // else, so the provider and deployment rows deliberately get no share of it.
-func (a *Aggregate) addRequestRollup(event ledger.Event, sequence uint64, latencyMillis uint64, latencyKnown bool) error {
+func requestRollup(event ledger.Event, sequence uint64, latencyMillis uint64, latencyKnown bool) domain.DailyRollup {
 	contribution := domain.DailyRollup{Requests: 1}
 	contribution.Identity(event.PeriodID, event.PeriodTimezoneVersion, event.PeriodTimezone,
 		event.PeriodStartMicros, event.PeriodEndMicros)
@@ -139,23 +125,41 @@ func (a *Aggregate) addRequestRollup(event ledger.Event, sequence uint64, latenc
 			contribution.RequestLatencyBuckets[index] = 1
 		}
 	}
-	return a.mergeRollup(rollupDimensions(event, true), contribution, event, sequence)
+	contribution.FirstSequence = sequence
+	return contribution
 }
 
-func (a *Aggregate) mergeRollup(
-	keys []domain.RollupKey, contribution domain.DailyRollup, event ledger.Event, sequence uint64,
-) error {
-	// The contribution carries the sequence too, so a row that already exists in
-	// the increment keeps the earliest sequence that reached it — the increment
-	// may be merged into a stored row that was first written long before.
-	contribution.FirstSequence = sequence
+// DailyRollup.Add can fail after changing some columns. Stage only the
+// dimensions touched by this record. A resource's finalization shares its
+// attempt's keys but contributes request metrics only where defined.
+func (a *Aggregate) mergeRollup(event ledger.Event, c *completion) error {
+	keys := rollupDimensions(event, event.Kind == ledger.EventRequestFinalized)
+	rows := make([]domain.DailyRollup, 0, 8)
 	for _, key := range keys {
 		if err := key.Validate(); err != nil {
 			return err
 		}
-		if err := a.rollupRow(key, event, sequence).Add(contribution); err != nil {
-			return err
+		var row domain.DailyRollup
+		if current := a.rollupDelta[key]; current != nil {
+			row = *current
 		}
+		if c.attemptDelta.Attempts != 0 {
+			if err := row.Add(c.attemptDelta); err != nil {
+				return err
+			}
+		}
+		if c.requestDelta.Requests != 0 && domain.RequestMetricDimensions[key.Dimension] {
+			if err := row.Add(c.requestDelta); err != nil {
+				return err
+			}
+		}
+		rows = append(rows, row)
+	}
+	for i, key := range keys {
+		if a.rollupDelta[key] == nil {
+			a.rollupDelta[key] = new(domain.DailyRollup)
+		}
+		*a.rollupDelta[key] = rows[i]
 	}
 	return nil
 }

@@ -176,16 +176,21 @@ func (c *Collector) CatchUp(ctx context.Context) error {
 		// durable record while waiting for applyMu, so queue depth alone is not
 		// a sufficient read barrier.
 		if err := c.replayToHead(ctx); err != nil {
+			c.lagging.Store(true)
 			return err
 		}
-		c.drainLocked()
+		// Notifications queued after Replay took its snapshot may be NEWER
+		// than its head. Leave them for Run, under the same applyMu. Draining
+		// while lagging here used to discard that suffix permanently.
+		if err := c.aggregate.Flush(); err != nil {
+			c.flushFail.Add(1)
+			c.lagging.Store(true)
+			return err
+		}
+		// Clear first, then validate. An overflow during the write forces
+		// another replay. One after the check sets lagging for the next drain.
+		c.lagging.Store(false)
 		if c.dropped.Load() == baseline {
-			if err := c.aggregate.Flush(); err != nil {
-				c.flushFail.Add(1)
-				c.lagging.Store(true)
-				return err
-			}
-			c.lagging.Store(false)
 			return nil
 		}
 		c.lagging.Store(true)
@@ -201,15 +206,22 @@ func (c *Collector) CatchUp(ctx context.Context) error {
 // after its last record. Memory stays one chunk deep.
 func (c *Collector) replayToHead(ctx context.Context) error {
 	from := c.aggregate.Watermark()
-	chunk := make([]ledger.Record, 0, c.replayChunk)
+	var chunk []ledger.Record
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		chunk = chunk[:0]
 		_, err := c.replayer.Replay(from, func(record ledger.Record) error {
-			if len(chunk) == cap(chunk) {
+			if len(chunk) == c.replayChunk {
 				return errReplayChunkFull
+			}
+			// Most read barriers see zero records. For a backlog, reserve
+			// the chunk only once a small suffix proves insufficient.
+			if len(chunk) == 32 && cap(chunk) < c.replayChunk {
+				full := make([]ledger.Record, len(chunk), c.replayChunk)
+				copy(full, chunk)
+				chunk = full
 			}
 			chunk = append(chunk, record)
 			return nil
@@ -244,6 +256,16 @@ func (c *Collector) drainUpToLocked(limit int) bool {
 		select {
 		case record := <-c.queue:
 			if !c.lagging.Load() {
+				// Replay can overlap notifications, including records older
+				// than the bounded event-ID cache. Never advance past a gap.
+				head := c.aggregate.Watermark().Sequence
+				if record.Sequence <= head {
+					continue
+				}
+				if record.Sequence != head+1 {
+					c.lagging.Store(true)
+					continue
+				}
 				if err := c.aggregate.Apply(record); err != nil {
 					c.lagging.Store(true)
 				}

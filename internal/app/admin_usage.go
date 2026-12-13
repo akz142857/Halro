@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -388,33 +389,50 @@ func topPressure(items []pressureItem, limit int) []pressureItem {
 }
 
 func (r *Runtime) adminUsage(writer http.ResponseWriter, request *http.Request) {
-	if !r.syncUsageAdmin(writer, request) {
+	r.serveUsageHistory(writer, request, false)
+}
+
+// A failed request is distinct from an unsuccessful attempt that was retried.
+func (r *Runtime) adminUsageFailures(writer http.ResponseWriter, request *http.Request) {
+	r.serveUsageHistory(writer, request, true)
+}
+
+func (r *Runtime) serveUsageHistory(writer http.ResponseWriter, request *http.Request, failures bool) {
+	// Parse once, before synchronization. URL.Query silently drops malformed
+	// fields, which could broaden a request meant to select one project.
+	params, err := url.ParseQuery(request.URL.RawQuery)
+	if err != nil {
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid usage filter"})
 		return
 	}
-	allowed := map[string]struct{}{
-		"cursor": {}, "limit": {}, "project_id": {}, "provider_id": {}, "offering_id": {}, "account_region_id": {},
-		"provider_failure_reason": {}, "request_id": {},
-		"work_unit_id": {}, "run_id": {},
-		"deployment_id": {}, "model": {}, "provider_model": {}, "status": {},
-		"start": {}, "end": {},
-	}
-	for name := range request.URL.Query() {
-		if _, exists := allowed[name]; !exists {
-			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "unsupported usage filter"})
+	for name, values := range params {
+		if len(values) != 1 {
+			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "repeated usage filter"})
 			return
 		}
+		switch name {
+		case "cursor", "limit", "project_id", "provider_id", "offering_id", "account_region_id",
+			"provider_failure_reason", "request_id", "deployment_id", "model", "provider_model", "start", "end":
+			continue
+		case "work_unit_id", "run_id", "status":
+			if !failures {
+				continue
+			}
+		}
+		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "unsupported usage filter"})
+		return
 	}
-	if len(request.URL.Query().Get("request_id")) > 128 {
+	if len(params.Get("request_id")) > 128 {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid request ID"})
 		return
 	}
-	cursor, err := usage.DecodeCursor(request.URL.Query().Get("cursor"))
+	cursor, err := usage.DecodeCursor(params.Get("cursor"))
 	if err != nil {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	limit := 50
-	if raw := request.URL.Query().Get("limit"); raw != "" {
+	if raw := params.Get("limit"); raw != "" {
 		limit, err = strconv.Atoi(raw)
 		if err != nil {
 			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid page limit"})
@@ -423,123 +441,36 @@ func (r *Runtime) adminUsage(writer http.ResponseWriter, request *http.Request) 
 	}
 	query := usage.AttemptQuery{
 		BeforeSequence: cursor, Limit: limit,
-		ProjectID:             request.URL.Query().Get("project_id"),
-		WorkUnitID:            request.URL.Query().Get("work_unit_id"),
-		RunID:                 request.URL.Query().Get("run_id"),
-		ProviderID:            request.URL.Query().Get("provider_id"),
-		OfferingID:            domain.ProviderOfferingID(request.URL.Query().Get("offering_id")),
-		AccountRegionID:       domain.ProviderRegionID(request.URL.Query().Get("account_region_id")),
-		ProviderFailureReason: provider.FailureReason(request.URL.Query().Get("provider_failure_reason")),
-		DeploymentID:          request.URL.Query().Get("deployment_id"),
-		RequestID:             request.URL.Query().Get("request_id"),
-		RequestedModel:        request.URL.Query().Get("model"),
-		ProviderModel:         request.URL.Query().Get("provider_model"),
-		Status:                request.URL.Query().Get("status"),
+		ProjectID:             params.Get("project_id"),
+		WorkUnitID:            params.Get("work_unit_id"),
+		RunID:                 params.Get("run_id"),
+		ProviderID:            params.Get("provider_id"),
+		OfferingID:            domain.ProviderOfferingID(params.Get("offering_id")),
+		AccountRegionID:       domain.ProviderRegionID(params.Get("account_region_id")),
+		ProviderFailureReason: provider.FailureReason(params.Get("provider_failure_reason")),
+		DeploymentID:          params.Get("deployment_id"),
+		RequestID:             params.Get("request_id"),
+		RequestedModel:        params.Get("model"),
+		ProviderModel:         params.Get("provider_model"),
+		Status:                params.Get("status"),
 	}
-	if raw := request.URL.Query().Get("start"); raw != "" {
+	if raw := params.Get("start"); raw != "" {
 		query.Start, err = time.Parse(time.RFC3339, raw)
 		if err != nil {
 			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid start timestamp"})
 			return
 		}
 	}
-	if raw := request.URL.Query().Get("end"); raw != "" {
+	if raw := params.Get("end"); raw != "" {
 		query.End, err = time.Parse(time.RFC3339, raw)
 		if err != nil || !query.Start.IsZero() && !query.End.After(query.Start) {
 			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid end timestamp"})
 			return
 		}
 	}
-	if query.Start.IsZero() && query.End.IsZero() {
-		query.Start = r.defaultUsageStart(time.Now())
-	}
-	timing, ok := r.writeTimeContext(writer, time.Now())
-	if !ok {
-		return
-	}
-	page, err := r.usage.QueryAttempts(query)
-	if errors.Is(err, usage.ErrInvalidQuery) {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	if err != nil {
-		r.logger.Error("usage history read failed", "error", err)
-		adminStoreError(writer)
-		return
-	}
-	writeJSON(writer, http.StatusOK, map[string]any{
-		"items": page.Attempts, "next_cursor": page.NextCursor, "time_context": timing,
-	})
-}
-
-// adminUsageFailures serves the requests that ended badly, one row per request.
-//
-// It is a separate endpoint from the attempt list rather than a filter on it,
-// because the two count different things and a shared shape would let a caller
-// ask for "status=error" and receive whichever the handler happened to mean.
-// This one is derived from the same RequestFinalized events the summary card's
-// request_errors comes from, so the list and the figure that links to it cannot
-// disagree.
-func (r *Runtime) adminUsageFailures(writer http.ResponseWriter, request *http.Request) {
 	if !r.syncUsageAdmin(writer, request) {
 		return
 	}
-	allowed := map[string]struct{}{
-		"cursor": {}, "limit": {}, "project_id": {}, "provider_id": {}, "offering_id": {}, "account_region_id": {},
-		"provider_failure_reason": {}, "request_id": {},
-		"deployment_id": {}, "model": {}, "provider_model": {}, "start": {}, "end": {},
-	}
-	for name := range request.URL.Query() {
-		if _, exists := allowed[name]; !exists {
-			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "unsupported usage filter"})
-			return
-		}
-	}
-	// The same bound the attempt list applies. An ID is short; a long one is
-	// not a mistyped ID, it is something else being tried against the filter.
-	if len(request.URL.Query().Get("request_id")) > 128 {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid request ID"})
-		return
-	}
-	cursor, err := usage.DecodeCursor(request.URL.Query().Get("cursor"))
-	if err != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	limit := 50
-	if raw := request.URL.Query().Get("limit"); raw != "" {
-		limit, err = strconv.Atoi(raw)
-		if err != nil {
-			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid page limit"})
-			return
-		}
-	}
-	query := usage.FailureQuery{
-		BeforeSequence: cursor, Limit: limit,
-		ProjectID:             request.URL.Query().Get("project_id"),
-		ProviderID:            request.URL.Query().Get("provider_id"),
-		OfferingID:            domain.ProviderOfferingID(request.URL.Query().Get("offering_id")),
-		AccountRegionID:       domain.ProviderRegionID(request.URL.Query().Get("account_region_id")),
-		ProviderFailureReason: provider.FailureReason(request.URL.Query().Get("provider_failure_reason")),
-		RequestID:             request.URL.Query().Get("request_id"),
-		DeploymentID:          request.URL.Query().Get("deployment_id"),
-		RequestedModel:        request.URL.Query().Get("model"),
-		ProviderModel:         request.URL.Query().Get("provider_model"),
-	}
-	if raw := request.URL.Query().Get("start"); raw != "" {
-		query.Start, err = time.Parse(time.RFC3339, raw)
-		if err != nil {
-			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid start timestamp"})
-			return
-		}
-	}
-	if raw := request.URL.Query().Get("end"); raw != "" {
-		query.End, err = time.Parse(time.RFC3339, raw)
-		if err != nil || !query.Start.IsZero() && !query.End.After(query.Start) {
-			writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "invalid end timestamp"})
-			return
-		}
-	}
 	if query.Start.IsZero() && query.End.IsZero() {
 		query.Start = r.defaultUsageStart(time.Now())
 	}
@@ -547,7 +478,24 @@ func (r *Runtime) adminUsageFailures(writer http.ResponseWriter, request *http.R
 	if !ok {
 		return
 	}
-	page, err := r.usage.QueryFailedRequests(query)
+	var items any
+	var nextCursor string
+	if failures {
+		var page usage.FailurePage
+		page, err = r.usage.QueryFailedRequests(usage.FailureQuery{
+			BeforeSequence: cursor, Limit: limit,
+			RequestID: query.RequestID, ProjectID: query.ProjectID,
+			ProviderID: query.ProviderID, OfferingID: query.OfferingID, AccountRegionID: query.AccountRegionID,
+			ProviderFailureReason: query.ProviderFailureReason, DeploymentID: query.DeploymentID,
+			RequestedModel: query.RequestedModel, ProviderModel: query.ProviderModel,
+			Start: query.Start, End: query.End,
+		})
+		items, nextCursor = page.Failures, page.NextCursor
+	} else {
+		var page usage.AttemptPage
+		page, err = r.usage.QueryAttempts(query)
+		items, nextCursor = page.Attempts, page.NextCursor
+	}
 	if errors.Is(err, usage.ErrInvalidQuery) {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -558,7 +506,7 @@ func (r *Runtime) adminUsageFailures(writer http.ResponseWriter, request *http.R
 		return
 	}
 	writeJSON(writer, http.StatusOK, map[string]any{
-		"items": page.Failures, "next_cursor": page.NextCursor, "time_context": timing,
+		"items": items, "next_cursor": nextCursor, "time_context": timing,
 	})
 }
 

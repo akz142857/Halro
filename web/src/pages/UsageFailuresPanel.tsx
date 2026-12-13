@@ -1,13 +1,14 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api } from "../api";
-import { EmptyState, ErrorState, Loading, LoadMore, StatusDot } from "../components";
+import { EmptyState, ErrorState, Loading, StatusDot } from "../components";
 import { FailureDetailDrawer, providerAttributionFacts, providerIdentifierFacts } from "./FailureDetailDrawer";
 import { errorClassAdvice, errorClassLabel } from "../failure";
 import { useInstantFormatter, type InstantStyle } from "../format";
-import { Link, useNavigationLocation } from "../navigation";
-import { accountingTimeZone, isoToZonedInput, useAccountingTimeZone, zonedInputToISO } from "../timezone";
+import { Link } from "../navigation";
+import { historyPage, UsageContinuation, useUsageFilters } from "./UsageHistory";
+import { ListRefresh } from "../ListControls";
 import type { RequestFailure } from "../types";
 
 // The terminal states that mean a policy did its job rather than that something
@@ -25,48 +26,22 @@ const policyOutcomes = new Set([
 export function UsageFailuresPanel() {
   const { t } = useTranslation();
   const dateTime = useInstantFormatter();
-  const timeZone = useAccountingTimeZone();
-  const navigationLocation = useNavigationLocation();
   const projects = useQuery({ queryKey: ["projects"], queryFn: api.projects });
   const deployments = useQuery({ queryKey: ["deployments"], queryFn: api.deployments });
-  const parameter = (name: string) => new URLSearchParams(window.location.search).get(name) ?? "";
-  // The filter this list is most often opened with: a caller reports an ID from
-  // a failed call and wants to know what happened to it. It leads the bar for
-  // that reason — the other filters narrow a population, this one answers a
-  // question that already has an answer.
-  const [requestID, setRequestID] = useState(() => parameter("request_id"));
-  const [projectID, setProjectID] = useState(() => parameter("project_id"));
-  const [deploymentID, setDeploymentID] = useState(() => parameter("deployment_id"));
-  const [offeringID, setOfferingID] = useState(() => parameter("offering_id"));
-  const [start, setStart] = useState(() => isoToZonedInput(parameter("start") || undefined, accountingTimeZone()));
-  const [end, setEnd] = useState(() => isoToZonedInput(parameter("end") || undefined, accountingTimeZone()));
-
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    setRequestID(params.get("request_id") ?? "");
-    setProjectID(params.get("project_id") ?? "");
-    setDeploymentID(params.get("deployment_id") ?? "");
-    setOfferingID(params.get("offering_id") ?? "");
-    setStart(isoToZonedInput(params.get("start") || undefined, accountingTimeZone()));
-    setEnd(isoToZonedInput(params.get("end") || undefined, accountingTimeZone()));
-  }, [navigationLocation]);
-
+  const {
+    query, editing, requestID, setRequestID, projectID, setProjectID, deploymentID, setDeploymentID,
+    offeringID, setOfferingID, providerID, setProviderID, model, setModel, providerModel, setProviderModel,
+    start, setStart, end, setEnd,
+  } = useUsageFilters("failures");
+  const search = query.toString();
   const failures = useInfiniteQuery({
-    queryKey: ["usage-failures", requestID, projectID, deploymentID, offeringID, start, end, timeZone],
+    queryKey: ["usage-failures", search],
+    enabled: !editing,
     initialPageParam: "",
-    queryFn: ({ pageParam }) => api.usageFailures(`?${new URLSearchParams({
-      limit: "100",
-      ...(requestID ? { request_id: requestID } : {}),
-      ...(projectID ? { project_id: projectID } : {}),
-      ...(deploymentID ? { deployment_id: deploymentID } : {}),
-      ...(offeringID ? { offering_id: offeringID } : {}),
-      ...(start ? { start: zonedInputToISO(start, timeZone) } : {}),
-      ...(end ? { end: zonedInputToISO(end, timeZone) } : {}),
-      ...(pageParam ? { cursor: pageParam } : {}),
-    })}`),
+    queryFn: ({ pageParam }) => api.usageFailures(historyPage(search, pageParam)),
     getNextPageParam: (page) => page.next_cursor || undefined,
   });
-  const rows = failures.data?.pages.flatMap((page) => page.items) ?? [];
+  const rows = useMemo(() => failures.data?.pages.flatMap((page) => page.items) ?? [], [failures.data]);
   const projectNames = Object.fromEntries((projects.data?.items ?? []).map((project) => [project.id, project.name]));
   const deploymentNames = Object.fromEntries((deployments.data?.items ?? []).map((item) => [item.id, item.name]));
 
@@ -86,6 +61,7 @@ export function UsageFailuresPanel() {
                   <span>{t("usage.project")}</span>
                   <select value={projectID} onChange={(event) => setProjectID(event.target.value)}>
                     <option value="">{t("usage.all")}</option>
+                    {projectID && !Object.hasOwn(projectNames, projectID) && <option value={projectID}>{projectID}</option>}
                     {(projects.data?.items ?? []).map((project) => <option key={project.id} value={project.id}>{project.name || project.id}</option>)}
                   </select>
                 </label>
@@ -100,24 +76,26 @@ export function UsageFailuresPanel() {
                 <label><span>{t("usage.start")}</span><input autoComplete="off" type="datetime-local" value={start} onChange={(event) => setStart(event.target.value)} /></label>
                 <label><span>{t("usage.end")}</span><input autoComplete="off" type="datetime-local" value={end} onChange={(event) => setEnd(event.target.value)} /></label>
               </div>
-              {/* The chip row the attempt list has, for the one filter this
-                  list can arrive carrying but has no field for. */}
-              {offeringID && (
+              {(offeringID || providerID || model || providerModel) && (
                 <div className="usage-applied-filters" aria-label={t("usage.appliedFilters")}>
-                  <button type="button" className="filter-chip" onClick={() => setOfferingID("")}>
+                  {offeringID && <button type="button" className="filter-chip" onClick={() => setOfferingID("")}>
                     {t("usage.offeringFilter", { offering: t(`providers.offerings.${offeringID}`, { defaultValue: offeringID }) })}
                     <span aria-hidden="true"> ×</span>
-                  </button>
+                  </button>}
+                  {providerID && <button type="button" className="filter-chip" onClick={() => setProviderID("")}>{t("usage.providerFilter", { provider: providerID })}<span aria-hidden="true"> ×</span></button>}
+                  {model && <button type="button" className="filter-chip" onClick={() => setModel("")}>{t("usage.model")}: {model}<span aria-hidden="true"> ×</span></button>}
+                  {providerModel && <button type="button" className="filter-chip" onClick={() => setProviderModel("")}>{t("usage.actualModel")}: {providerModel}<span aria-hidden="true"> ×</span></button>}
                 </div>
               )}
             </div>
+            <ListRefresh busy={editing || failures.isFetching} onRefresh={() => void failures.refetch()} />
             <span className="usage-result-count" aria-live="polite">{t("usage.failures.records", { count: rows.length })}</span>
           </div>
         </div>
       </div>
       {failures.isPending && <Loading />}
       {failures.isError && <ErrorState error={failures.error} />}
-      {failures.data && rows.length === 0 && (
+      {failures.data && !failures.isError && !failures.hasNextPage && rows.length === 0 && (
         <EmptyState title={t("usage.failures.emptyTitle")}>{t("usage.failures.emptyDescription")}</EmptyState>
       )}
       {failures.data && rows.length > 0 && (
@@ -152,11 +130,10 @@ export function UsageFailuresPanel() {
               ))}
             </tbody>
           </table>
-          {failures.hasNextPage && (
-            <LoadMore label={t("common.loadMore")} busy={failures.isFetchingNextPage} onLoad={() => failures.fetchNextPage()} />
-          )}
         </div>
       )}
+      {failures.hasNextPage && <UsageContinuation sparse={!failures.data?.pages.at(-1)?.items.length}
+        busy={editing || failures.isFetching} load={() => void failures.fetchNextPage({ cancelRefetch: false })} />}
     </>
   );
 }

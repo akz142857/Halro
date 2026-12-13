@@ -145,6 +145,26 @@ func (s *HistoryStore) summaryAt(tx *bbolt.Tx, sequence uint64) (RequestSummary,
 	return summary, nil
 }
 
+// The index itself is not authenticated. Check both the sequence and
+// the requested ID against the sealed summary in the same transaction.
+func (s *HistoryStore) summaryByID(tx *bbolt.Tx, id string) (RequestSummary, bool, error) {
+	raw := tx.Bucket(historyRequestIndex).Get([]byte(id))
+	if raw == nil {
+		return RequestSummary{}, false, nil
+	}
+	if len(raw) != 8 {
+		return RequestSummary{}, false, s.tampered()
+	}
+	summary, err := s.summaryAt(tx, binary.BigEndian.Uint64(raw))
+	if err != nil {
+		return RequestSummary{}, false, err
+	}
+	if summary.RequestID != id {
+		return RequestSummary{}, false, s.tampered()
+	}
+	return summary, true, nil
+}
+
 // requestAttempts is every attempt of one request, oldest first.
 func (s *HistoryStore) requestAttempts(tx *bbolt.Tx, requestID string) ([]AttemptEvent, error) {
 	var attempts []AttemptEvent

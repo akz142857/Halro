@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api";
-import { UsageSummaryPanel } from "./UsageSummaryPanel";
+import { csvCell, UsageSummaryPanel } from "./UsageSummaryPanel";
 import type { SummaryGroup, SummaryMetrics, UsageSummary } from "../types";
 
 vi.mock("../TrendChart", () => ({ default: () => <div role="img" aria-label="趋势图" /> }));
@@ -44,6 +44,29 @@ function renderPanel() {
 describe("UsageSummaryPanel", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("keeps date controls editable on failure and never exports stale groups", async () => {
+    vi.spyOn(api, "usageSummary").mockResolvedValueOnce(summary()).mockRejectedValueOnce(new Error("offline")).mockResolvedValue(summary());
+    renderPanel();
+    const button = screen.getByRole("button", { name: "导出 CSV" });
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.change(screen.getByLabelText("起始时间"), { target: { value: "2026-08-03" } });
+    expect(button).toBeDisabled();
+    await screen.findByRole("alert");
+    expect(screen.getByLabelText("起始时间")).toHaveValue("2026-08-03");
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "导出 CSV" })).toBeEnabled());
+  });
+
+  it("exports group names as text with intact CSV boundaries", () => {
+    expect(csvCell("普通模型")).toBe("普通模型");
+    for (const prefix of ["=", " +", "-", "@", "＝", "＋", "－", "＠"]) {
+      expect(csvCell(prefix + "text")).toBe("'" + prefix + "text");
+    }
+    expect(csvCell('a,"b"')).toBe('"a,""b"""');
+    expect(csvCell("a\rb")).toBe('"a\rb"');
+    expect(csvCell("a;b")).toBe('"a;b"');
   });
 
   it("reports the range totals with the cost qualified, not rounded into one number", async () => {

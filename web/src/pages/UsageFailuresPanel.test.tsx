@@ -373,6 +373,49 @@ describe("UsageFailuresPanel", () => {
     expect(params.get("end")).toBe("2026-09-01T00:00:00.000Z");
   });
 
+  it("keeps exact boundaries and shared dimensions while typing without fetching partial IDs", async () => {
+    const start = "2026-11-01T06:30:19.123456Z";
+    window.history.replaceState({}, "", `/admin/usage?tab=failures&project_id=retired&provider_id=vendor&model=alias&start=${start}`);
+    renderPanel([]);
+    expect(screen.getByRole("combobox", { name: "项目" })).toHaveValue("retired");
+    const input = screen.getByRole("textbox", { name: "Request ID" });
+    for (const value of ["r", "req", "req_final"]) fireEvent.change(input, { target: { value } });
+    expect(new URLSearchParams(window.location.search).get("request_id")).toBe("req_final");
+    await waitFor(() => expect(api.usageFailures).toHaveBeenCalledTimes(2));
+    expect(Object.fromEntries(new URLSearchParams(vi.mocked(api.usageFailures).mock.calls.at(-1)?.[0])))
+      .toMatchObject({ start, provider_id: "vendor", model: "alias", request_id: "req_final" });
+  });
+
+  it("finds a failure beyond an empty scan page", async () => {
+    vi.spyOn(api, "usageFailures").mockResolvedValueOnce({ items: [], next_cursor: "cursor_1" });
+    renderPanel([providerFailure]);
+    const more = await screen.findByRole("button", { name: "继续查找" });
+    expect(screen.queryByText("该范围内没有最终失败的请求")).toBeNull();
+    fireEvent.click(more);
+    expect(await screen.findByText("服务商认证或权限被拒")).toBeVisible();
+    expect(vi.mocked(api.usageFailures).mock.calls.at(-1)?.[0]).toContain("cursor=cursor_1");
+  });
+
+  it("does not re-read an audited payload on invalidation or reuse it on reopen", async () => {
+    const read = vi.spyOn(api, "usageFailurePayload").mockResolvedValue({
+      request_id: "req_failed", project_id: "project_a", outcome: "provider_error",
+      captured_at: "2026-08-21T10:01:02Z", request: { model: "private-example" },
+    });
+    vi.spyOn(api, "usageFailures").mockResolvedValue({ items: [providerFailure], next_cursor: "" });
+    const client = new QueryClient();
+    render(<QueryClientProvider client={client}><UsageFailuresPanel /></QueryClientProvider>);
+    await screen.findByText("服务商认证或权限被拒");
+    const dialog = await openFailureDetail();
+    fireEvent.click(within(dialog).getByRole("button", { name: "查看" }));
+    await within(dialog).findByText(/private-example/);
+    await act(() => client.invalidateQueries());
+    expect(read).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(document, { key: "Escape" });
+    const reopened = await openFailureDetail();
+    expect(within(reopened).queryByText(/private-example/)).toBeNull();
+    expect(within(reopened).getByRole("button", { name: "查看" })).toBeVisible();
+  });
+
   it("says so in words when nothing failed outright", async () => {
     renderPanel([]);
     expect(await screen.findByText("该范围内没有最终失败的请求")).toBeVisible();

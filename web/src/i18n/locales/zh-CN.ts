@@ -1021,6 +1021,9 @@ mfaTitle: "身份验证器二次验证",  deviceName: "身份验证器名称", a
     max_context_tokens: "最大上下文词元", max_output_tokens: "最大输出词元",
   },
   usage: {
+    moreHistory: "本批记录中没有匹配项，还有记录尚未检查。",
+    scanning: "正在检查更多记录…",
+    continueSearch: "继续查找",
     noCallsTitle: "控制台时间窗口内没有调用记录",
     noCallsDescription: "如需查看更早的记录，请选择自定义时间范围。",
 

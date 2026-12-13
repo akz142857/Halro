@@ -336,3 +336,37 @@ func TestDisablingCaptureStillExpiresWhatWasAlreadyWritten(t *testing.T) {
 		t.Fatal("a record inside its window was swept")
 	}
 }
+
+func TestUsageConsoleErrorFilterDistinguishesAttemptsAndRequests(t *testing.T) {
+	runtime, cookie := openSeededRuntime(t)
+	attempts := readFailures(t, runtime, cookie, "/admin/api/v1/usage?status=error")
+	if len(attempts.Items) != 1 || attempts.Items[0].RequestID != "req_failed" {
+		t.Fatalf("error attempts: %+v", attempts)
+	}
+	commits := runtime.usage.History().WriteStats().Commits
+	failures := readFailures(t, runtime, cookie, "/admin/api/v1/usage/failures?request_id=req_rejected")
+	if len(failures.Items) != 1 || failures.Items[0].Attempts != 0 || failures.NextCursor != "" {
+		t.Fatalf("rejected request: %+v", failures)
+	}
+	if runtime.usage.History().WriteStats().Commits != commits {
+		t.Fatal("read-only filter change rewrote history")
+	}
+}
+
+func TestUsageRejectsAmbiguousQueryBeforeSync(t *testing.T) {
+	for _, path := range []string{"/admin/api/v1/usage", "/admin/api/v1/usage/failures"} {
+		for _, query := range []string{"project_id=%ZZ", "project_id=p&project_id=q", "start=bad", "limit=bad"} {
+			response := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodGet, path+"?"+query, nil)
+			runtime := &Runtime{}
+			if strings.HasSuffix(path, "failures") {
+				runtime.adminUsageFailures(response, request)
+			} else {
+				runtime.adminUsage(response, request)
+			}
+			if response.Code != http.StatusBadRequest {
+				t.Fatalf("%s: %d", request.URL, response.Code)
+			}
+		}
+	}
+}

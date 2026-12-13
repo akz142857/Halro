@@ -51,6 +51,30 @@ async function exerciseModal(page, triggerName, expectedInput) {
 }
 
 const cases = [
+  { name: 'usage-history', path: '/admin/usage?tab=failures', options: {
+    respond: (state, method, path, query) => {
+      if (method !== 'GET' || path !== '/usage/failures') return;
+      if (!query.get('cursor')) return { data: { items: [], next_cursor: 'older' } };
+      if (query.get('cursor') === 'older') return { data: { items: state.failures, next_cursor: '' } };
+      throw new Error('Unexpected history cursor');
+    },
+  }, run: async (page, t) => {
+    const more = page.getByRole('button', { name: t.usage.continueSearch });
+    await more.press('Enter');
+    const trigger = page.getByRole('button', { name: t.usage.attemptDetails, exact: true });
+    await trigger.press('Enter');
+    const dialog = page.getByRole('dialog', { name: t.usage.failures.dialogTitle });
+    await dialog.waitFor();
+    assert(await dialog.getByRole('button', { name: t.usage.failures.revealPayload, exact: true }).isVisible(), 'No explicit audited reveal');
+    const snapshot = await dialog.ariaSnapshot();
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    assert(await trigger.evaluate((button) => button === document.activeElement), 'Failure drawer lost return focus');
+    await page.getByRole('tab', { name: t.usage.tabs.failures }).press('ArrowRight');
+    const attempts = page.getByRole('tab', { name: t.usage.tabs.attempts, selected: true });
+    assert(await attempts.evaluate((tab) => tab === document.activeElement), 'Attempt tab lost focus');
+    return snapshot;
+  } },
   { name: 'provider', path: '/admin/providers', run: (page, t) => exerciseModal(page, t.providers.addProvider, new RegExp(t.providers.providerName)) },
   { name: 'project', path: '/admin/projects', run: (page, t) => exerciseModal(page, t.projects.create, new RegExp(`^${t.projects.name}`)) },
   { name: 'developer', path: '/admin/developer', run: async (page, t) => {

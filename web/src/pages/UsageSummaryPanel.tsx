@@ -70,9 +70,53 @@ export function UsageSummaryPanel() {
     placeholderData: keepPreviousData,
   });
 
-  if (summary.isPending) return <Loading />;
-  if (summary.isError) return <ErrorState error={summary.error} />;
+  // Keep the controls available on invalid ranges and failed requests.
   const report = summary.data;
+  const filters = (
+    <div className="usage-filter-panel">
+      <div className="usage-filter-content">
+        <div className="usage-filter-row">
+          <div className="usage-filter-fields">
+            <div className="usage-filter-grid usage-filter-summary">
+              <div className="filter-field">
+                <span>{t("usage.summary.granularity")}</span>
+                <SegmentedChoice
+                  label={t("usage.summary.granularity")}
+                  value={granularity}
+                  items={(["day", "month", "year"] as const).map((key) => ({ key, label: t(`usage.summary.granularities.${key}`) }))}
+                  onChange={setGranularity}
+                />
+              </div>
+              <label><span>{t("usage.start")}</span><input type="date" value={start} max={end || undefined} onChange={(event) => setStart(event.target.value)} /></label>
+              <label><span>{t("usage.end")}</span><input type="date" value={end} min={start || undefined} onChange={(event) => setEnd(event.target.value)} /></label>
+              <label>
+                <span>{t("usage.summary.dimension")}</span>
+                <select value={dimension} onChange={(event) => setDimension(event.target.value as Dimension)}>
+                  <option value="">{t("usage.summary.dimensionNone")}</option>
+                  {(Object.keys(detailFilters) as Array<Exclude<Dimension, "">>).map((key) => (
+                    <option key={key} value={key}>{t(`usage.summary.dimensions.${key}`)}</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          </div>
+          <button type="button" className="button usage-summary-export" disabled={!report || summary.isPlaceholderData || summary.isError}
+            onClick={() => report && downloadSummaryCSV(report, t("usage.summary.csvName", { start: report.start, end: report.end }))}>
+            {t("usage.summary.export")}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+  if (!report || summary.isError) {
+    return <section className="usage-summary" aria-label={t("usage.summary.title")} aria-busy={summary.isFetching}>
+      {filters}
+      {summary.isError
+        ? <ErrorState error={summary.error} action={<button type="button" className="button ghost" disabled={summary.isFetching} onClick={() => void summary.refetch()}>{t("common.retry")}</button>} />
+        : <Loading />}
+    </section>;
+  }
+  const range = summary.isPlaceholderData ? null : rangeInstants(report);
   const totals = report.totals;
   const requests = totals.requests ?? 0;
   const successRate = requests ? (requests - (totals.request_errors ?? 0)) / requests : 1;
@@ -92,46 +136,8 @@ export function UsageSummaryPanel() {
     // Keeping the previous answer on screen means a refetch is otherwise
     // invisible; aria-busy says it is happening without flashing the panel.
     <section className="usage-summary" aria-label={t("usage.summary.title")} aria-busy={summary.isFetching}>
-      {/* The three time controls sit together because they answer one question
-          — which stretch of the ledger, at what resolution — and the grouping
-          dimension, which changes the table rather than the window, follows
-          them. */}
-      {/* One filter shell for all three usage tabs: the summary sat on the
-          console's older .filter-bar, which is a different height, so arriving
-          here from either of the other tabs shifted the page. */}
-      <div className="usage-filter-panel">
-        <div className="usage-filter-content">
-          <div className="usage-filter-row">
-            <div className="usage-filter-fields">
-              <div className="usage-filter-grid usage-filter-summary">
-                <div className="filter-field">
-                  <span>{t("usage.summary.granularity")}</span>
-                  <SegmentedChoice
-                    label={t("usage.summary.granularity")}
-                    value={granularity}
-                    items={(["day", "month", "year"] as const).map((key) => ({ key, label: t(`usage.summary.granularities.${key}`) }))}
-                    onChange={setGranularity}
-                  />
-                </div>
-                <label><span>{t("usage.start")}</span><input type="date" value={start} max={end || undefined} onChange={(event) => setStart(event.target.value)} /></label>
-                <label><span>{t("usage.end")}</span><input type="date" value={end} min={start || undefined} onChange={(event) => setEnd(event.target.value)} /></label>
-                <label>
-                  <span>{t("usage.summary.dimension")}</span>
-                  <select value={dimension} onChange={(event) => setDimension(event.target.value as Dimension)}>
-                    <option value="">{t("usage.summary.dimensionNone")}</option>
-                    {(Object.keys(detailFilters) as Array<Exclude<Dimension, "">>).map((key) => (
-                      <option key={key} value={key}>{t(`usage.summary.dimensions.${key}`)}</option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-            </div>
-            <button type="button" className="button usage-summary-export" onClick={() => downloadSummaryCSV(report, t("usage.summary.csvName", { start: report.start, end: report.end }))}>
-              {t("usage.summary.export")}
-            </button>
-          </div>
-        </div>
-      </div>
+      {filters}
+      {summary.isPlaceholderData && <div role="status" className="notice info">{t("listControls.refreshing")}</div>}
 
       {/* An accounting timezone change splits a label's meaning: the same local
           date under two generations covers two different intervals. Adding them
@@ -161,7 +167,7 @@ export function UsageSummaryPanel() {
           value={`${(successRate * 100).toFixed(1)}%`}
           detail={t("dashboard.failedRequests", { count: totals.request_errors ?? 0 })}
           alert={(totals.request_errors ?? 0) > 0}
-          href={failedRequestsHref(rangeInstants(report))}
+          href={failedRequestsHref(range)}
           hrefLabel={t("usage.summary.viewFailedRequests")}
         />
         <Metric
@@ -228,7 +234,7 @@ export function UsageSummaryPanel() {
             dimension={groupedBy}
             groups={report.groups ?? []}
             labels={report.resource_labels ?? {}}
-            range={rangeInstants(report)}
+            range={range}
             sort={report.sort ?? sort}
             ascending={(report.order ?? "desc") === "asc"}
             onSort={rankBy}
@@ -381,7 +387,7 @@ function downloadSummaryCSV(report: UsageSummary, filename: string) {
   const rows = [header.join(",")];
   for (const bucket of report.buckets) {
     rows.push([
-      bucket.period, bucket.start, bucket.end, bucket.requests ?? "", bucket.request_errors ?? "",
+      csvCell(bucket.period), csvCell(bucket.start), csvCell(bucket.end), bucket.requests ?? "", bucket.request_errors ?? "",
       bucket.attempts, bucket.errors, bucket.input_tokens, bucket.output_tokens,
       bucket.estimated_input_tokens, bucket.estimated_output_tokens,
       bucket.cost_micros_usd, bucket.estimated_cost_micros_usd, bucket.unknown_attempts,
@@ -405,6 +411,9 @@ function downloadSummaryCSV(report: UsageSummary, filename: string) {
   URL.revokeObjectURL(url);
 }
 
-function csvCell(value: string) {
-  return /[",\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+// Group identifiers may come from configuration. CSV quotes protect
+// delimiters, but spreadsheet importers can still treat text as a formula.
+export function csvCell(value: string) {
+  const text = /^[\s\p{Cf}]*[=+@＝＋＠－\-\t\r\n]/u.test(value) ? `'${value}` : value;
+  return /[",;\r\n\t]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }

@@ -1014,6 +1014,9 @@ mfaTitle: "Authenticator two-factor authentication",  deviceName: "Authenticator
     max_context_tokens: "Maximum context tokens", max_output_tokens: "Maximum output tokens",
   },
   usage: {
+    moreHistory: "No matches in this batch. There are more records to check.",
+    scanning: "Checking more records…",
+    continueSearch: "Continue search",
     noCallsTitle: "No calls in the console window",
     noCallsDescription: "Choose a custom time range to look for earlier calls.",
 
