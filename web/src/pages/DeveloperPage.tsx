@@ -1,3 +1,4 @@
+import { isComposing, moveSelection } from "../keyboard";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
@@ -641,7 +642,7 @@ export function DeveloperPage() {
                           aria-describedby="developer-image-hint"
                           onChange={(event) => setImageURL(event.target.value)}
                           onKeyDown={(event) => {
-                            if (event.key !== "Enter") return;
+                            if (event.key !== "Enter" || isComposing(event.nativeEvent)) return;
                             event.preventDefault();
                             addImageURL();
                           }}
@@ -1057,11 +1058,8 @@ function languageLabel(language: Language) {
 }
 
 function moveTab<T extends string>(event: KeyboardEvent<HTMLButtonElement>, items: readonly T[], current: T, select: (value: T) => void, idPrefix: string) {
-  if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-  event.preventDefault();
-  const currentIndex = items.indexOf(current);
-  const nextIndex = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 :
-    event.key === "ArrowRight" ? (currentIndex + 1) % items.length : (currentIndex - 1 + items.length) % items.length;
+  const nextIndex = moveSelection(event, items.indexOf(current), items.length);
+  if (nextIndex < 0) return;
   const next = items[nextIndex];
   select(next);
   requestAnimationFrame(() => document.getElementById(idPrefix + "-" + next)?.focus());

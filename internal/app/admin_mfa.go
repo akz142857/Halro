@@ -620,13 +620,15 @@ func (r *Runtime) disableAdminMFA(w http.ResponseWriter, req *http.Request) {
 		adminStoreError(w)
 		return
 	}
-	ok, answered := r.guardAdminCredentialCheck(w, admin.session.Username, "mfa_disable", func() bool {
-		return err == nil && adminauth.VerifyPassword(user, p)
-	})
-	if !ok {
-		if !answered {
-			writeJSON(w, 401, map[string]string{"error": "invalid credentials"})
-		}
+	// Hold the same reservation through the atomic recovery-code check.
+	// A correct password alone does not complete this verification.
+	release := r.reserveCredentialCheck(w, admin.session.Username, "too many failed credential attempts")
+	if release == nil {
+		return
+	}
+	if err != nil || !adminauth.VerifyPassword(user, p) {
+		r.auditStepUp(admin.session.Username, "failure", "mfa_disable")
+		writeJSON(w, 401, map[string]string{"error": "invalid credentials"})
 		return
 	}
 	var recoveryHash *[32]byte
@@ -636,19 +638,22 @@ func (r *Runtime) disableAdminMFA(w http.ResponseWriter, req *http.Request) {
 	}
 	intent, err := newAdminMFAAuditIntent(user.Username, "admin.mfa.disabled", "admin_user", user.Username)
 	if err != nil {
+		release()
 		adminStoreError(w)
 		return
 	}
 	rotatedUser, err := r.store.DisableAdminMFAAndRotate(req.Context(), user.Username, recoveryHash, intent)
 	if err != nil {
 		if errors.Is(err, boltstore.ErrNotFound) {
-			r.recordAdminCredentialFailure(user.Username, "mfa_disable")
+			r.auditStepUp(user.Username, "failure", "mfa_disable")
 			writeJSON(w, 401, map[string]string{"error": "invalid credentials"})
 			return
 		}
+		release()
 		adminStoreError(w)
 		return
 	}
+	release()
 	if err = r.installRotatedAdminSession(req.Context(), w, rotatedUser); err != nil {
 		adminStoreError(w)
 		return

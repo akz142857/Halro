@@ -966,3 +966,37 @@ func TestTheRetiredMiniMaxM2LineIsNotOfferedOnTheMeteredAPI(t *testing.T) {
 		t.Error("Subscription Access lost its documented M2.7 entry")
 	}
 }
+
+func TestCatalogOwnsEvidenceAcrossAllBoundaries(t *testing.T) {
+	entry := Entry{Key: Key{ProviderType: domain.ProviderOpenAI, Profile: domain.ProfileOpenAIChatEmbeddings, Model: "sample"},
+		Source: SourceBuiltin, Status: StatusConflicting, Capabilities: domain.ProviderCapabilities{Chat: true},
+		Unsupported: []string{"vision"}, Conflicts: []string{"tools"}}
+	c, err := New(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutate := func(e Entry) {
+		e.Conflicts[0], e.Unsupported[0] = "streaming", "chat"
+	}
+	key := entry.Key
+	regional := key
+	regional.Region = "local"
+	for _, boundary := range []string{"input", "exact", "fallback", "ordered"} {
+		switch boundary {
+		case "input":
+			mutate(entry)
+		case "exact":
+			e, _ := c.Lookup(key)
+			mutate(e)
+		case "fallback":
+			e, _ := c.Lookup(regional)
+			mutate(e)
+		case "ordered":
+			mutate(c.Entries()[0])
+		}
+		got, ok := c.Lookup(key)
+		if !ok || got.Conflicts[0] != "tools" || got.Unsupported[0] != "vision" {
+			t.Fatalf("%s mutated published evidence", boundary)
+		}
+	}
+}

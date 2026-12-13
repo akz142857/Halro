@@ -1,9 +1,11 @@
 package redaction
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"regexp/syntax"
 	"slices"
@@ -457,16 +459,20 @@ func (e *Engine) ProcessText(policyID, scope, value string) (string, error) {
 	if scope != "inbound" && scope != "outbound" {
 		return "", errors.New("redaction scope is invalid")
 	}
-	encoded, _ := json.Marshal(value)
-	processed, err := e.processRaw(policyID, scope, encoded)
+	// A semantic text part is already the decoded scalar. Preserve the JSON
+	// boundary's one replacement rune per malformed byte on both sides.
+	result, err := e.processString(policyID, scope, normalizedText(value))
 	if err != nil {
 		return "", err
 	}
-	var result string
-	if err := json.Unmarshal(processed, &result); err != nil {
-		return "", err
+	return normalizedText(result), nil
+}
+
+func normalizedText(value string) string {
+	if utf8.ValidString(value) {
+		return value
 	}
-	return result, nil
+	return string([]rune(value))
 }
 
 func (e *Engine) ProcessJSON(policyID, scope string, value json.RawMessage) (json.RawMessage, error) {
@@ -565,15 +571,15 @@ func (e *Engine) processRaw(policyID, scope string, raw json.RawMessage) (json.R
 // — and made the re-marshalled document differ from the input for reasons that
 // have nothing to do with the policy.
 func decodeJSONValue(raw json.RawMessage) (any, error) {
-	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	var value any
 	if err := decoder.Decode(&value); err != nil {
 		return nil, err
 	}
 	var extra any
-	if err := decoder.Decode(&extra); err == nil {
-		return nil, errors.New("payload contains multiple JSON values")
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return nil, ErrMalformedJSON
 	}
 	return value, nil
 }
@@ -644,7 +650,11 @@ func (e *Engine) processString(policyID, scope, value string) (string, error) {
 		return value, ErrPolicyUnavailable
 	}
 	for _, rule := range policy.rules {
-		if !hasScope(rule.rule, scope) || !rule.matches(value) {
+		if !hasScope(rule.rule, scope) {
+			continue
+		}
+		locations := rule.validLocations(value)
+		if len(locations) == 0 {
 			continue
 		}
 		e.recordHit(policyID, rule.rule.ID)
@@ -655,9 +665,9 @@ func (e *Engine) processString(policyID, scope, value string) (string, error) {
 				RuleID: rule.rule.ID, Category: category(rule.rule), Scope: scope,
 			}
 		case "replace":
-			value = rule.replaceAll(value, rule.rule.Replacement, nil)
+			value = rule.replaceAll(value, locations, rule.rule.Replacement, nil)
 		case "mask":
-			value = rule.replaceAll(value, "", func(match string) string {
+			value = rule.replaceAll(value, locations, "", func(match string) string {
 				return masked(category(rule.rule), match)
 			})
 		}
@@ -669,8 +679,8 @@ func (e *Engine) processToolArguments(policyID, scope, arguments string) (string
 	if arguments == "" {
 		return arguments, nil
 	}
-	var value any
-	if err := json.Unmarshal([]byte(arguments), &value); err != nil {
+	value, err := decodeJSONValue([]byte(arguments))
+	if err != nil {
 		return e.processToolFragment(policyID, scope, arguments)
 	}
 	transformed, err := e.transformValue(policyID, scope, value)
@@ -754,12 +764,16 @@ func (e *Engine) validateMandatory(value string) error {
 
 func (e *Engine) sanitizeMandatoryOutbound(value string) (string, error) {
 	for _, rule := range e.mandatory {
-		if rule.rule.Builtin == "private_key" && rule.matches(value) {
+		locations := rule.validLocations(value)
+		if len(locations) == 0 {
+			continue
+		}
+		if rule.rule.Builtin == "private_key" {
 			return value, &MatchError{
 				RuleID: rule.rule.ID, Category: rule.rule.Builtin, Scope: "outbound",
 			}
 		}
-		value = rule.replaceAll(value, "[REDACTED]", nil)
+		value = rule.replaceAll(value, locations, "[REDACTED]", nil)
 	}
 	return value, nil
 }
@@ -899,6 +913,17 @@ func (r compiledRule) matches(value string) bool {
 }
 
 func (r compiledRule) validLocations(value string) [][]int {
+	// Avoid starting a regexp search on each secret-free text part. Restrict
+	// byte filters to the builtins (arbitrary rules may match RuneError on
+	// malformed UTF-8). The case-folded Bearer prefix starts with B or b.
+	if r.rule.Kind == "builtin" {
+		if prefix, _ := r.pattern.LiteralPrefix(); prefix != "" && !strings.Contains(value, prefix) {
+			return nil
+		}
+		if r.rule.Builtin == "bearer_token" && strings.IndexByte(value, 'B') < 0 && strings.IndexByte(value, 'b') < 0 {
+			return nil
+		}
+	}
 	locations := r.pattern.FindAllStringSubmatchIndex(value, -1)
 	valid := locations[:0]
 	for _, location := range locations {
@@ -922,13 +947,10 @@ func (r compiledRule) semanticBoundary(value string, start, end int) bool {
 
 func (r compiledRule) replaceAll(
 	value string,
+	locations [][]int,
 	replacement string,
 	replacer func(string) string,
 ) string {
-	locations := r.validLocations(value)
-	if len(locations) == 0 {
-		return value
-	}
 	result := make([]byte, 0, len(value))
 	previous := 0
 	for _, location := range locations {

@@ -1,3 +1,4 @@
+import { isComposing, moveSelection } from "./keyboard";
 import { cloneElement, Component, isValidElement, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactElement, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ApiError } from "./api";
@@ -231,13 +232,8 @@ export function SegmentedChoice<T extends string>({ label, value, items, onChang
   // Arrow keys move within the group and it holds one stop in the tab order,
   // which is what a keyboard operator expects of a radio group.
   const move = (event: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
-    let next = index;
-    if (event.key === "ArrowRight" || event.key === "ArrowDown") next = (index + 1) % items.length;
-    else if (event.key === "ArrowLeft" || event.key === "ArrowUp") next = (index - 1 + items.length) % items.length;
-    else if (event.key === "Home") next = 0;
-    else if (event.key === "End") next = items.length - 1;
-    else return;
-    event.preventDefault();
+    const next = moveSelection(event, index, items.length, true);
+    if (next < 0) return;
     onChange(items[next].key);
     refs.current[next]?.focus();
   };
@@ -269,13 +265,8 @@ export function SegmentedChoice<T extends string>({ label, value, items, onChang
 export function SegmentedTabs<T extends string>({ id, label, value, items, onChange }: { id: string; label: string; value: T; items: { key: T; label: string }[]; onChange: (value: T) => void }) {
   const refs = useRef<Array<HTMLButtonElement | null>>([]);
   const move = (event: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
-    let next = index;
-    if (event.key === "ArrowRight") next = (index + 1) % items.length;
-    else if (event.key === "ArrowLeft") next = (index - 1 + items.length) % items.length;
-    else if (event.key === "Home") next = 0;
-    else if (event.key === "End") next = items.length - 1;
-    else return;
-    event.preventDefault();
+    const next = moveSelection(event, index, items.length);
+    if (next < 0) return;
     onChange(items[next].key);
     refs.current[next]?.focus();
   };
@@ -524,6 +515,7 @@ export function Modal({
     if (initial) initial.focus();
     else if (container && !container.contains(document.activeElement)) container.focus();
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isComposing(event)) return;
       // Dialogs stack — a price form opens over the details drawer — and every
       // one of them listens on the document. Only the top dialog may answer a
       // key, or Escape closes the drawer underneath the form being typed into
@@ -551,7 +543,12 @@ export function Modal({
       if (!focusable.length) { event.preventDefault(); container.focus(); return; }
       const first = focusable[0];
       const last = focusable[focusable.length - 1];
-      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      // The dialog itself may have initial focus. Shift+Tab from there
+      // would otherwise leave the modal and enter the page behind it.
+      if (!scope.contains(document.activeElement) || document.activeElement === scope) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      } else if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
       else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
     };
     document.addEventListener("keydown", onKeyDown);
@@ -793,6 +790,7 @@ export function OverflowMenu({ label, children }: { label: string; children: Rea
       if (!details.current?.contains(event.target as Node)) close();
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isComposing(event)) return;
       if (dialogIsAbove()) return;
       if (event.key === "Escape") close(true);
     };
@@ -1163,7 +1161,7 @@ export function Combobox({
     setActiveIndex(-1);
   };
   const onKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (!enumerable) return;
+    if (!enumerable || isComposing(event.nativeEvent)) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
       setOpen(true);

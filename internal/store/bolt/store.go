@@ -1578,6 +1578,7 @@ type Store struct {
 	batchCalls        atomic.Uint64
 	batchTransactions atomic.Uint64
 	batchRetries      atomic.Uint64
+	deferredQueue     deferredIndex
 	// pricingStates holds deploymentID -> *deploymentPricingState. Entries are
 	// created on first use and never removed: one small struct per deployment
 	// that has been priced, which is bounded by the deployment count.

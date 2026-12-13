@@ -320,20 +320,15 @@ func (e *deferredEngine) dispatch(ctx context.Context) (bool, time.Duration) {
 				e.running.Delete(record.ID)
 				cancel()
 				<-e.slots
+				// Publish availability before waking dispatch. Otherwise it
+				// can consume the only signal while the pool is still full.
+				e.nudge()
 			}()
 			if e.service.runDeferredResponse(workerCtx, record) {
-				// Back off only this Project while nudging the dispatcher so a
-				// healthy Project can immediately reuse the freed worker slot.
 				e.recordProjectBlocked(record.ProjectID)
-				e.nudge()
 				return
 			}
 			e.clearProjectCooldown(record.ProjectID)
-			// A freed slot is only useful if something notices. Waking the
-			// dispatcher here is what turns the worker count into a moving
-			// pipeline rather than a batch that drains and then waits out the
-			// timer.
-			e.nudge()
 		}(record)
 	}
 	return deferredByCooldown, earliestCooldown
@@ -480,21 +475,32 @@ func (s *Service) SubmitDeferredResponse(
 	if governanceRunID != "" {
 		fingerprint = sha256.Sum256(append(append([]byte(governanceRunID), 0), payload...))
 	}
-	if idempotencyKey != "" {
-		keyHash = sha256.Sum256([]byte(idempotencyKey))
+	// A competing submission can commit between the lookup and either
+	// admission check. Reuse its result only for the same fingerprint.
+	replay := func(ownID string, fallback error) (openaiapi.Response, error) {
+		if idempotencyKey == "" {
+			return openaiapi.Response{}, fallback
+		}
 		existing, verdict, err := s.classifyIdempotency(ctx, principal.Project.ID, domain.ResourceDeferredResponse, keyHash, fingerprint)
 		if err != nil {
 			return openaiapi.Response{}, err
 		}
-		if verdict == idempotencyCompleted || verdict == idempotencyInProgress || verdict == idempotencyOutcomeUnknown {
+		if existing.ID != ownID && (verdict == idempotencyCompleted || verdict == idempotencyInProgress || verdict == idempotencyOutcomeUnknown) {
 			return s.renderDeferred(existing)
+		}
+		return openaiapi.Response{}, fallback
+	}
+	if idempotencyKey != "" {
+		keyHash = sha256.Sum256([]byte(idempotencyKey))
+		if prior, err := replay("", nil); err != nil || prior.ID != "" {
+			return prior, err
 		}
 	}
 	if err := s.admitDeferredQueue(ctx, principal.Project); err != nil {
-		return openaiapi.Response{}, err
+		return replay("", err)
 	}
 	if err := s.limiter.AcquireRequestSlot(principal.Project, s.now()); err != nil {
-		return openaiapi.Response{}, s.mapLimitError(err)
+		return replay("", s.mapLimitError(err))
 	}
 	externalID, err := id.New("resp")
 	if err != nil {
@@ -522,8 +528,17 @@ func (s *Service) SubmitDeferredResponse(
 	record.InputObjectPath = inputPath
 	stored, err := s.resources.PutProviderResource(ctx, record, 0)
 	if err != nil {
-		_ = s.removeResourceObject(inputPath)
-		return openaiapi.Response{}, gatewayError("resource_store_unavailable", "the submission could not be recorded", 503, err)
+		if errors.Is(err, domain.ErrDeferredQueueFull) {
+			_ = s.removeResourceObject(inputPath)
+			return replay("", deferredQueueFullError())
+		}
+		// A failed commit can still be recovered from the metadata journal.
+		// Only unlink a definite loser. Leave ambiguous inputs sealed for
+		// the orphan sweep, even when the caller supplied no key.
+		if errors.Is(err, domain.ErrDeferredDuplicate) {
+			_ = s.removeResourceObject(inputPath)
+		}
+		return replay(externalID, gatewayError("resource_store_unavailable", "the submission could not be recorded", 503, err))
 	}
 	s.deferred.submitted.Add(1)
 	s.deferred.nudge()
@@ -558,31 +573,20 @@ func (s *Service) pinDeferredTarget(
 }
 
 func (s *Service) admitDeferredQueue(ctx context.Context, project domain.Project) error {
-	depth := project.MaxDeferredQueue
-	if depth <= 0 {
-		depth = domain.DefaultMaxDeferredQueue
-	}
-	// Admission needs the depth, not the queue: reading the records to count
-	// them made every submission pay for decoding every stored resource.
-	depthNow, err := s.resources.CountPendingDeferredResponses(ctx, project.ID)
+	// Reject obvious overflow before spending an RPM slot or sealing the
+	// input. The writer repeats this check against the persisted project.
+	depth, err := s.resources.CountPendingDeferredResponses(ctx, project.ID)
 	if err != nil {
 		return gatewayError("resource_store_unavailable", "the deferred queue could not be read", 503, err)
 	}
-	// Approximate under concurrency, deliberately. Two submissions racing can
-	// both read a depth one below the ceiling and both be admitted, so the real
-	// bound is the ceiling plus the number of simultaneous submitters — which
-	// RPM already bounds. A lock here would buy exactness on a number that
-	// exists to stop unbounded growth, not to be a quota.
-	if depthNow >= depth {
-		// A bounded queue refuses in the caller's face at the moment the
-		// pressure exists. An unbounded one grows silently while every entry is
-		// a promise of an answer.
-		return &Error{
-			Code: "rate_limit_exceeded", Message: "the deferred response queue is full", HTTPStatus: 429,
-			RetryAfter: deferredMinRetryAfter,
-		}
+	if depth >= domain.DeferredQueueLimit(project.MaxDeferredQueue) {
+		return deferredQueueFullError()
 	}
 	return nil
+}
+
+func deferredQueueFullError() error {
+	return &Error{Code: "rate_limit_exceeded", Message: domain.ErrDeferredQueueFull.Error(), HTTPStatus: 429, RetryAfter: deferredMinRetryAfter}
 }
 
 // runDeferredResponse executes one queued submission.

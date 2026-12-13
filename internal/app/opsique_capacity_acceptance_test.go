@@ -337,11 +337,35 @@ func TestOpsiqueMantleFallback(t *testing.T) {
 	}
 }
 
+const opsiqueConcurrency = 60
+
 func TestOpsiqueSixtyInflight(t *testing.T) {
 	if os.Getenv("HALRO_RUN_OPSIQUE_CAPACITY") != "1" {
 		t.Skip("set HALRO_RUN_OPSIQUE_CAPACITY=1 for the minute-scale load fixture")
 	}
-	const concurrency = 60
+	runOpsiqueCapacity(t, opsiqueLoad{"session-turn", 20, 3}, opsiqueLoad{"fast", opsiqueConcurrency, 3}, opsiqueLoad{"minute", opsiqueConcurrency, 1})
+}
+
+// A short profile must never count as passing sustained concurrency.
+func TestOpsiqueShortCapacity(t *testing.T) {
+	if os.Getenv("HALRO_RUN_OPSIQUE_SHORT") != "1" {
+		t.Skip("set HALRO_RUN_OPSIQUE_SHORT=1 for loopback latency comparisons")
+	}
+	t.Run("serial", func(t *testing.T) {
+		runOpsiqueCapacity(t, opsiqueLoad{"session-turn", 1, 16})
+	})
+	t.Run("burst", func(t *testing.T) {
+		runOpsiqueCapacity(t, opsiqueLoad{"session-turn", 20, 3}, opsiqueLoad{"fast", opsiqueConcurrency, 3})
+	})
+}
+
+type opsiqueLoad struct {
+	group       string
+	size, waves int
+}
+
+func runOpsiqueCapacity(t *testing.T, loads ...opsiqueLoad) {
+	const concurrency = opsiqueConcurrency
 	const headerTimeout = 75 * time.Second
 	rt, bootstrap, _ := openBootstrappedRuntimeShaped(t, "gpt-test", func(cfg *config.Config) {
 		cfg.Gateway.AttemptResponseHeaderTimeout = config.Duration(headerTimeout)
@@ -436,6 +460,9 @@ func TestOpsiqueSixtyInflight(t *testing.T) {
 		groupPeak := int32(0)
 		for wave := range waves {
 			peak.Store(0)
+			walBefore := rt.ledger.Stats()
+			metaBefore := rt.store.MetadataWriteStats()
+			var slowest, pre, post time.Duration
 			responses := make(chan result, size)
 			startAll := make(chan struct{})
 			for i := range size {
@@ -496,10 +523,23 @@ func TestOpsiqueSixtyInflight(t *testing.T) {
 				}
 				values := measurements[sample.phase]
 				attempt := attempts[0]
-				values.before = append(values.before, attempt.started.Sub(sample.begin))
-				values.after = append(values.after, sample.end.Sub(attempt.started.Add(attempt.elapsed)))
-				values.added = append(values.added, sample.end.Sub(sample.begin)-attempt.elapsed)
+				before := attempt.started.Sub(sample.begin)
+				after := sample.end.Sub(attempt.started.Add(attempt.elapsed))
+				added := sample.end.Sub(sample.begin) - attempt.elapsed
+				values.before = append(values.before, before)
+				values.after = append(values.after, after)
+				values.added = append(values.added, added)
+				if added > slowest {
+					slowest, pre, post = added, before, after
+				}
 				measurements[sample.phase] = values
+			}
+			// Separate percentiles need not describe the same request.
+			// Report one actual split and distinguish it from wave totals.
+			if slowest >= 200*time.Millisecond {
+				wal, meta := rt.ledger.Stats(), rt.store.MetadataWriteStats()
+				t.Logf("%s wave=%d slowest=%s before=%s after=%s wave WAL syncs=%d sync time=%s metadata page write time=%s",
+					group, wave+1, slowest, pre, post, wal.Syncs-walBefore.Syncs, wal.SyncDuration-walBefore.SyncDuration, meta.PageWriteDuration-metaBefore.PageWriteDuration)
 			}
 			groupPeak = max(groupPeak, peak.Load())
 		}
@@ -521,9 +561,9 @@ func TestOpsiqueSixtyInflight(t *testing.T) {
 			group, 1000*writePath.WALSyncSeconds, writePath.WALBatchSize,
 			1000*writePath.ProjectLockWaitSeconds, writePath.MetadataBatchSize)
 	}
-	run("session-turn", 20, 3)
-	run("fast", 60, 3)
-	run("minute", concurrency, 1)
+	for _, load := range loads {
+		run(load.group, load.size, load.waves)
+	}
 	rejected := rt.gatewayService.RejectionMetrics()
 	if rejected.RPM != 0 || rejected.TPM != 0 || rejected.ProjectConcurrency != 0 {
 		t.Fatalf("gateway project rejections: %+v", rejected)

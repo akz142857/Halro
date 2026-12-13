@@ -197,6 +197,11 @@ func (l *Lease) Reconcile(actualTokens int64, now time.Time) error {
 }
 
 func refill(value *bucket, limit int64, now time.Time) {
+	// Admission and reconciliation sample the clock before taking the lock.
+	// Never accrue the same interval twice, including on a late settlement.
+	if now.Before(value.last) {
+		now = value.last
+	}
 	if limit <= 0 {
 		value.limit = limit
 		value.tokens = 0
@@ -206,14 +211,6 @@ func refill(value *bucket, limit int64, now time.Time) {
 	if value.last.IsZero() {
 		value.limit = limit
 		value.tokens = float64(limit)
-		value.last = now
-		return
-	}
-	if now.Before(value.last) {
-		value.limit = limit
-		if value.tokens > float64(limit) {
-			value.tokens = float64(limit)
-		}
 		value.last = now
 		return
 	}

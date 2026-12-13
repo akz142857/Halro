@@ -285,3 +285,32 @@ func TestAcquireDistinguishesSingleRequestExceedingTPMCeiling(t *testing.T) {
 		t.Fatalf("transient TPM exhaustion RetryAfter = %v, want > 0", limitErr.RetryAfter)
 	}
 }
+
+func TestReorderedSamplesCannotRefillSpentTime(t *testing.T) {
+	now := time.Unix(120, 0)
+	manager := New()
+	project := domain.Project{ID: "p", RPM: 1, TPM: 10}
+	lease, err := manager.Acquire(project, 10, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	late := now.Add(-time.Minute)
+	if err := manager.AcquireRequestSlot(project, late); !errors.Is(err, ErrRPM) {
+		t.Fatal(err)
+	}
+	if err := lease.Reconcile(15, late); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.AcquireRequestSlot(project, now); !errors.Is(err, ErrRPM) {
+		t.Errorf("spent RPM restored: %v", err)
+	}
+	if _, err := manager.AcquireExecutionSlot(project, 1, now); !errors.Is(err, ErrTPM) {
+		t.Errorf("TPM debt forgiven: %v", err)
+	}
+	next, err := manager.Acquire(project, 5, now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.Release()
+}

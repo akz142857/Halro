@@ -362,8 +362,8 @@ func (a *Adapter) ListInvocationTargets(ctx context.Context, query domain.Target
 	if err != nil {
 		return nil, &provider.Error{Class: provider.ErrorMalformed, Message: "decode model catalog response", Cause: err}
 	}
-	if a.volcengine && (!hasData || catalog.Data == nil) {
-		return nil, &provider.Error{Class: provider.ErrorMalformed, Message: "Ark model catalog did not return a model list"}
+	if !hasData {
+		return nil, &provider.Error{Class: provider.ErrorMalformed, Message: "model catalog did not return a model list"}
 	}
 	kind := domain.TargetModelID
 	canonicalModelRef := func(id string) string { return id }
@@ -407,7 +407,7 @@ func (a *Adapter) DescribeInvocationTarget(ctx context.Context, target domain.In
 func (a *Adapter) ProbeRequiresModel() bool { return a.azure }
 
 func (a *Adapter) Probe(ctx context.Context, providerModel string) error {
-	if a.volcengine {
+	if a.volcengine || (!a.azure && strings.TrimSpace(providerModel) == "") {
 		// Reuse list discovery, including envelope validation. Do not assume an
 		// undocumented /models/{id} route exists, or spend tokens to test a key.
 		items, err := a.ListInvocationTargets(ctx, domain.TargetQuery{})

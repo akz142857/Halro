@@ -700,3 +700,40 @@ func TestAdminRateLimiterStaysBoundedUnderAddressFlood(t *testing.T) {
 }
 
 var nextTestIdempotencyKey atomic.Uint64
+
+func TestAdminRateLateTimestampPreservesAuditSuppression(t *testing.T) {
+	var mu sync.Mutex
+	var state adminRateState
+	now := time.Unix(120, 0)
+	for i, at := range []time.Time{now, now, now.Add(-time.Millisecond), now, now.Add(time.Minute)} {
+		ok, audit := allowAdminRate(&mu, &state, "host:123", at, 1)
+		if ok != (i == 0 || i == 4) || audit != (i == 1) {
+			t.Fatalf("step %d admitted=%v audit=%v", i, ok, audit)
+		}
+	}
+}
+
+func TestStepUpLateCompletionPreservesCurrentBudget(t *testing.T) {
+	var budget credentialBudget
+	now := time.Unix(120, 0)
+	late := now.Add(-time.Millisecond)
+	refundOld, _ := budget.reserve("admin", late)
+	for range adminStepUpFailuresPerMinute {
+		if release, _ := budget.reserve("admin", now); release == nil {
+			t.Fatal("new window inherited a pending attempt")
+		}
+	}
+	if release, report := budget.reserve("admin", late); release != nil || !report {
+		t.Fatal("late check missed exhausted account")
+	}
+	refundOld()
+	if release, report := budget.reserve("admin", now); release != nil || report {
+		t.Fatal("late success reset throttling or audit suppression")
+	}
+	if release, _ := budget.reserve("other", now); release == nil {
+		t.Fatal("unrelated account was throttled")
+	}
+	if release, _ := budget.reserve("admin", now.Add(time.Minute)); release == nil {
+		t.Fatal("new minute did not renew budget")
+	}
+}

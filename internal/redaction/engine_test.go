@@ -109,3 +109,31 @@ func TestAMissingPolicyRefusesInsteadOfPassingTheTextThrough(t *testing.T) {
 		t.Fatalf("no-policy project: out=%q err=%v", out, err)
 	}
 }
+
+func TestToolArgumentsPreserveNumberLiterals(t *testing.T) {
+	const args = `{"id":9007199254740993,"rates":[1.20,1e+99]}`
+	got, err := NewDefault().processToolArguments("", "outbound", args)
+	if err != nil || got != args {
+		t.Fatalf("tool arguments %q, err=%v", got, err)
+	}
+}
+
+func TestProcessTextMatchesJSONScalar(t *testing.T) {
+	e := NewDefault()
+	for _, v := range []string{"", "中文🌙<>&\n\x00", "\xff\xfe", "\\u0031", "bEaReR abcdefghijklmnop", "sk-abcdefghijklmnop", "-----BEGIN PRIVATE KEY-----"} {
+		for _, scope := range []string{"inbound", "outbound"} {
+			encoded, _ := json.Marshal(v)
+			raw, wantErr := e.ProcessJSON("", scope, encoded)
+			var want string
+			if wantErr == nil {
+				if err := json.Unmarshal(raw, &want); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := e.ProcessText("", scope, v)
+			if got != want || (err == nil) != (wantErr == nil) || errors.Is(err, ErrSecretDetected) != errors.Is(wantErr, ErrSecretDetected) {
+				t.Fatalf("%q %s got %q %v, want %q %v", v, scope, got, err, want, wantErr)
+			}
+		}
+	}
+}

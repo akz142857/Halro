@@ -794,3 +794,68 @@ func TestSettlementCommitsTrueCostBeyondTheReservation(t *testing.T) {
 		t.Fatalf("admission after the overshoot = %v, want ErrExceeded", err)
 	}
 }
+
+// Force single frames and pairs to contend for an odd-sized batch. Replay
+// must see the same charges and no missing terminal events or leaked slots.
+func TestConcurrentTerminalPairsMatchReplay(t *testing.T) {
+	l, err := ledger.OpenWithOptions(filepath.Join(t.TempDir(), "usage.wal"), ledger.NewStatus(), ledger.Options{
+		ChainKey: testChainKey, MaxBatch: 5, QueueCapacity: 9, FlushInterval: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	state := ledger.NewState()
+	m, err := New(l, state, mustResolver(t, "UTC"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.now = func() time.Time { return time.Date(2026, 7, 31, 12, 0, 0, 0, time.UTC) }
+	const n = 32
+	ctx := t.Context()
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			a, err := m.BeginAttempt(ctx, "prj", 0, fmt.Sprintf("r_%d", i), 25)
+			if err == nil {
+				err = m.MarkStarted(ctx, a)
+			}
+			s := Settlement{Outcome: "success", CommittedMicrosUSD: 11}
+			if err == nil {
+				if i%2 == 0 {
+					err = m.SettleAndFinalize(ctx, a, s, "success")
+				} else if err = m.Settle(ctx, a, s); err == nil {
+					err = m.FinalizeRequest(ctx, a, "success")
+				}
+			}
+			if err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	replay := ledger.NewState()
+	var prev ledger.Event
+	wm, err := l.Replay(ledger.Watermark{}, func(r ledger.Record) error {
+		if r.Event.Kind == ledger.EventRequestFinalized {
+			var index int
+			if _, err := fmt.Sscanf(r.Event.RequestID, "r_%d", &index); err != nil {
+				return err
+			}
+			if index%2 == 0 && (prev.Kind != ledger.EventAttemptSettled || prev.RequestID != r.Event.RequestID) {
+				return fmt.Errorf("split pair for %s", r.Event.RequestID)
+			}
+		}
+		prev = r.Event
+		return replay.Apply(r)
+	})
+	if err != nil || wm != state.Watermark() || wm.Sequence != 5*n || m.openRequests.count() != 0 {
+		t.Fatalf("replay=%v live=%v open=%d err=%v", wm, state.Watermark(), m.openRequests.count(), err)
+	}
+	for _, s := range []*ledger.State{state, replay} {
+		b := s.Balance("prj", "2026-07-31", 1)
+		if b.CommittedMicrosUSD != n*11 || b.ReservedMicrosUSD != 0 || s.PendingReservations() != 0 {
+			t.Fatalf("balance=%+v pending=%d", b, s.PendingReservations())
+		}
+	}
+}

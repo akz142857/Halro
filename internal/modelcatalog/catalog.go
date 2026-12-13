@@ -626,7 +626,7 @@ func ValidateDependencies(capabilities domain.ProviderCapabilities) error {
 
 // Catalog is an immutable set of entries.
 type Catalog struct {
-	entries  map[string]Entry
+	entries  map[Key]Entry
 	ordered  []Entry
 	profiles map[coverageKey][]domain.ProviderProfileID
 	revision string
@@ -645,7 +645,7 @@ type coverageKey struct {
 
 // New validates entries and computes the catalog digest.
 func New(entries ...Entry) (*Catalog, error) {
-	catalog := &Catalog{entries: make(map[string]Entry, len(entries))}
+	catalog := &Catalog{entries: make(map[Key]Entry, len(entries))}
 	var problems []error
 	for _, entry := range entries {
 		if entry.Key.TargetKind == "" {
@@ -667,11 +667,12 @@ func New(entries ...Entry) (*Catalog, error) {
 			problems = append(problems, fmt.Errorf("catalog entry for %q declares no core operation", entry.Key.Model))
 			continue
 		}
-		key := entry.Key.canonical()
+		key := entry.Key
 		if _, exists := catalog.entries[key]; exists {
 			problems = append(problems, fmt.Errorf("catalog has duplicate entry for %q", entry.Key.Model))
 			continue
 		}
+		entry = entry.clone()
 		catalog.entries[key] = entry
 		catalog.ordered = append(catalog.ordered, entry)
 		coverage := coverageKey{providerType: entry.Key.ProviderType, targetKind: entry.Key.TargetKind, model: entry.Key.Model}
@@ -705,14 +706,14 @@ func (c *Catalog) Lookup(key Key) (Entry, bool) {
 	if key.TargetKind == "" {
 		key.TargetKind = defaultTargetKind(key.ProviderType, key.Profile)
 	}
-	if entry, ok := c.entries[key.canonical()]; ok {
-		return entry, true
+	if entry, ok := c.entries[key]; ok {
+		return entry.clone(), true
 	}
 	if key.Region != "" {
 		agnosticRegion := key
 		agnosticRegion.Region = ""
-		if entry, ok := c.entries[agnosticRegion.canonical()]; ok {
-			return entry, true
+		if entry, ok := c.entries[agnosticRegion]; ok {
+			return entry.clone(), true
 		}
 	}
 	return Unknown(key), false
@@ -741,7 +742,21 @@ func (c *Catalog) ProfilesCovering(providerType domain.ProviderType, targetKind 
 func (c *Catalog) Revision() string { return c.revision }
 
 // Entries returns the catalog in a stable order.
-func (c *Catalog) Entries() []Entry { return slices.Clone(c.ordered) }
+func (c *Catalog) Entries() []Entry {
+	result := slices.Clone(c.ordered)
+	for i := range result {
+		result[i] = result[i].clone()
+	}
+	return result
+}
+
+// These slices participate in the digest. Neither a builder nor a reader
+// may retain a writable alias into the published snapshot.
+func (e Entry) clone() Entry {
+	e.Unsupported = slices.Clone(e.Unsupported)
+	e.Conflicts = slices.Clone(e.Conflicts)
+	return e
+}
 
 func (c *Catalog) Len() int { return len(c.ordered) }
 

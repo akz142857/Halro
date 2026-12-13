@@ -1,3 +1,4 @@
+import { isComposing } from "../../keyboard";
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { EmptyState, ErrorState, Loading, Modal, SegmentedTabs } from "../../components";
@@ -43,7 +44,7 @@ function ValueTokens({ label, values, disabled = false, initial = false, onChang
     onChange([...new Set([...values, ...additions])]);
     setDraft("");
   }
-  return <fieldset className="governance-token-field" disabled={disabled}><legend>{label}</legend><div className="governance-token-editor">{values.map((value) => <span key={value}>{value}<button type="button" aria-label={t("runGovernance.removeValue", { value })} onClick={() => onChange(values.filter((item) => item !== value))}>×</button></span>)}</div><div className="governance-token-add"><input {...(initial ? { "data-modal-initial": true } : {})} aria-label={t("runGovernance.addValueLabel", { label })} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); add(); } }} /><button type="button" className="button ghost" onClick={add} disabled={!draft.trim()}>{t("runGovernance.addValue")}</button></div></fieldset>;
+  return <fieldset className="governance-token-field" disabled={disabled}><legend>{label}</legend><div className="governance-token-editor">{values.map((value) => <span key={value}>{value}<button type="button" aria-label={t("runGovernance.removeValue", { value })} onClick={() => onChange(values.filter((item) => item !== value))}>×</button></span>)}</div><div className="governance-token-add"><input {...(initial ? { "data-modal-initial": true } : {})} aria-label={t("runGovernance.addValueLabel", { label })} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !isComposing(event.nativeEvent)) { event.preventDefault(); add(); } }} /><button type="button" className="button ghost" onClick={add} disabled={!draft.trim()}>{t("runGovernance.addValue")}</button></div></fieldset>;
 }
 
 export function OutcomeWorkspace({

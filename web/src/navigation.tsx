@@ -29,6 +29,7 @@ export function navigate(path: string, options: { replace?: boolean } = {}) {
     // path made "go to this page filtered differently" a no-op whenever the reader
     // was already on that page, including clearing a filter back to the plain list.
     if (window.location.pathname + window.location.search === path) return;
+    setNavigationBlocked(false);
     window.history[options.replace ? "replaceState" : "pushState"]({}, "", path);
     window.dispatchEvent(new Event(navigationEvent));
   };
@@ -46,6 +47,7 @@ export function useNavigationLocation() {
         window.history.pushState({}, "", blockedPath);
         setLocation(blockedPath);
         confirmNavigation(() => {
+          setNavigationBlocked(false);
           window.history.pushState({}, "", target);
           window.dispatchEvent(new Event(navigationEvent));
         });

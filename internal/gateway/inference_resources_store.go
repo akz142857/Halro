@@ -29,6 +29,7 @@ type InferenceResourcesResourceStore interface {
 	ReserveProviderFile(context.Context, domain.ProviderResource, uint64) (domain.ProviderResource, error)
 	ProviderResource(context.Context, string, string) (domain.ProviderResource, error)
 	DeleteProviderResource(context.Context, string, string) error
+	ReleaseInferenceReservation(context.Context, string, string, uint64) error
 	ProviderResourceByIdempotency(context.Context, string, domain.ProviderResourceKind, [32]byte) (domain.ProviderResource, bool, error)
 	PendingDeferredResponses(context.Context, string) ([]domain.ProviderResource, error)
 	// CountPendingDeferredResponses answers admission's only question without

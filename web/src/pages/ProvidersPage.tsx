@@ -1,3 +1,5 @@
+import { useListQuery } from "../ListControls";
+import { moveSelection } from "../keyboard";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { api, ApiError } from "../api";
@@ -287,12 +289,14 @@ export function ProvidersPage() {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const readOnly = useIsReadOnly();
-  const [activeView, setActiveView] = useState<ProviderView>(() => providerViewFromURL());
+  const { params, update } = useListQuery();
+  const view = params.get("view");
+  const activeView = view === "credentials" || view === "proxies" ? view : "providers";
   const [focusedCredentialID, setFocusedCredentialID] = useState("");
   const [focusedProviderCredentialID, setFocusedProviderCredentialID] = useState("");
   const createFromOnboarding = hasOnboardingCreateIntent();
-  const [credentialDialog, setCredentialDialog] = useState(() => !readOnly && createFromOnboarding && providerViewFromURL() === "credentials");
-  const [providerDialog, setProviderDialog] = useState(() => !readOnly && createFromOnboarding && providerViewFromURL() === "providers");
+  const [credentialDialog, setCredentialDialog] = useState(() => !readOnly && createFromOnboarding && activeView === "credentials");
+  const [providerDialog, setProviderDialog] = useState(() => !readOnly && createFromOnboarding && activeView === "providers");
   const [editingProvider, setEditingProvider] = useState<Provider>();
   const [proxyDialog, setProxyDialog] = useState(false);
   const [editingProxy, setEditingProxy] = useState<ProviderEgressProxy>();
@@ -332,6 +336,28 @@ export function ProvidersPage() {
   const pending = credentials.isPending || providers.isPending || deployments.isPending || egress.isPending || catalog.isPending;
   const credentialItems = credentials.data?.items ?? [];
   const providerItems = providers.data?.items ?? [];
+  // Index the complete lists before filtering. A hidden connection still
+  // prevents deletion of its credential or proxy.
+  const credentialByID = useMemo(() => new Map(credentialItems.map((item) => [item.id, item])), [credentialItems]);
+  const proxyByID = useMemo(() => new Map(egress.data?.items.map((item) => [item.id, item])), [egress.data]);
+  const usage = useMemo(() => {
+    const credentials = new Map<string, number>();
+    const proxies = new Map<string, number>();
+    for (const { credential_id, egress_proxy_id } of providerItems) {
+      credentials.set(credential_id, (credentials.get(credential_id) ?? 0) + 1);
+      if (egress_proxy_id) proxies.set(egress_proxy_id, (proxies.get(egress_proxy_id) ?? 0) + 1);
+    }
+    return { credentials, proxies };
+  }, [providerItems]);
+  const deploymentsByProvider = useMemo(() => {
+    const groups = new Map<string, Deployment[]>();
+    for (const item of deployments.data?.items ?? []) {
+      const group = groups.get(item.provider_id);
+      if (group) group.push(item);
+      else groups.set(item.provider_id, [item]);
+    }
+    return groups;
+  }, [deployments.data]);
   const filteredProviders = useMemo(() => {
     const query = providerQuery.trim().toLocaleLowerCase();
     return providerItems.filter((provider) => {
@@ -345,27 +371,14 @@ export function ProvidersPage() {
     return credentialItems.filter((credential) => !query || [credential.name, credential.type, credential.bound_base_url].some((value) => value.toLocaleLowerCase().includes(query)));
   }, [credentialItems, credentialQuery]);
   const canCreateProvider = credentialItems.length > 0;
-  useEffect(() => {
-    const syncView = () => setActiveView(providerViewFromURL());
-    window.addEventListener("popstate", syncView);
-    return () => window.removeEventListener("popstate", syncView);
-  }, []);
-  const selectView = (view: ProviderView) => {
-    if (view === activeView) return;
-    setActiveView(view);
-    const url = new URL(window.location.href);
-    if (view === "providers") url.searchParams.delete("view");
-    else url.searchParams.set("view", view);
-    window.history.pushState({}, "", `${url.pathname}${url.search}${url.hash}`);
+  const selectView = (next: ProviderView) => {
+    if (next !== activeView) update({ view: next === "providers" ? "" : next }, false);
   };
   const handleTabKey = (event: KeyboardEvent<HTMLButtonElement>) => {
-    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-    event.preventDefault();
     const views: ProviderView[] = ["providers", "credentials", "proxies"];
-    const current = views.indexOf(activeView);
-    const next = event.key === "Home" ? views[0]
-      : event.key === "End" ? views[views.length - 1]
-        : views[(current + (event.key === "ArrowLeft" ? -1 : 1) + views.length) % views.length];
+    const index = moveSelection(event, views.indexOf(activeView), views.length);
+    if (index < 0) return;
+    const next = views[index];
     selectView(next);
     document.getElementById(`${next}-tab`)?.focus();
   };
@@ -443,10 +456,10 @@ export function ProvidersPage() {
             {filteredProviders.map((provider) => (
               <ProviderRow
                 provider={provider}
-                credential={credentialItems.find((credential) => credential.id === provider.credential_id)}
+                credential={credentialByID.get(provider.credential_id)}
                 catalog={catalog.data}
-                egress={egress.data}
-				probeDeploymentID={providerProbeDeploymentID(provider, deployments.data?.items ?? [])}
+                selectedEgress={provider.egress_proxy_id ? proxyByID.get(provider.egress_proxy_id) : undefined}
+                probeDeploymentID={providerProbeDeploymentID(provider, deploymentsByProvider.get(provider.id) ?? [])}
                 highlighted={Boolean(focusedProviderCredentialID && provider.credential_id === focusedProviderCredentialID)}
                 key={provider.id}
                 onCredentialClick={() => { setFocusedCredentialID(provider.credential_id); selectView("credentials"); }}
@@ -461,13 +474,13 @@ export function ProvidersPage() {
             {!!credentialItems.length && <ResourceToolbar query={credentialQuery} onQueryChange={setCredentialQuery} queryPlaceholder={t("providers.searchCredentials")} count={t("providers.resultCount", { visible: filteredCredentials.length, total: credentialItems.length })} />}
             {!!credentialItems.length && !filteredCredentials.length && <EmptyState title={t("providers.noMatches")} action={<button className="button secondary" onClick={() => setCredentialQuery("")}>{t("providers.clearFilters")}</button>}>{t("providers.noMatchesDescription")}</EmptyState>}
             {filteredCredentials.map((credential) => (
-              <CredentialRow key={credential.id} credential={credential} catalog={catalog.data} highlighted={focusedCredentialID === credential.id} useCount={providerItems.filter((provider) => provider.credential_id === credential.id).length} onUsageClick={() => { setFocusedProviderCredentialID(credential.id); selectView("providers"); }} />
+              <CredentialRow key={credential.id} credential={credential} catalog={catalog.data} highlighted={focusedCredentialID === credential.id} useCount={usage.credentials.get(credential.id) ?? 0} onUsageClick={() => { setFocusedProviderCredentialID(credential.id); selectView("providers"); }} />
             ))}
           </section>}
           {activeView === "proxies" && egress.isSuccess && <section id="proxies-panel" role="tabpanel" aria-labelledby="proxies-tab" className="panel provider-resource-panel">
             {egress.data.items.length === 0 && <EmptyState title={t("providers.noProxies")}>{t("providers.noProxiesDescription")}</EmptyState>}
             {egress.data.items.map((proxy) => (
-              <ProviderEgressProxyRow key={proxy.id} proxy={proxy} providers={providerItems} onEdit={() => setEditingProxy(proxy)} />
+              <ProviderEgressProxyRow key={proxy.id} proxy={proxy} useCount={usage.proxies.get(proxy.id) ?? 0} onEdit={() => setEditingProxy(proxy)} />
             ))}
           </section>}
         </div>
@@ -494,7 +507,7 @@ export function ProvidersPage() {
           credentials={credentials.data?.items ?? []}
           catalog={catalog.data}
           egress={egress.data}
-          enabledDeploymentCount={(deployments.data?.items ?? []).filter((deployment) => deployment.provider_id === editingProvider.id && deployment.enabled).length}
+          enabledDeploymentCount={(deploymentsByProvider.get(editingProvider.id) ?? []).filter((deployment) => deployment.enabled).length}
           onClose={() => setEditingProvider(undefined)}
         />
       )}
@@ -502,11 +515,6 @@ export function ProvidersPage() {
       {editingProxy && <ProviderEgressProxyForm current={editingProxy} onClose={() => setEditingProxy(undefined)} />}
     </div>
   );
-}
-
-function providerViewFromURL(): ProviderView {
-  const view = new URLSearchParams(window.location.search).get("view");
-  return view === "credentials" || view === "proxies" ? view : "providers";
 }
 
 function providerProbeDeploymentID(provider: Provider, deployments: Deployment[]) {
@@ -518,12 +526,11 @@ function providerProbeDeploymentID(provider: Provider, deployments: Deployment[]
     && (!binding || deployment.binding_id === binding.id || !deployment.binding_id && deployment.profile_id === binding.profile_id))?.id;
 }
 
-function ProviderEgressProxyRow({ proxy, providers, onEdit }: { proxy: ProviderEgressProxy; providers: Provider[]; onEdit: () => void }) {
+function ProviderEgressProxyRow({ proxy, useCount, onEdit }: { proxy: ProviderEgressProxy; useCount: number; onEdit: () => void }) {
   const { t } = useTranslation();
   const readOnly = useIsReadOnly();
   const queryClient = useQueryClient();
   const { notify } = useNotify();
-  const useCount = providers.filter((provider) => provider.egress_proxy_id === proxy.id).length;
   const deletion = useMutation({
     mutationFn: (reauth: ReauthValues) => api.deleteProviderEgressProxy(proxy.id, proxy.revision, reauth),
     onSuccess: () => {
@@ -683,7 +690,7 @@ function ProviderEgressProxyForm({ current, onClose }: { current?: ProviderEgres
   );
 }
 
-function ProviderRow({ provider, credential, catalog, egress, probeDeploymentID, highlighted, onCredentialClick, onEdit }: { provider: Provider; credential?: Credential; catalog?: ProviderProfilesCatalog; egress?: ProviderEgressCatalog; probeDeploymentID?: string; highlighted: boolean; onCredentialClick: () => void; onEdit: () => void }) {
+function ProviderRow({ provider, credential, catalog, selectedEgress, probeDeploymentID, highlighted, onCredentialClick, onEdit }: { provider: Provider; credential?: Credential; catalog?: ProviderProfilesCatalog; selectedEgress?: ProviderEgressProxy; probeDeploymentID?: string; highlighted: boolean; onCredentialClick: () => void; onEdit: () => void }) {
   const { t } = useTranslation();
   const readOnly = useIsReadOnly();
   const [expanded, setExpanded] = useState(false);
@@ -692,7 +699,6 @@ function ProviderRow({ provider, credential, catalog, egress, probeDeploymentID,
   const profile = catalog ? findProfile(catalog, provider.type, provider.profile_id) : undefined;
   const withdrawn = Boolean(catalog && !profile);
   const editable = Boolean(catalog && profile);
-  const selectedEgress = egress?.items.find((proxy) => proxy.id === provider.egress_proxy_id);
   const egressMissing = Boolean(provider.egress_proxy_id && !selectedEgress);
   const product = profile
     ? productLabel(

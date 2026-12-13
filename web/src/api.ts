@@ -72,11 +72,12 @@ const API_ROOT = "/admin/api/v1";
 let csrfToken = "";
 let sessionGeneration = 0;
 let sessionSuspended = false;
-const sessionExpiryListeners = new Set<() => void>();
+type SessionEnd = "expired" | "logout";
+const sessionEndListeners = new Set<(reason: SessionEnd) => void>();
 
-export function subscribeSessionExpiry(listener: () => void) {
-  sessionExpiryListeners.add(listener);
-  return () => { sessionExpiryListeners.delete(listener); };
+export function subscribeSessionEnd(listener: (reason: SessionEnd) => void) {
+  sessionEndListeners.add(listener);
+  return () => { sessionEndListeners.delete(listener); };
 }
 
 // Match the Admin session middleware, not every 401: password verification,
@@ -90,10 +91,14 @@ export function isSessionExpiry(error: unknown): error is ApiError {
 
 function observeSessionFailure(error: ApiError, generation: number) {
   if (!isSessionExpiry(error) || generation !== sessionGeneration || sessionSuspended) return;
+  endSession("expired");
+}
+
+function endSession(reason: SessionEnd) {
   sessionSuspended = true;
   csrfToken = "";
   sessionGeneration += 1;
-  sessionExpiryListeners.forEach((listener) => listener());
+  sessionEndListeners.forEach((listener) => listener(reason));
 }
 
 function acceptSession(session: Session) {
@@ -163,7 +168,10 @@ async function listAll<T>(resource: string, path: string): Promise<T[]> {
     if (cursor) query.set("cursor", cursor);
     else query.delete("cursor");
     const result = await request<Page<T>>(`${pathname}?${query}`).then((value) => value.data);
-    items.push(...(result.items ?? []));
+    if (!Array.isArray(result?.items) || (result.next_cursor != null && typeof result.next_cursor !== "string")) {
+      throw listingIncomplete(resource, "returned an invalid page");
+    }
+    items.push(...result.items);
     const next = result.next_cursor;
     if (!next) return items;
     if (seenCursors.has(next)) throw listingIncomplete(resource, "cursor did not advance");
@@ -204,6 +212,11 @@ async function request<T>(
     cache: "no-store",
   });
   const text = await response.text();
+  // Old successes are just as stale as old 401s. In particular an export,
+  // one-time key or page cursor must never reach a subsequent account.
+  if (generation !== sessionGeneration && path !== "/ui/bootstrap" && path !== "/setup/status") {
+    throw new ApiError(response.status === 401 ? 401 : 409, "admin session changed", "session_changed");
+  }
   if (response.ok && responseType === "text") {
     return { data: text as T, etag: response.headers.get("ETag") || "" };
   }
@@ -315,8 +328,15 @@ export const api = {
       current_password: currentPassword, totp_code: totpCode,
     })).then((v) => v.data),
   async logout() {
-    await request<{ status: string }>("/session/logout", json("POST"));
-    csrfToken = "";
+    try {
+      const result = await request<{ status: string }>("/session/logout", {
+        ...json("POST"), signal: AbortSignal.timeout(10_000),
+      });
+      if (result.data?.status !== "logged_out") throw new ApiError(502, "sign-out not confirmed");
+    } catch (error) {
+      if (!isSessionExpiry(error)) throw error;
+    }
+    endSession("logout");
   },
   async changePassword(currentPassword: string, newPassword: string) {
     const generation = sessionGeneration;
@@ -568,6 +588,10 @@ export const api = {
       cache: "no-store",
       signal,
     }).then(async (response) => {
+      if (generation !== sessionGeneration) {
+        void response.body?.cancel().catch(() => {});
+        throw new ApiError(409, "admin session changed", "session_changed");
+      }
       if (response.status === 401) {
         const payload = await response.clone().json().catch(() => undefined);
         if (typeof payload?.error === "string") observeSessionFailure(new ApiError(401, payload.error, payload.code), generation);

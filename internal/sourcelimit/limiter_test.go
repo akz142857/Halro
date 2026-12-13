@@ -172,3 +172,14 @@ func TestAllowRetryAfterFloorIsAtLeastOneSecond(t *testing.T) {
 		t.Fatalf("RetryAfter wait = %v, want >= 1s", wait)
 	}
 }
+
+func TestLateTimestampDoesNotReopenMinute(t *testing.T) {
+	now := time.Unix(120, 0)
+	l := New(1, 1)
+	for i, at := range []time.Time{now, now.Add(-time.Millisecond), now, now.Add(time.Minute)} {
+		ok, _ := l.Allow(netip.IPv4Unspecified(), at)
+		if ok != (i == 0 || i == 3) {
+			t.Fatalf("step %d admitted=%v", i, ok)
+		}
+	}
+}

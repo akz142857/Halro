@@ -1,3 +1,4 @@
+import { isComposing } from "../keyboard";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { ApiError, api } from "../api";
@@ -1970,7 +1971,7 @@ function DeploymentForm({
     setActiveModelIndex(-1);
   };
   const handleModelPickerKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (!showModelCatalogControls) return;
+    if (!showModelCatalogControls || isComposing(event.nativeEvent)) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
       event.stopPropagation();

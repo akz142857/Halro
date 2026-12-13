@@ -97,6 +97,9 @@ func (s *inferenceResourcesMemoryStore) putProviderResource(resource domain.Prov
 	if !exists {
 		for _, existing := range s.resources {
 			if resource.IdempotencyKeyHash != ([32]byte{}) && existing.ProjectID == resource.ProjectID && existing.Kind == resource.Kind && existing.IdempotencyKeyHash == resource.IdempotencyKeyHash {
+				if resource.Kind == domain.ResourceDeferredResponse {
+					return domain.ProviderResource{}, domain.ErrDeferredDuplicate
+				}
 				return domain.ProviderResource{}, errors.New("duplicate idempotency key")
 			}
 		}
@@ -116,7 +119,20 @@ func (s *inferenceResourcesMemoryStore) ProviderResource(_ context.Context, proj
 	return resource, nil
 }
 
-func (s *inferenceResourcesMemoryStore) DeleteProviderResource(_ context.Context, projectID, id string) error {
+func (s *inferenceResourcesMemoryStore) DeleteProviderResource(ctx context.Context, projectID, id string) error {
+	return s.deleteProviderResource(ctx, projectID, id, 0)
+}
+
+// ReleaseInferenceReservation cannot remove a successor that reclaimed the
+// same ID, or a dispatch whose transition committed before confirmation failed.
+func (s *inferenceResourcesMemoryStore) ReleaseInferenceReservation(ctx context.Context, projectID, id string, revision uint64) error {
+	if revision == 0 {
+		return errors.New("reservation changed")
+	}
+	return s.deleteProviderResource(ctx, projectID, id, revision)
+}
+
+func (s *inferenceResourcesMemoryStore) deleteProviderResource(ctx context.Context, projectID, id string, revision uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Leaves an unused reservation behind exactly as a crash between reserving
@@ -128,6 +144,9 @@ func (s *inferenceResourcesMemoryStore) DeleteProviderResource(_ context.Context
 	resource, ok := s.resources[id]
 	if !ok || resource.ProjectID != projectID {
 		return errInferenceResourcesResourceNotFound
+	}
+	if revision != 0 && (resource.Revision != revision || resource.Kind != domain.ResourceInferenceCall || resource.CreationStatus != "reserved") {
+		return errors.New("reservation changed")
 	}
 	delete(s.resources, id)
 	return nil

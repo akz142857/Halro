@@ -65,3 +65,50 @@ func TestPasswordChangeSharesTheStepUpBudget(t *testing.T) {
 		t.Fatalf("status=%d, want 429: password and step-up must share one account budget", response.Code)
 	}
 }
+
+func TestConcurrentCredentialChecksReserveBeforeVerification(t *testing.T) {
+	r, _ := stepUpTestRuntime(t)
+	const callers = 2 * adminStepUpFailuresPerMinute
+	// Hold every verifier until all callers have either started verification
+	// or received a refusal. No sleeps or assumptions about goroutine order.
+	entered := make(chan bool, callers)
+	release := make(chan struct{})
+	done := make(chan int, callers)
+	for range callers {
+		go func() {
+			response := httptest.NewRecorder()
+			ok, answered := r.guardAdminCredentialCheck(response, "admin", "test", func() bool {
+				entered <- true
+				<-release
+				return true
+			})
+			if !ok {
+				entered <- false
+				if !answered {
+					done <- 0
+					return
+				}
+			}
+			done <- response.Code
+		}()
+	}
+	started := 0
+	for range callers {
+		if <-entered {
+			started++
+		}
+	}
+	close(release)
+	refused := 0
+	for range callers {
+		if <-done == http.StatusTooManyRequests {
+			refused++
+		}
+	}
+	if started != adminStepUpFailuresPerMinute || refused != callers-started {
+		t.Fatalf("started=%d refused=%d", started, refused)
+	}
+	if ok, _ := r.guardAdminCredentialCheck(httptest.NewRecorder(), "admin", "test", func() bool { return true }); !ok {
+		t.Fatal("successful checks did not return their reservations")
+	}
+}

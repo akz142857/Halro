@@ -35,17 +35,12 @@ type OpenAIShapedModelCatalog struct {
 // page served over HTTPS from reading as a healthy provider. An empty `data` is
 // a real answer — an account can be entitled to nothing.
 func DecodeOpenAIShapedModelCatalog(payload []byte) (OpenAIShapedModelCatalog, bool, error) {
-	var envelope struct {
-		Data json.RawMessage `json:"data"`
-	}
-	if err := json.Unmarshal(payload, &envelope); err != nil {
-		return OpenAIShapedModelCatalog{}, false, err
-	}
 	var catalog OpenAIShapedModelCatalog
 	if err := json.Unmarshal(payload, &catalog); err != nil {
 		return OpenAIShapedModelCatalog{}, false, err
 	}
-	return catalog, len(envelope.Data) > 0, nil
+	// Only an array decodes to a non-nil slice, including an explicit [].
+	return catalog, catalog.Data != nil, nil
 }
 
 // InvocationTargets projects the list into descriptors.

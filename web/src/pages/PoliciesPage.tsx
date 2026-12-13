@@ -1,5 +1,7 @@
+import { useListQuery } from "../ListControls";
+import { moveSelection } from "../keyboard";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState, type InputHTMLAttributes, type KeyboardEvent } from "react";
+import { useState, type InputHTMLAttributes, type KeyboardEvent } from "react";
 import { api } from "../api";
 import {
   ConfirmButton,
@@ -27,7 +29,8 @@ import { useIsReadOnly } from "../session";
 export function PoliciesPage() {
   const { t } = useTranslation();
   const readOnly = useIsReadOnly();
-  const [tab, setTab] = useState<PolicyTab>(policyTabFromURL);
+  const { params, update } = useListQuery();
+  const tab = params.get("tab") === "redaction" ? "redaction" : "token";
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("");
   const [action, setAction] = useState("");
@@ -74,30 +77,15 @@ export function PoliciesPage() {
       notify({ tone: "success", title: t(variables.policy.enabled ? "policies.notifyDisabled" : "policies.notifyEnabled"), description: variables.policy.name });
     },
   });
-  useEffect(() => {
-    const syncTab = () => setTab(policyTabFromURL());
-    window.addEventListener("popstate", syncTab);
-    return () => window.removeEventListener("popstate", syncTab);
-  }, []);
   const selectTab = (nextTab: PolicyTab) => {
-    if (nextTab === tab) return;
-    setTab(nextTab);
-    const url = new URL(window.location.href);
-    url.searchParams.set("tab", nextTab);
-    window.history.pushState({}, "", `${url.pathname}${url.search}${url.hash}`);
+    if (nextTab !== tab) update({ tab: nextTab }, false);
   };
   // APG tab behaviour: the tab strip is one stop in the tab order and the arrow
   // keys move between tabs. Without it a keyboard operator who reaches the strip
   // can only ever activate the tab they landed on.
   const onTabKeys = (event: KeyboardEvent<HTMLDivElement>) => {
-    const index = policyTabs.indexOf(tab);
-    const next = event.key === "ArrowRight" ? (index + 1) % policyTabs.length
-      : event.key === "ArrowLeft" ? (index + policyTabs.length - 1) % policyTabs.length
-        : event.key === "Home" ? 0
-          : event.key === "End" ? policyTabs.length - 1
-            : -1;
+    const next = moveSelection(event, policyTabs.indexOf(tab), policyTabs.length);
     if (next < 0) return;
-    event.preventDefault();
     selectTab(policyTabs[next]);
     document.getElementById(policyTabID(policyTabs[next]))?.focus();
   };
@@ -170,10 +158,6 @@ function policyTabID(tab: PolicyTab) {
 
 function policyPanelID(tab: PolicyTab) {
   return `policy-panel-${tab}`;
-}
-
-function policyTabFromURL(): PolicyTab {
-  return new URLSearchParams(window.location.search).get("tab") === "redaction" ? "redaction" : "token";
 }
 
 function tokenGuardPolicyBody(policy: TokenGuardPolicy, enabled: boolean) {

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
 	"time"
 
@@ -433,7 +432,9 @@ func (s *Store) putProviderResource(ctx context.Context, resource domain.Provide
 		// Independent requests can share a durable commit for their claims.
 		// In a replicated group, keep each dispatch confirmation independent
 		// of the other writes that might otherwise share its transaction.
-		write = s.batch
+		write = func(fn func(*Tx) error) error {
+			return s.enqueueBatch(fn, expectedRevision == 0)
+		}
 	}
 	stored := resource
 	// In a batch, a lost race on the key or the revision is an expected
@@ -441,10 +442,8 @@ func (s *Store) putProviderResource(ctx context.Context, resource domain.Provide
 	// returned from it. Returned, it would abort the shared transaction and
 	// re-run every sibling claim once per loser (ADR 0012's first precondition)
 	// — on exactly the concurrent-duplicate path the batch exists to speed up.
-	// Both checks run before anything is written, so the callback leaves the
-	// transaction untouched. Outside a batch the error is returned as before:
-	// rolling back costs nothing, where committing an empty transaction would
-	// still sync a meta page.
+	// All conflict checks precede writes, so a loser leaves the transaction
+	// untouched. Outside a batch the error can propagate directly.
 	var conflict error
 	lostRace := func(err error) error {
 		if !batched {
@@ -459,6 +458,7 @@ func (s *Store) putProviderResource(ctx context.Context, resource domain.Provide
 		// exempt: a batch keeps being polled and settled after its deployment is
 		// tombstoned, and refusing the status write would strand the record.
 		requireLive := expectedRevision == 0
+		var queueLimit int64
 		checkOwner := func(bucket []byte, id, kind string) error {
 			raw := tx.Bucket(bucket).Get([]byte(id))
 			if raw == nil {
@@ -468,10 +468,14 @@ func (s *Store) putProviderResource(ctx context.Context, resource domain.Provide
 				return nil
 			}
 			var reference struct {
-				DeletedAt *time.Time `json:"deleted_at,omitempty"`
+				MaxDeferredQueue int64      `json:"max_deferred_queue"`
+				DeletedAt        *time.Time `json:"deleted_at,omitempty"`
 			}
 			if err := json.Unmarshal(raw, &reference); err != nil {
 				return err
+			}
+			if resource.Kind == domain.ResourceDeferredResponse && bytes.Equal(bucket, bucketProjects) {
+				queueLimit = domain.DeferredQueueLimit(reference.MaxDeferredQueue)
 			}
 			if reference.DeletedAt != nil {
 				return errors.New("resource " + kind + " does not exist")
@@ -500,10 +504,24 @@ func (s *Store) putProviderResource(ctx context.Context, resource domain.Provide
 			// keys, and no longer so now that a synchronous inference call can.
 			if holder := tx.Bucket(bucketProviderResourceIdem).Get(indexKey); holder != nil {
 				if bucket.Get(holder) != nil {
+					if resource.Kind == domain.ResourceDeferredResponse {
+						return errors.Join(ErrAlreadyExists, domain.ErrDeferredDuplicate)
+					}
 					return lostRace(ErrAlreadyExists)
 				}
 				// The record the index names is gone, so the key is free. The
 				// stale entry is about to be overwritten by this one.
+			}
+		}
+		if queueLimit > 0 && !domain.DeferredTerminal(resource.Status) {
+			// Deferred creates have a dedicated writer. No changes have been
+			// made yet, so the visible state is the preceding committed ID.
+			_, depth, err := s.readDeferred(ctx, tx, int64(tx.ID())-1, resource.ProjectID, false)
+			if err != nil {
+				return err
+			}
+			if depth >= queueLimit {
+				return domain.ErrDeferredQueueFull
 			}
 		}
 		if enforceFileQuota {
@@ -525,6 +543,45 @@ func (s *Store) putProviderResource(ctx context.Context, resource domain.Provide
 				return err
 			}
 		}
+		if expectedRevision != 0 {
+			// Check the revision and the immutable index tuple in one decode.
+			// A lifecycle transition must never steal another record's key,
+			// clear its own key, or write an unchanged index to every frame.
+			raw := bucket.Get([]byte(resource.ID))
+			if raw == nil {
+				return ErrNotFound
+			}
+			var existing struct {
+				Status             string                      `json:"status"`
+				Revision           uint64                      `json:"revision"`
+				ProjectID          string                      `json:"project_id"`
+				Kind               domain.ProviderResourceKind `json:"kind"`
+				IdempotencyKeyHash [32]byte                    `json:"idempotency_key_hash"`
+			}
+			if err := json.Unmarshal(raw, &existing); err != nil {
+				return err
+			}
+			if existing.Revision != expectedRevision {
+				return lostRace(ErrRevisionConflict)
+			}
+			if existing.ProjectID != resource.ProjectID || existing.Kind != resource.Kind || existing.IdempotencyKeyHash != resource.IdempotencyKeyHash {
+				return lostRace(ErrIdempotencyConflict)
+			}
+			// Only creation can add to the queue. An update can move
+			// between queued and running or finish a task, never revive it.
+			if resource.Kind == domain.ResourceDeferredResponse && domain.DeferredTerminal(existing.Status) && !domain.DeferredTerminal(resource.Status) {
+				return ErrRevisionConflict
+			}
+			if keyed && !bytes.Equal(tx.Bucket(bucketProviderResourceIdem).Get(indexKey), []byte(resource.ID)) {
+				return lostRace(ErrIdempotencyConflict)
+			}
+			stored.Revision = expectedRevision + 1
+			encoded, err := json.Marshal(&stored)
+			if err != nil {
+				return err
+			}
+			return bucket.Put([]byte(resource.ID), encoded)
+		}
 		if err := putVersioned(bucket, resource.ID, expectedRevision, &stored); err != nil {
 			if errors.Is(err, ErrAlreadyExists) || errors.Is(err, ErrRevisionConflict) {
 				return lostRace(err)
@@ -534,11 +591,6 @@ func (s *Store) putProviderResource(ctx context.Context, resource domain.Provide
 		if !keyed {
 			return nil
 		}
-		// An update refreshes the entry it already owns, because a record's key
-		// hash is written once and never rewritten — a reclaim reuses the record
-		// for the same key, and nothing clears the field. A change here would
-		// strand the old entry, which the reader refuses rather than
-		// misinterprets; keep the field immutable and it cannot arise.
 		return tx.Bucket(bucketProviderResourceIdem).Put(indexKey, []byte(resource.ID))
 	})
 	if err == nil && conflict != nil {
@@ -588,105 +640,6 @@ func (s *Store) ListProviderResources(ctx context.Context) ([]domain.ProviderRes
 	return resources, err
 }
 
-// PendingDeferredResponses returns the deferred responses that still owe an
-// answer, for one project or — with an empty project — for the instance.
-//
-// Two callers need it: submission, to refuse when a Project's queue is full,
-// and startup, to decide what to do with work the previous process was holding.
-// It scans, like the idempotency lookup beside it, because the population it
-// walks is bounded by the queue ceiling and the TTL rather than by traffic.
-// deferredSelector is the part of a stored resource that decides whether the
-// full record is worth decoding.
-//
-// The bucket holds files, batches, async invocations and deferred responses
-// together, and most of what a long-lived instance accumulates is not a queued
-// deferred response. Decoding every record in full to discard almost all of
-// them made the cost of reading the queue a function of the data directory's
-// age rather than of the queue's depth — and this read happens on every
-// submission and on every dispatch tick.
-//
-// This is a narrowing, not an index. A secondary bucket keyed by project and
-// submission time would make the cost proportional to the queue itself; that is
-// a schema change and is recorded as follow-up work rather than folded in here.
-type deferredSelector struct {
-	Kind      domain.ProviderResourceKind `json:"kind"`
-	ProjectID string                      `json:"project_id"`
-	Status    string                      `json:"status"`
-}
-
-// selectsDeferredPending reports whether a stored record is a queued or running
-// deferred response for this project, reading only the three members that
-// decide it.
-func selectsDeferredPending(raw []byte, projectID string) (bool, error) {
-	var selector deferredSelector
-	if err := json.Unmarshal(raw, &selector); err != nil {
-		return false, err
-	}
-	if selector.Kind != domain.ResourceDeferredResponse {
-		return false, nil
-	}
-	if projectID != "" && selector.ProjectID != projectID {
-		return false, nil
-	}
-	return !domain.DeferredTerminal(selector.Status), nil
-}
-
-// CountPendingDeferredResponses answers how deep one project's queue is without
-// decoding the records in it. Admission needs the number and nothing else.
-func (s *Store) CountPendingDeferredResponses(ctx context.Context, projectID string) (int64, error) {
-	var depth int64
-	err := s.view(func(tx *Tx) error {
-		return tx.Bucket(bucketProviderResources).ForEach(func(_, raw []byte) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			pending, err := selectsDeferredPending(raw, projectID)
-			if err != nil {
-				return err
-			}
-			if pending {
-				depth++
-			}
-			return nil
-		})
-	})
-	if err != nil {
-		return 0, err
-	}
-	return depth, nil
-}
-
-func (s *Store) PendingDeferredResponses(ctx context.Context, projectID string) ([]domain.ProviderResource, error) {
-	var pending []domain.ProviderResource
-	err := s.view(func(tx *Tx) error {
-		return tx.Bucket(bucketProviderResources).ForEach(func(_, raw []byte) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			wanted, err := selectsDeferredPending(raw, projectID)
-			if err != nil {
-				return err
-			}
-			if !wanted {
-				return nil
-			}
-			var resource domain.ProviderResource
-			if err := json.Unmarshal(raw, &resource); err != nil {
-				return err
-			}
-			pending = append(pending, resource)
-			return nil
-		})
-	})
-	if err != nil {
-		return nil, err
-	}
-	slices.SortFunc(pending, func(a, b domain.ProviderResource) int {
-		return a.SubmittedAt.Compare(b.SubmittedAt)
-	})
-	return pending, nil
-}
-
 // ProviderResourceByIdempotency answers whether a key has been used, and by
 // what, in two Gets.
 //
@@ -728,18 +681,39 @@ func (s *Store) ProviderResourceByIdempotency(ctx context.Context, projectID str
 }
 
 func (s *Store) DeleteProviderResource(ctx context.Context, projectID, id string) error {
-	return s.updateContext(ctx, func(tx *Tx) error {
+	return s.deleteProviderResource(ctx, projectID, id, 0)
+}
+
+// ReleaseInferenceReservation cannot remove a successor that reclaimed the
+// same ID, or a dispatch whose transition committed before confirmation failed.
+func (s *Store) ReleaseInferenceReservation(ctx context.Context, projectID, id string, revision uint64) error {
+	if revision == 0 {
+		return ErrRevisionConflict
+	}
+	return s.deleteProviderResource(ctx, projectID, id, revision)
+}
+
+func (s *Store) deleteProviderResource(ctx context.Context, projectID, id string, revision uint64) error {
+	var conflict error
+	remove := func(tx *Tx) error {
+		conflict = nil
 		bucket := tx.Bucket(bucketProviderResources)
 		raw := bucket.Get([]byte(id))
 		if raw == nil {
-			return ErrNotFound
+			conflict = ErrNotFound
+			return nil
 		}
 		var resource domain.ProviderResource
 		if err := json.Unmarshal(raw, &resource); err != nil {
 			return err
 		}
 		if resource.ProjectID != projectID {
-			return ErrNotFound
+			conflict = ErrNotFound
+			return nil
+		}
+		if revision != 0 && (resource.Revision != revision || resource.Kind != domain.ResourceInferenceCall || resource.CreationStatus != "reserved") {
+			conflict = ErrRevisionConflict
+			return nil
 		}
 		if resource.IdempotencyKeyHash != ([32]byte{}) {
 			indexKey := providerResourceIdemKey(resource.ProjectID, resource.Kind, resource.IdempotencyKeyHash)
@@ -754,7 +728,19 @@ func (s *Store) DeleteProviderResource(ctx context.Context, projectID, id string
 			}
 		}
 		return bucket.Delete([]byte(id))
-	})
+	}
+	// Only unused inference reservations participate in shared cleanup.
+	// Conflicts precede both deletes. Any storage fault rolls back both.
+	var err error
+	if revision != 0 {
+		err = s.cleanupMetadata(ctx, remove)
+	} else {
+		err = s.updateContext(ctx, remove)
+	}
+	if err != nil {
+		return err
+	}
+	return conflict
 }
 
 // ProviderResourceRef identifies a single persisted ProviderResource record.

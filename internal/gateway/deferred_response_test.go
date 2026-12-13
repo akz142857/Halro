@@ -966,3 +966,72 @@ func TestDeferredResponseRejectsAndFailsOverTPMRequestsWithoutInfiniteRequeue(t 
 		t.Fatalf("after status=%q error_code=%q, want failed/token_limit_exceeded", after.Status, after.ErrorCode)
 	}
 }
+
+type deferredWriteHook struct {
+	InferenceResourcesResourceStore
+	write func(context.Context, domain.ProviderResource, uint64) (domain.ProviderResource, error)
+}
+
+func (h deferredWriteHook) PutProviderResource(ctx context.Context, r domain.ProviderResource, rev uint64) (domain.ProviderResource, error) {
+	return h.write(ctx, r, rev)
+}
+
+func TestDeferredSubmissionLosingRaceReplaysWinner(t *testing.T) {
+	for _, different := range []bool{false, true} {
+		f := newDeferredFixture(t)
+		// Submit a competing request after the first one has sealed its
+		// input and passed both optimistic checks, but before it commits.
+		var winner openaiapi.Response
+		f.service.resources = deferredWriteHook{f.store, func(ctx context.Context, r domain.ProviderResource, rev uint64) (domain.ProviderResource, error) {
+			f.service.resources = f.store
+			winner = f.submit(t, "race-key")
+			return f.store.PutProviderResource(ctx, r, rev)
+		}}
+		input := json.RawMessage(`"hello"`)
+		if different {
+			input = json.RawMessage(`"different"`)
+		}
+		loser, err := f.service.SubmitDeferredResponse(t.Context(), f.plaintext, "race-key", openaiapi.ResponseRequest{Model: "chat", Input: input, Background: true})
+		var failure *Error
+		if different {
+			if !errors.As(err, &failure) || failure.HTTPStatus != 409 {
+				t.Fatalf("conflict: %v", err)
+			}
+		} else if err != nil || loser.ID != winner.ID {
+			t.Fatalf("winner=%s loser=%s err=%v", winner.ID, loser.ID, err)
+		}
+		files, err := os.ReadDir(f.objectDir)
+		if err != nil || len(files) != 1 || files[0].Name() != f.record(t, winner.ID).InputObjectPath {
+			t.Fatalf("wrong inputs after race: %v %v", files, err)
+		}
+	}
+}
+
+func TestDeferredSubmissionCleanupDistinguishesAmbiguousCommit(t *testing.T) {
+	for _, tc := range []struct {
+		err          error
+		http, inputs int
+	}{
+		{domain.ErrDeferredQueueFull, 429, 0},
+		{errors.New("commit outcome uncertain"), 503, 1},
+	} {
+		f := newDeferredFixture(t)
+		f.service.resources = deferredWriteHook{f.store, func(ctx context.Context, r domain.ProviderResource, rev uint64) (domain.ProviderResource, error) {
+			if tc.inputs == 1 {
+				if _, err := f.store.PutProviderResource(ctx, r, rev); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return domain.ProviderResource{}, tc.err
+		}}
+		_, err := f.service.SubmitDeferredResponse(t.Context(), f.plaintext, "test-key", openaiapi.ResponseRequest{Model: "chat", Input: json.RawMessage(`"hello"`), Background: true})
+		var failure *Error
+		if !errors.As(err, &failure) || failure.HTTPStatus != tc.http || tc.http == 429 && failure.RetryAfter == 0 {
+			t.Fatalf("expected %d, got %v", tc.http, err)
+		}
+		files, err := os.ReadDir(f.objectDir)
+		if err != nil || len(files) != tc.inputs {
+			t.Fatalf("expected %d inputs, got %v err=%v", tc.inputs, files, err)
+		}
+	}
+}

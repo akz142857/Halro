@@ -132,3 +132,111 @@ func TestConcurrentCallersCannotPassTheSameFinalSlot(t *testing.T) {
 		t.Fatalf("admitted = %d, want exactly the 10 the budget holds", admitted)
 	}
 }
+
+func TestLateTimestampDoesNotReopenMinute(t *testing.T) {
+	now := time.Unix(120, 0)
+	l := New(1, 1)
+	for i, at := range []time.Time{now, now.Add(-time.Millisecond), now, now.Add(time.Minute)} {
+		ok, _ := l.Allow(at, "read", "k", "p", 1, 1)
+		if ok != (i == 0 || i == 3) {
+			t.Fatalf("step %d admitted=%v", i, ok)
+		}
+	}
+}
+
+func TestOverflowIndependentOfPrincipalName(t *testing.T) {
+	l := New(1, 1)
+	for i, name := range []string{"overflow", "other", "third"} {
+		ok, _ := l.Allow(time.Unix(120, 0), "read", name, name, 1, 1)
+		if ok != (i < 2) {
+			t.Fatalf("step %d admitted=%v", i, ok)
+		}
+	}
+}
+
+func BenchmarkKeyAdmission(b *testing.B) {
+	now := time.Unix(120, 0)
+	for _, overflow := range []bool{false, true} {
+		b.Run(fmt.Sprintf("overflow=%t", overflow), func(b *testing.B) {
+			l := New(0, 0)
+			for i := range DefaultMaxTrackedKeys {
+				l.Allow(now, "gateway", fmt.Sprint(i), fmt.Sprint(i%DefaultMaxTrackedProjects), 600, 5000)
+			}
+			name := "0"
+			if overflow {
+				name = "extra"
+			}
+			for range 600 {
+				l.Allow(now, "gateway", name, name, 600, 5000)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if ok, _ := l.Allow(now, "gateway", name, name, 600, 5000); ok {
+					b.Fatal("admitted past limit")
+				}
+			}
+		})
+	}
+}
+
+// Explore all length-four schedules. The oracle is a history of accepted
+// events, not another pair of counters. Every prefix is checked, including
+// reordered timestamps and refusals that must consume neither permit.
+func TestAdmissionAgainstAcceptedHistory(t *testing.T) {
+	type event struct {
+		minute              int64
+		class, key, project string
+	}
+	const depth = 4
+	var alphabet []event
+	for _, minute := range []int64{1, 2} {
+		for _, class := range []string{"read", "write"} {
+			for _, key := range []string{"a", "b"} {
+				for _, project := range []string{"p", "q"} {
+					alphabet = append(alphabet, event{minute, class, key, project})
+				}
+			}
+		}
+	}
+	var trace [depth]event
+	var explore func(int)
+	explore = func(i int) {
+		if i < depth {
+			for _, e := range alphabet {
+				trace[i] = e
+				explore(i + 1)
+			}
+			return
+		}
+		for _, limits := range [][2]int{{1, 1}, {1, 2}, {2, 1}} {
+			keyLimit, projectLimit := limits[0], limits[1]
+			var l Limiter
+			var latest int64
+			var accepted []event
+			for step, e := range trace {
+				at := time.Unix(e.minute*60, 0)
+				latest = max(latest, e.minute)
+				e.minute = latest
+				keys, projects := 0, 0
+				for _, prev := range accepted {
+					if prev.minute == latest && prev.class == e.class {
+						if prev.key == e.key {
+							keys++
+						}
+						if prev.project == e.project {
+							projects++
+						}
+					}
+				}
+				ok, wait := l.Allow(at, e.class, e.key, e.project, keyLimit, projectLimit)
+				if ok != (keys < keyLimit && projects < projectLimit) || ok != (wait == 0) {
+					t.Fatalf("limits %v trace %v step %d: got %t wait=%v", limits, trace, step, ok, wait)
+				}
+				if ok {
+					accepted = append(accepted, e)
+				}
+			}
+		}
+	}
+	explore(0)
+}

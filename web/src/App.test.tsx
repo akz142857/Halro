@@ -72,6 +72,27 @@ describe("App first-run routing", () => {
     expect(client.getQueryData(["private-account-data"])).toBeUndefined();
   });
 
+  it("retains the account on logout failure, then clears it on a confirmed retry without refetching session", async () => {
+    window.history.replaceState({}, "", "/admin/not-a-page");
+    vi.spyOn(api, "setupStatus").mockResolvedValue({ instance_initialized: true, setup_required: false, token_required: false });
+    const session = vi.spyOn(api, "session").mockResolvedValue({ username: "admin", role: "administrator", locale: "system", appearance: "light", csrf_token: "csrf", absolute_expires_at: "x", idle_expires_at: "x" });
+    vi.spyOn(api, "systemStatus").mockResolvedValue({ time_context: { accounting_timezone: "UTC" } } as never);
+    const fetch = vi.fn().mockRejectedValueOnce(new TypeError("offline")).mockResolvedValueOnce(new Response('{"status":"logged_out"}'));
+    vi.stubGlobal("fetch", fetch);
+    const { client } = renderApp();
+    fireEvent.click(await screen.findByRole("button", { name: /admin.*本地管理员/ }));
+    client.setQueryData(["private"], "only-admin");
+    fireEvent.click(screen.getByRole("button", { name: "退出登录" }));
+    expect(await screen.findByRole("alertdialog", { name: "无法确认已退出登录" })).toBeVisible();
+    expect(window.location.pathname).toBe("/admin/not-a-page");
+    expect(client.getQueryData(["private"])).toBe("only-admin");
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByRole("heading", { name: "进入控制台" })).toBeVisible();
+    expect(window.location.pathname).toBe("/admin/login");
+    expect(client.getQueryData(["private"])).toBeUndefined();
+    expect(session).toHaveBeenCalledOnce();
+  });
+
   it("offers retry instead of asking for credentials when the session service is unavailable", async () => {
     vi.spyOn(api, "setupStatus").mockResolvedValue({ instance_initialized: true, setup_required: false, token_required: false });
     vi.spyOn(api, "session").mockRejectedValue(new ApiError(503, "unavailable"));

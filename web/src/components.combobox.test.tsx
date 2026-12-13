@@ -32,6 +32,19 @@ const menu = () => screen.getByRole("listbox");
 describe("Combobox menu placement", () => {
   afterEach(() => vi.restoreAllMocks());
 
+  it("leaves IME candidate confirmation to the input method", () => {
+    render(<Harness options={["alpha", "beta"]} />);
+    const input = screen.getByRole("combobox");
+    fireEvent.focus(input);
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    expect(input).toHaveValue("");
+    expect(menu()).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(input).toHaveValue("alpha");
+  });
+
   // The flip threshold was a flat 176px, sized for the timezone list. A menu of
   // one row would rather open into 150px of space than flip — flipping put it
   // on top of the field and covered the label above it, which is exactly what

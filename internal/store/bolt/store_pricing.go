@@ -1049,14 +1049,13 @@ func (s *Store) CommitDeploymentPricePin(ctx context.Context, attemptID, snapsho
 	return intent, nil
 }
 
-// DeletePreparedDeploymentPricePin stays on db.Update deliberately: it runs only
-// on an attempt's local-failure path, so it has nothing to coalesce with and
-// would only pay the batch delay.
 func (s *Store) DeletePreparedDeploymentPricePin(ctx context.Context, attemptID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return s.update(func(tx *Tx) error {
+	var conflict error
+	err := s.cleanupMetadata(ctx, func(tx *Tx) error {
+		conflict = nil
 		bucket := tx.Bucket(bucketDeploymentPricePins)
 		raw := bucket.Get([]byte(attemptID))
 		if raw == nil {
@@ -1067,10 +1066,16 @@ func (s *Store) DeletePreparedDeploymentPricePin(ctx context.Context, attemptID 
 			return err
 		}
 		if intent.State != domain.PricePinPrepared {
-			return domain.ErrPriceVersionUnavailable
+			// A late cleanup is a no-op. Do not retry unrelated siblings.
+			conflict = domain.ErrPriceVersionUnavailable
+			return nil
 		}
 		return bucket.Delete([]byte(attemptID))
 	})
+	if err != nil {
+		return err
+	}
+	return conflict
 }
 
 func quarantineIncoherentPricingHighWatersTx(tx *Tx) error {

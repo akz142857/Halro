@@ -1072,7 +1072,6 @@ button.deployment-condition-text:hover { text-decoration-style: solid; }
 .deployment-form > .notice, .deployment-form > .error-state { margin: var(--space-4) var(--space-6) 0; }
 .count { color: var(--lime); font: 20px var(--mono); }
 .credential-row { grid-template-columns: auto minmax(0, 1fr) auto; }
-.provider-row { grid-template-columns: auto minmax(0, 1fr) minmax(280px, .42fr); align-items: start; gap: 22px; padding: 24px 26px 26px; }
 .provider-row:last-child, .credential-row:last-child, .provider-egress-proxy-row:last-child { border-bottom: 0; }
 .provider-row-content { min-width: 0; }
 .resource-row-title { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
@@ -2733,20 +2732,7 @@ textarea { resize: vertical; }
 .developer-history-footnote { padding: var(--space-3) var(--space-4); color: var(--muted); border-top: 1px solid var(--line); background: var(--surface); font-size: var(--font-size-xs); line-height: 1.5; }
 .developer-response-footnote { padding: 12px 18px; color: var(--muted); border-top: 1px solid var(--line); background: var(--surface); font-size: var(--font-size-xs); line-height: 1.5; }
 
-/* Between the desktop sidebar breakpoint and the old 1120px page breakpoint,
-   the Provider row was sized against the viewport instead of the remaining
-   content column. At 1440px its fixed minimum columns pushed the page 76px
-   sideways. Collapse secondary facts while the sidebar is still present; the
-   expanded detail remains the complete information surface. */
 @media (min-width: 821px) and (max-width: 1520px) {
-  .provider-row {
-    grid-template-areas:
-      "icon identity trust health actions"
-      "empty failure failure failure failure"
-      "empty details details details details";
-    grid-template-columns: 42px minmax(150px, 1fr) minmax(160px, .9fr) minmax(150px, .8fr) auto;
-  }
-  .provider-fact-endpoint { display: none; }
   .credential-row { grid-template-areas: "icon identity usage generation actions" "empty details details details details"; grid-template-columns: 42px minmax(170px, 1fr) minmax(130px, .8fr) minmax(100px, .6fr) auto; }
   .credential-endpoint { display: none; }
   .credential-identity-endpoint { display: block !important; }
@@ -2769,20 +2755,8 @@ textarea { resize: vertical; }
   .settings-overview { grid-template-columns: 1fr; }
   .settings-overview-facts { border-top: 1px solid var(--line); border-left: 0; }
   .settings-layout { grid-template-columns: 1fr; }
-  .provider-tabs { display: grid; width: 100%; min-width: 0; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .provider-tabs > button { min-width: 0; min-height: var(--control-touch-block-size); white-space: normal; }
   .key-row { grid-template-columns: 1fr; }
   .key-dates { text-align: left; }
-  .provider-row {
-    grid-template-areas:
-      "icon identity health"
-      "empty trust actions"
-      "empty failure failure"
-      "empty details details";
-    grid-template-columns: 42px minmax(0, 1fr) auto;
-    row-gap: var(--space-3);
-  }
-  .provider-fact-endpoint { display: none; }
   .credential-row { grid-template-areas: "icon identity usage generation actions" "empty details details details details"; grid-template-columns: 42px minmax(170px, 1fr) minmax(130px, .8fr) minmax(100px, .6fr) auto; }
   .credential-endpoint { display: none; }
   .credential-identity-endpoint { display: block !important; }
@@ -2838,7 +2812,6 @@ textarea { resize: vertical; }
   .resource-column > .resource-list { max-height: 52vh; }
   .governance-lower-grid { grid-template-columns: 1fr; }
   .deployment-compact-actions .button { min-height: 34px; }
-  .provider-row { grid-template-columns: auto minmax(0, 1fr); }
   .policy-card-grid { grid-template-columns: 1fr; }
   .section-heading { align-items: flex-start; flex-direction: column; }
   .login-page { grid-template-columns: 1fr; }
@@ -2981,29 +2954,14 @@ textarea { resize: vertical; }
   .detail-title .row-actions { width: 100%; }
   .row-actions { justify-content: flex-end; }
   .provider-resource-panel > .panel-header { align-items: flex-start; flex-direction: column; }
-  .provider-tabs { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr)); overflow: visible; }
   .provider-tabs > button { min-width: 0; min-height: var(--control-touch-block-size); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--line); font-size: var(--font-size-sm); white-space: normal; }
   .provider-resource-panel > .panel-header > small { text-align: left; }
   .resource-toolbar { align-items: stretch; flex-direction: column; padding: 12px 18px; }
   .resource-search { flex-basis: auto; max-width: none; }
   .resource-result-count { margin-left: 0; }
   .dependency-notice { align-items: stretch; flex-direction: column; }
-  .provider-row {
-    grid-template-areas: "identity" "health" "endpoint" "trust" "actions" "failure" "details";
-    grid-template-columns: minmax(0, 1fr);
-    row-gap: var(--space-3);
-  }
   .deployment-capabilities { grid-template-columns: 1fr 1fr; }
-  .provider-row > .provider-icon { display: none; }
-  .provider-row > .resource-fact { display: grid; }
-  .provider-compact-status { justify-items: start; }
-  .provider-compact-actions { justify-content: flex-start; flex-wrap: wrap; }
-  .provider-expanded-content { grid-area: details; }
-  /* Single column here, so the wide-row `2 / -1` span would push the sentence
-     into an implicit second column of its own. */
-  /* Narrow layout stacks the row, so the control is no longer to the right of
-     anything and the reason returns to the reading edge. */
-  .provider-row > .row-test-failure { grid-area: failure; justify-self: start; max-width: 100%; }
+  .provider-row > .row-test-failure { justify-self: start; max-width: 100%; }
   .row-test-failure { max-width: 100%; }
   .provider-expanded-content .provider-facts { grid-template-columns: 1fr; }
   .provider-expanded-runtime { align-items: flex-start; flex-direction: column; }
@@ -3658,10 +3616,26 @@ textarea { resize: vertical; }
   .usage-filter-row > .usage-result-count { padding-bottom: 0; margin-left: auto; }
 }
 
+/* Keep every visible fact in a named track. Below desktop width the
+   endpoint moves into the expanded row, then back inline on small screens. */
+@container console-content (max-width: 74rem) {
+  .provider-row {
+    grid-template-areas:
+      "icon identity trust health actions"
+      ". failure failure failure failure"
+      ". endpoint endpoint endpoint endpoint"
+      ". details details details details";
+    grid-template-columns: 42px minmax(150px, 1fr) minmax(160px, .9fr) minmax(150px, .8fr) auto;
+  }
+  .provider-fact-endpoint > strong { white-space: normal; overflow-wrap: anywhere; }
+}
+@container console-content (30rem < width <= 74rem) {
+  .provider-row:not(:has(.provider-expanded-content)) .provider-fact-endpoint { display: none; }
+}
 @container console-content (max-width: 58rem) {
-  .provider-tabs { display: flex; flex-wrap: wrap; }
+  .provider-tabs { display: flex; }
   .provider-tabs > button {
-    flex: 1 1 9rem; min-width: 0; min-height: var(--control-touch-block-size); white-space: normal;
+    flex: 1 1 0; min-width: 0; min-height: var(--control-touch-block-size); white-space: normal; overflow-wrap: anywhere;
   }
   .provider-tabs > button:last-child { border-inline-end: 0; }
   .provider-row {
@@ -3669,6 +3643,7 @@ textarea { resize: vertical; }
       "icon identity health"
       ". trust actions"
       ". failure failure"
+      ". endpoint endpoint"
       ". details details";
     grid-template-columns: 42px minmax(0, 1fr) minmax(0, auto);
     grid-template-rows: auto;
@@ -3699,7 +3674,7 @@ textarea { resize: vertical; }
   .settings-section-select { display: grid; gap: var(--space-2); color: var(--muted); font-size: var(--font-size-xs); font-weight: var(--font-weight-semibold); }
   .settings-section-select select { min-height: var(--control-touch-block-size); }
   .provider-row {
-    grid-template-areas: "icon identity" "health trust" "actions actions" "failure failure" "details details";
+    grid-template-areas: "icon identity" "health trust" "actions actions" "failure failure" "endpoint endpoint" "details details";
     grid-template-columns: minmax(5rem, auto) minmax(0, 1fr);
   }
   .provider-compact-status { justify-self: start; }
@@ -3732,7 +3707,13 @@ textarea { resize: vertical; }
 }
 
 @container console-content (max-width: 30rem) {
-  .provider-row { grid-template-areas: "identity" "health" "trust" "actions" "failure" "details"; grid-template-columns: minmax(0, 1fr); }
+  .provider-tabs > button { padding-inline: var(--space-2); text-align: center; }
+  .provider-tabs > button::after { inset-inline: var(--space-2); }
+  .provider-row {
+    grid-template-areas: "identity" "health" "endpoint" "trust" "actions" "failure" "details";
+    grid-template-columns: minmax(0, 1fr);
+    padding-inline: var(--space-4);
+  }
   .provider-compact-icon { display: none; }
   .usage-filter-row { align-items: start; }
 }

@@ -163,6 +163,11 @@ async function inspect(page) {
       documentWidth: document.documentElement.scrollWidth,
       documentHeight: document.documentElement.scrollHeight,
       overflow: document.documentElement.scrollWidth > width + 1,
+      // An implicit second column can squeeze the actions without overflowing the page.
+      squeezedEndpoint: width <= 480 && [...document.querySelectorAll('.provider-row')].filter(shown).some((row) => {
+        const endpoint = row.querySelector('.provider-fact-endpoint');
+        return !endpoint || !shown(endpoint) || endpoint.clientWidth < row.clientWidth * 0.75;
+      }),
       overflowElements: document.documentElement.scrollWidth > width + 1 ? visible.filter((element) => element.getBoundingClientRect().right > width + 1).slice(-15).map((element) => ({ tag: element.tagName, class: String(element.className), text: element.innerText?.slice(0, 100), right: Math.round(element.getBoundingClientRect().right) })) : [],
       crash: Boolean(document.querySelector('.crash-panel')),
       errors: [...document.querySelectorAll('.notice.error')].filter(shown).map((element) => element.innerText),
@@ -228,6 +233,7 @@ async function runCase(context, scenario, locale, appearance, viewport, extra = 
       ...state.unknownRoutes.map((route) => `Missing fixture: ${route.method} ${route.pathname}`),
       ...state.blockedRequests.map((request) => `Blocked unexpected network: ${request.method} ${request.url}`),
       ...(observation.overflow ? [`Horizontal page overflow: ${observation.documentWidth}/${viewport.width}`] : []),
+      ...(observation.squeezedEndpoint ? ['Provider endpoint does not span the mobile card'] : []),
       ...(scenario.name.startsWith('developer') && observation.dialogHorizontalOverflow ? ['Developer overlay has horizontal overflow outside its code scroller'] : []),
       ...(observation.language !== locale ? [`Locale mismatch: ${observation.language}/${locale}`] : []),
       ...(observation.appearance !== (authenticated ? appearance : 'dark') ? [`Appearance mismatch: ${observation.appearance}`] : []),

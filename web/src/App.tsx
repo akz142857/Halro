@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { api, ApiError, subscribeSessionExpiry } from "./api";
+import { api, ApiError, subscribeSessionEnd } from "./api";
 import { Layout } from "./Layout";
 import { Login } from "./Login";
 import { Setup } from "./Setup";
@@ -37,11 +37,11 @@ export function App() {
   const { t } = useTranslation();
   const path = usePathname();
   const queryClient = useQueryClient();
-  const [sessionExpired, setSessionExpired] = useState(false);
-  useEffect(() => subscribeSessionExpiry(() => {
+  const [sessionEnd, setSessionEnd] = useState<"expired" | "logout" | null>(null);
+  useEffect(() => subscribeSessionEnd((reason) => {
     // A first visit without a cookie is ordinary sign-in, not an expiry alert.
     if (!queryClient.getQueryData(["session"])) return;
-    setSessionExpired(true);
+    setSessionEnd(reason);
     setMFARecoveryCodesPending(false);
     setNavigationBlocked(false);
     void queryClient.cancelQueries();
@@ -69,7 +69,7 @@ export function App() {
     queryFn: api.session,
     retry: (count, error) => !(error instanceof ApiError && error.status === 401) && count < 2,
     staleTime: 60_000,
-    enabled: setup.data?.setup_required === false && !sessionExpired,
+    enabled: setup.data?.setup_required === false && !sessionEnd,
   });
   useEffect(() => {
     if (uiBootstrap.data) {
@@ -98,7 +98,7 @@ export function App() {
   const systemStatus = useQuery({
     queryKey: ["system-status"],
     queryFn: api.systemStatus,
-    enabled: Boolean(session.data) && !sessionExpired,
+    enabled: Boolean(session.data) && !sessionEnd,
     staleTime: 15_000,
     refetchInterval: 15_000,
     refetchOnReconnect: "always",
@@ -110,15 +110,15 @@ export function App() {
     else resetAccountingTimeZone();
   }, [session.data, systemStatus.data]);
   useEffect(() => {
-    if (session.data && path === "/admin/login") navigate(session.data.mfa_setup_required ? "/admin/settings" : "/admin");
-  }, [path, session.data]);
+    if (!sessionEnd && session.data && path === "/admin/login") navigate(session.data.mfa_setup_required ? "/admin/settings" : "/admin");
+  }, [path, session.data, sessionEnd]);
   useEffect(() => {
-    if (session.data && path !== "/admin/login") document.getElementById("main-content")?.focus();
-  }, [path, session.data]);
-  if (sessionExpired) {
-    return <Login expired onSuccess={(created) => {
+    if (session.data?.username && path !== "/admin/login") document.getElementById("main-content")?.focus();
+  }, [path, session.data?.username]);
+  if (sessionEnd) {
+    return <Login expired={sessionEnd === "expired"} onSuccess={(created) => {
       queryClient.setQueryData(["session"], created);
-      setSessionExpired(false);
+      setSessionEnd(null);
       if (path === "/admin/login") navigate("/admin");
     }} />;
   }

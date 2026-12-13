@@ -97,6 +97,11 @@ describe("typed admin API client", () => {
   // Every list the console derives a fact from goes through the same follower.
   // Deployments is checked by name because it is the one that reports its own
   // length back to the operator as a total.
+  it.each([{}, { items: "invalid" }, { items: [], next_cursor: 12 }])("never treats a malformed page as the end of a complete list %j", async (page) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response({ items: [{ id: "first" }], next_cursor: "next" })).mockResolvedValueOnce(response(page)));
+    await expect(api.routes()).rejects.toMatchObject({ code: "listing_incomplete" });
+  });
+
   it("follows every deployment page too", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);

@@ -50,7 +50,7 @@ func (t *Tx) CreateBucketIfNotExists(name []byte) (*Bucket, error) {
 		return nil, err
 	}
 	path := []string{string(name)}
-	if err := t.record(metadatajournal.OpCreateBucket, path, nil, nil, nil); err != nil {
+	if err := t.record(metadatajournal.OpCreateBucket, path, nil, false, nil); err != nil {
 		return nil, err
 	}
 	return &Bucket{tx: t, bucket: bucket, path: path}, nil
@@ -62,7 +62,7 @@ func (t *Tx) CreateBucket(name []byte) (*Bucket, error) {
 		return nil, err
 	}
 	path := []string{string(name)}
-	if err := t.record(metadatajournal.OpCreateBucket, path, nil, nil, nil); err != nil {
+	if err := t.record(metadatajournal.OpCreateBucket, path, nil, false, nil); err != nil {
 		return nil, err
 	}
 	return &Bucket{tx: t, bucket: bucket, path: path}, nil
@@ -72,7 +72,7 @@ func (t *Tx) DeleteBucket(name []byte) error {
 	if err := t.tx.DeleteBucket(name); err != nil {
 		return err
 	}
-	return t.record(metadatajournal.OpDeleteBucket, []string{string(name)}, nil, nil, nil)
+	return t.record(metadatajournal.OpDeleteBucket, []string{string(name)}, nil, false, nil)
 }
 
 func (t *Tx) ForEach(fn func(name []byte, bucket *Bucket) error) error {
@@ -90,11 +90,16 @@ func (t *Tx) CopyFile(path string, mode os.FileMode) error {
 	return t.tx.CopyFile(path, mode)
 }
 
-func (t *Tx) record(kind metadatajournal.OpKind, path []string, key, previous, value []byte) error {
+func (t *Tx) record(kind metadatajournal.OpKind, path []string, key []byte, existed bool, value []byte) error {
 	if t.recorder == nil {
 		return nil
 	}
-	return t.recorder.add(kind, path, key, previous, value)
+	// The underlying mutation happened before classification. Poison the
+	// transaction even if its caller drops the error.
+	if t.recorder.err == nil {
+		t.recorder.err = t.recorder.add(kind, path, key, existed, value)
+	}
+	return t.recorder.err
 }
 
 // Bucket is a bbolt bucket that knows where it is, so a write to a nested
@@ -108,19 +113,21 @@ type Bucket struct {
 func (b *Bucket) Get(key []byte) []byte { return b.bucket.Get(key) }
 
 func (b *Bucket) Put(key, value []byte) error {
-	previous := slices.Clone(b.bucket.Get(key))
+	// bbolt borrows value through commit. Snapshot it once for both
+	// consumers so a caller reusing its buffer cannot diverge from replay.
+	existed := len(b.bucket.Get(key)) != 0
+	value = slices.Clone(value)
 	if err := b.bucket.Put(key, value); err != nil {
 		return err
 	}
-	return b.tx.record(metadatajournal.OpPut, b.path, key, previous, value)
+	return b.tx.record(metadatajournal.OpPut, b.path, key, existed, value)
 }
 
 func (b *Bucket) Delete(key []byte) error {
-	previous := slices.Clone(b.bucket.Get(key))
 	if err := b.bucket.Delete(key); err != nil {
 		return err
 	}
-	return b.tx.record(metadatajournal.OpDelete, b.path, key, previous, nil)
+	return b.tx.record(metadatajournal.OpDelete, b.path, key, false, nil)
 }
 
 func (b *Bucket) Cursor() *Cursor { return &Cursor{bucket: b, cursor: b.bucket.Cursor()} }
@@ -131,11 +138,10 @@ type Cursor struct {
 	bucket *Bucket
 	cursor *bbolt.Cursor
 	key    []byte
-	value  []byte
 }
 
 func (c *Cursor) remember(key, value []byte) ([]byte, []byte) {
-	c.key, c.value = key, value
+	c.key = key
 	return key, value
 }
 
@@ -151,12 +157,12 @@ func (c *Cursor) Delete() error {
 	if c.key == nil {
 		return errors.New("cursor is not positioned on a key")
 	}
-	key, previous := slices.Clone(c.key), slices.Clone(c.value)
+	key := slices.Clone(c.key)
 	if err := c.cursor.Delete(); err != nil {
 		return err
 	}
-	c.key, c.value = nil, nil
-	return c.bucket.tx.record(metadatajournal.OpDelete, c.bucket.path, key, previous, nil)
+	c.key = nil
+	return c.bucket.tx.record(metadatajournal.OpDelete, c.bucket.path, key, false, nil)
 }
 
 func (b *Bucket) ForEach(fn func(key, value []byte) error) error { return b.bucket.ForEach(fn) }
@@ -177,7 +183,7 @@ func (b *Bucket) CreateBucketIfNotExists(name []byte) (*Bucket, error) {
 		return nil, err
 	}
 	path := append(slices.Clone(b.path), string(name))
-	if err := b.tx.record(metadatajournal.OpCreateBucket, path, nil, nil, nil); err != nil {
+	if err := b.tx.record(metadatajournal.OpCreateBucket, path, nil, false, nil); err != nil {
 		return nil, err
 	}
 	return &Bucket{tx: b.tx, bucket: nested, path: path}, nil
@@ -187,7 +193,7 @@ func (b *Bucket) DeleteBucket(name []byte) error {
 	if err := b.bucket.DeleteBucket(name); err != nil {
 		return err
 	}
-	return b.tx.record(metadatajournal.OpDeleteBucket, append(slices.Clone(b.path), string(name)), nil, nil, nil)
+	return b.tx.record(metadatajournal.OpDeleteBucket, append(slices.Clone(b.path), string(name)), nil, false, nil)
 }
 
 // recorder collects one transaction's replicated operations and watches for the
@@ -199,6 +205,7 @@ func (b *Bucket) DeleteBucket(name []byte) error {
 // transaction that has already done its work and leaving the caller to find out
 // which of its twenty puts was the problem.
 type recorder struct {
+	err                  error
 	ops                  []metadatajournal.Op
 	requiresConfirmation bool
 	// The two bucket sets a mixed-write check needs. Sets rather than counts:
@@ -214,7 +221,7 @@ func newRecorder() *recorder {
 	}
 }
 
-func (r *recorder) add(kind metadatajournal.OpKind, path []string, key, previous, value []byte) error {
+func (r *recorder) add(kind metadatajournal.OpKind, path []string, key []byte, existed bool, value []byte) error {
 	class, err := classify(path, key)
 	if err != nil {
 		return err
@@ -233,13 +240,10 @@ func (r *recorder) add(kind metadatajournal.OpKind, path []string, key, previous
 	}
 	r.ops = append(r.ops, metadatajournal.Op{
 		Kind: kind, Path: slices.Clone(path),
-		// bbolt's byte slices are only valid for the life of the transaction,
-		// and a caller's value slice may be reused after it returns. The frame
-		// is written before the commit but the copy costs nothing next to the
-		// fsync, and sharing would be a bug that only appears under load.
-		Key: slices.Clone(key), Value: slices.Clone(value),
+		// Bucket.Put already owns the value. The key may still be borrowed.
+		Key: slices.Clone(key), Value: value,
 	})
-	if metadataOpRequiresConfirmation(kind, path, previous, value) {
+	if metadataOpRequiresConfirmation(kind, path, existed, value) {
 		r.requiresConfirmation = true
 	}
 	return nil
@@ -248,7 +252,7 @@ func (r *recorder) add(kind metadatajournal.OpKind, path []string, key, previous
 // metadataOpRequiresConfirmation identifies only authority-withdrawing
 // mutations: losing one during failover would reopen access. Additive or
 // ordinary metadata remains asynchronous.
-func metadataOpRequiresConfirmation(kind metadatajournal.OpKind, path []string, previous, value []byte) bool {
+func metadataOpRequiresConfirmation(kind metadatajournal.OpKind, path []string, existed bool, value []byte) bool {
 	if len(path) != 1 {
 		return false
 	}
@@ -275,13 +279,13 @@ func metadataOpRequiresConfirmation(kind metadatajournal.OpKind, path []string, 
 		// Existing keys may lose scopes or receive an earlier expiry. Treat every
 		// update as authority-sensitive; key writes are operator-scale and a
 		// field-by-field partial order would be fragile as the model grows.
-		return json.Unmarshal(value, &record) == nil && (!record.Enabled || record.DeletedAt != nil || len(previous) != 0)
+		return json.Unmarshal(value, &record) == nil && (!record.Enabled || record.DeletedAt != nil || existed)
 	case string(bucketProjects):
 		var record struct {
 			Enabled   bool `json:"enabled"`
 			DeletedAt any  `json:"deleted_at"`
 		}
-		return json.Unmarshal(value, &record) == nil && (!record.Enabled || record.DeletedAt != nil || len(previous) != 0)
+		return json.Unmarshal(value, &record) == nil && (!record.Enabled || record.DeletedAt != nil || existed)
 	case string(bucketProviders), string(bucketRoutes):
 		var record struct {
 			Enabled   bool `json:"enabled"`
@@ -312,7 +316,7 @@ func metadataOpRequiresConfirmation(kind metadatajournal.OpKind, path []string, 
 		var record struct {
 			Role string `json:"role"`
 		}
-		return json.Unmarshal(value, &record) == nil && (record.Role == "read_only" || len(previous) != 0)
+		return json.Unmarshal(value, &record) == nil && (record.Role == "read_only" || existed)
 	case string(bucketAdminMFAAuthenticators):
 		var record struct {
 			Status string `json:"status"`
@@ -320,7 +324,7 @@ func metadataOpRequiresConfirmation(kind metadatajournal.OpKind, path []string, 
 		// Creation of a pending authenticator adds no authority. Every later
 		// mutation is security-sensitive: it may activate/revoke the factor or
 		// advance LastAcceptedTimeStep, whose loss would permit TOTP replay.
-		return len(previous) != 0 || json.Unmarshal(value, &record) == nil && record.Status == "revoked"
+		return existed || json.Unmarshal(value, &record) == nil && record.Status == "revoked"
 	case string(bucketAdminMFARecoveryCodes):
 		var record struct {
 			UsedAt any `json:"used_at"`
@@ -329,7 +333,7 @@ func metadataOpRequiresConfirmation(kind metadatajournal.OpKind, path []string, 
 	case string(bucketAdminMFAChallenges):
 		// A new challenge is additive. Updates claim it or consume an attempt;
 		// losing either transition on promotion reopens a one-time credential.
-		return len(previous) != 0
+		return existed
 	case string(bucketProviderResources):
 		var record struct {
 			CreationStatus string `json:"creation_status"`
@@ -344,6 +348,9 @@ func metadataOpRequiresConfirmation(kind metadatajournal.OpKind, path []string, 
 }
 
 func (r *recorder) finish() error {
+	if r.err != nil {
+		return r.err
+	}
 	return mixedWriteAllowed(r.replicated, r.local)
 }
 

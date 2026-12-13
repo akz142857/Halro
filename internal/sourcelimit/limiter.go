@@ -92,7 +92,8 @@ func (l *Limiter) Allow(source netip.Addr, now time.Time) (bool, time.Duration) 
 	minute := now.UTC().Truncate(time.Minute)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if !minute.Equal(l.minute) {
+	// A late timestamp must not roll the window backwards.
+	if l.counts == nil || minute.After(l.minute) {
 		// A fresh map rather than clearing the old one: clearing keeps the
 		// backing array a flood grew, which is the memory this bound exists to
 		// give back.
@@ -100,7 +101,7 @@ func (l *Limiter) Allow(source netip.Addr, now time.Time) (bool, time.Duration) 
 		l.counts = make(map[netip.Addr]int)
 		l.overflow = 0
 	}
-	wait := minute.Add(time.Minute).Sub(now)
+	wait := min(time.Minute, l.minute.Add(time.Minute).Sub(now))
 	if wait < time.Second {
 		wait = time.Second
 	}

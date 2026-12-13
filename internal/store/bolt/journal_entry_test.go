@@ -137,7 +137,7 @@ func TestAuthorityTighteningClassificationCoversPromotionFailOpenWrites(t *testi
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			got := metadataOpRequiresConfirmation(
-				metadatajournal.OpPut, []string{string(test.bucket)}, []byte(test.previous), []byte(test.value),
+				metadatajournal.OpPut, []string{string(test.bucket)}, test.previous != "", []byte(test.value),
 			)
 			if got != test.want {
 				t.Fatalf("requires confirmation=%t, want %t", got, test.want)
@@ -148,7 +148,7 @@ func TestAuthorityTighteningClassificationCoversPromotionFailOpenWrites(t *testi
 
 func TestAuthorityWithdrawingDeletesRequireConfirmation(t *testing.T) {
 	for _, bucket := range [][]byte{bucketAdminSessions, bucketAdminMFAChallenges} {
-		if !metadataOpRequiresConfirmation(metadatajournal.OpDelete, []string{string(bucket)}, []byte(`{"present":true}`), nil) {
+		if !metadataOpRequiresConfirmation(metadatajournal.OpDelete, []string{string(bucket)}, true, nil) {
 			t.Fatalf("delete from %q did not require confirmation", bucket)
 		}
 	}
@@ -637,8 +637,8 @@ func TestCallersQueuedBehindACommitShareTheNextOne(t *testing.T) {
 				return tx.Bucket(bucketRedactionPolicies).Put([]byte{byte(index)}, []byte("policy"))
 			})
 		}()
-		// Well past the delay, so each caller's timer fires on its own while
-		// the first transaction is still holding the writer.
+		// Leave more than a base window between arrivals while the first
+		// transaction is still holding the writer.
 		time.Sleep(10 * store.batches.delay)
 	}
 	close(release)
@@ -654,6 +654,13 @@ func TestCallersQueuedBehindACommitShareTheNextOne(t *testing.T) {
 	// The first transaction, then one for everything that queued behind it.
 	if got := store.batchTransactions.Load() - before; got != 2 {
 		t.Fatalf("%d callers queued behind a commit took %d transactions, want 2 (the held one and one more)", queued, got)
+	}
+	// Callers receive their outcomes before the writer updates its history.
+	store.batches.commit.Lock()
+	got := store.batches.lastSize
+	store.batches.commit.Unlock()
+	if got != 1+queued {
+		t.Fatalf("remembered %d callers, want the whole drain of %d", got, 1+queued)
 	}
 }
 
@@ -920,5 +927,299 @@ func TestTrimConcurrentWithWritesHasNoRace(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatalf("concurrent trim/write failed: %v", err)
+	}
+}
+
+// A successful callback need not have changed anything. In particular,
+// idempotent cleanup and a batch consisting entirely of duplicates must
+// not write a new meta page. Local-only writes still need a real commit.
+func TestEmptyMetadataUpdateDoesNotPublish(t *testing.T) {
+	store := openJournalledStore(t, filepath.Join(t.TempDir(), "metadata.db"))
+	before := store.MetadataWriteStats()
+	head := journalHead(t, store)
+	if err := store.DeletePreparedDeploymentPricePin(t.Context(), "absent"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.batch(func(*Tx) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if writes := store.MetadataWriteStats().PageWrites - before.PageWrites; writes != 0 {
+		t.Fatalf("empty transactions wrote %d pages", writes)
+	}
+	if err := store.update(func(tx *Tx) error {
+		return tx.Bucket(bucketMeta).Put(keyShutdownTruncatedAttempts, encodeUint64(7))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.view(func(tx *Tx) error {
+		if n, ok := decodeUint64(tx.Bucket(bucketMeta).Get(keyShutdownTruncatedAttempts)); !ok || n != 7 {
+			return errors.New("node-local write was lost")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := journalHead(t, store); got.Sequence != head.Sequence {
+		t.Fatalf("empty or local-only update changed journal sequence %d to %d", head.Sequence, got.Sequence)
+	}
+}
+
+func BenchmarkAbsentPricePinCleanup(b *testing.B) {
+	store := benchmarkStore(b)
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := store.DeletePreparedDeploymentPricePin(b.Context(), "absent"); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestBatchWindowIsBoundedAndDoesNotSlide(t *testing.T) {
+	const base = 250 * time.Microsecond
+	for _, tc := range []struct {
+		name     string
+		lastSize int
+		cost     time.Duration
+		trigger  int
+		want     time.Duration
+	}{
+		{"cold", 0, 0, 2, 4 * time.Millisecond},
+		{"fast storage", 60, 500 * time.Microsecond, 0, base},
+		{"single then burst", 1, 8 * time.Millisecond, 2, 2 * time.Millisecond},
+		{"steady small group", 8, 12 * time.Millisecond, 16, 3 * time.Millisecond},
+		{"returning wave", 32, 100 * time.Millisecond, 1, 4 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := batchState{delay: base, lastSize: tc.lastSize, lastCost: tc.cost}
+			for n := 1; n < metadataBatchSize; n++ {
+				want := time.Duration(base)
+				if n == tc.trigger {
+					want = tc.want
+				}
+				if got := q.window(n, false); got != want {
+					t.Fatalf("size %d: delay %v, want %v", n, got, want)
+				}
+			}
+		})
+	}
+	q := batchState{delay: base, lastSize: 32, lastCost: 100 * time.Millisecond}
+	if got := q.window(1, true); got != 9*time.Millisecond {
+		t.Fatalf("new claim burst delay = %v", got)
+	}
+	q.lastCost = 6 * time.Millisecond
+	if got := q.window(1, true); got != 3*time.Millisecond {
+		t.Fatalf("new claim delay on faster storage = %v", got)
+	}
+}
+
+// Force a partial last group and a failed callback in the first group.
+// Its retry must not overwrite any callback or response in the pending tail.
+func TestBatchDrainKeepsQueuedTailAcrossRetry(t *testing.T) {
+	s := openJournalledStore(t, filepath.Join(t.TempDir(), "metadata.db"))
+	s.batches.size = 3
+	bad := errors.New("intentional failure")
+	var calls []*batchCall
+	for i := range 8 {
+		calls = append(calls, &batchCall{
+			fn: func(tx *Tx) error {
+				if i == 1 {
+					return bad
+				}
+				return tx.Bucket(bucketRedactionPolicies).Put([]byte{byte(i)}, []byte("policy"))
+			},
+			done: make(chan batchOutcome, 2),
+		})
+	}
+	s.batches.pending = append([]*batchCall(nil), calls...)
+	before := s.MetadataWriteStats()
+	s.runBatch()
+	if s.batches.lastSize != s.batches.size {
+		t.Fatalf("partial tail replaced the capped drain size: got %d", s.batches.lastSize)
+	}
+	after := s.MetadataWriteStats()
+	if after.BatchTransactions-before.BatchTransactions != 3 || after.BatchRetries-before.BatchRetries != 1 {
+		t.Fatalf("unexpected batch statistics before=%+v after=%+v", before, after)
+	}
+	if err := s.view(func(tx *Tx) error {
+		for i, call := range calls {
+			if len(call.done) != 1 {
+				return fmt.Errorf("callback %d received %d outcomes", i, len(call.done))
+			}
+			got := <-call.done
+			if (i == 1 && !errors.Is(got.err, bad)) || (i != 1 && got.err != nil) {
+				return fmt.Errorf("callback %d: %v", i, got.err)
+			}
+			if present := tx.Bucket(bucketRedactionPolicies).Get([]byte{byte(i)}) != nil; present != (i != 1) {
+				return fmt.Errorf("callback %d: present=%t", i, present)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The recorder and projection must commit the same bytes even when a caller
+// reuses its encoding buffer for a second Put before the batch commits.
+func TestMetadataProjectionOwnsPutBuffer(t *testing.T) {
+	s := openJournalledStore(t, filepath.Join(t.TempDir(), "metadata.db"))
+	before := journalHead(t, s)
+	if err := s.update(func(tx *Tx) error {
+		b := tx.Bucket(bucketRedactionPolicies)
+		buf := []byte("first")
+		if err := b.Put([]byte("a"), buf); err != nil {
+			return err
+		}
+		copy(buf, "other")
+		return b.Put([]byte("b"), buf)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var ops []metadatajournal.Op
+	if _, err := metadatajournal.Replay(s.MetadataJournalPath(), testJournalKey(), func(r metadatajournal.Record) error {
+		if r.Sequence > before.Sequence {
+			ops = append(ops, r.Ops...)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 2 || string(ops[0].Value) != "first" || string(ops[1].Value) != "other" {
+		t.Fatalf("wrong journal values: %+v", ops)
+	}
+	if err := s.view(func(tx *Tx) error {
+		for _, op := range ops {
+			got := tx.Bucket(bucketRedactionPolicies).Get(op.Key)
+			if string(got) != string(op.Value) {
+				return fmt.Errorf("%q: projection=%q journal=%q", op.Key, got, op.Value)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A recorder refusal can happen after the underlying bucket changed. Even
+// if the callback ignores it, no sibling Put may make that change durable.
+func TestIgnoredRecorderErrorCannotPublish(t *testing.T) {
+	s := openJournalledStore(t, filepath.Join(t.TempDir(), "metadata.db"))
+	before := journalHead(t, s)
+	err := s.update(func(tx *Tx) error {
+		_, _ = tx.CreateBucketIfNotExists([]byte("unclassified_table"))
+		return tx.Bucket(bucketRedactionPolicies).Put([]byte("valid"), []byte("policy"))
+	})
+	if err == nil || !strings.Contains(err.Error(), "no journal class") {
+		t.Fatalf("misclassified transaction returned %v", err)
+	}
+	if got := journalHead(t, s); got.Sequence != before.Sequence {
+		t.Fatalf("refused transaction advanced sequence to %d", got.Sequence)
+	}
+	if err := s.view(func(tx *Tx) error {
+		if tx.Bucket([]byte("unclassified_table")) != nil || tx.Bucket(bucketRedactionPolicies).Get([]byte("valid")) != nil {
+			return errors.New("partial commit after a recorder error")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBatchFollowupCanFinishItsWindowEarly(t *testing.T) {
+	q := batchState{size: metadataBatchSize, lastSize: 20}
+	for n := 1; n <= metadataBatchSize; n++ {
+		if q.ready(n, true) != (n == metadataBatchSize) {
+			t.Fatalf("new claim ended collection early at %d", n)
+		}
+		if q.ready(n, false) != (n == 20 || n == metadataBatchSize) {
+			t.Fatalf("unexpected follow-up trigger at %d", n)
+		}
+	}
+	q.lastSize = 1
+	if q.ready(1, false) {
+		t.Fatal("single previous caller disabled batching")
+	}
+}
+
+func TestRecorderFailureIsolatedInBatch(t *testing.T) {
+	s := openJournalledStore(t, filepath.Join(t.TempDir(), "metadata.db"))
+	good := &batchCall{done: make(chan batchOutcome, 1), fn: func(tx *Tx) error {
+		return tx.Bucket(bucketRedactionPolicies).Put([]byte("keep"), []byte("value"))
+	}}
+	bad := &batchCall{done: make(chan batchOutcome, 1), fn: func(tx *Tx) error {
+		_, _ = tx.CreateBucketIfNotExists([]byte("unclassified_table"))
+		return nil
+	}}
+	s.commitBatch([]*batchCall{good, bad})
+	if err := (<-good.done).err; err != nil {
+		t.Fatal(err)
+	}
+	if err := (<-bad.done).err; err == nil || !strings.Contains(err.Error(), "no journal class") {
+		t.Fatalf("recorder failure not reported: %v", err)
+	}
+	if err := s.view(func(tx *Tx) error {
+		if tx.Bucket([]byte("unclassified_table")) != nil || string(tx.Bucket(bucketRedactionPolicies).Get([]byte("keep"))) != "value" {
+			return errors.New("retry did not isolate failed callback")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A failed bbolt commit can return control to a still-running process after
+// the journal frame was synced. A later writer must never cover that gap
+// with a higher applied sequence, or startup would skip the missing change.
+func TestWriterCannotSkipAnUnappliedJournalFrame(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metadata.db")
+	s := openJournalledStore(t, path)
+	ctx := t.Context()
+	write := func(id string) error {
+		_, err := s.PutProject(ctx, domain.Project{ID: id, Name: id, Enabled: true}, 0, nil)
+		return err
+	}
+	if err := write("first"); err != nil {
+		t.Fatal(err)
+	}
+	head := journalHead(t, s)
+	// Reproduce precisely the durable log and rolled-back projection, without
+	// modifying or truncating the journal.
+	if err := s.db.Update(func(tx *bbolt.Tx) error {
+		if err := tx.Bucket(bucketProjects).Delete([]byte("first")); err != nil {
+			return err
+		}
+		return tx.Bucket(bucketMeta).Put(keyAppliedJournalSequence, encodeUint64(head.Sequence-1))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := write("second"); !errors.Is(err, ErrJournalDiverged) {
+		t.Errorf("direct write across gap: %v", err)
+	}
+	if err := s.batch(func(tx *Tx) error { return tx.Bucket(bucketRedactionPolicies).Put([]byte("sibling"), []byte("value")) }); !errors.Is(err, ErrJournalDiverged) {
+		t.Errorf("batch across gap: %v", err)
+	}
+	if got := journalHead(t, s).Sequence; got != head.Sequence {
+		t.Errorf("appended past gap: %d -> %d", head.Sequence, got)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	state, err := reopened.AttachMetadataJournal(testJournalKey(), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reopened.GetProject(ctx, "first"); err != nil || state.Replayed != 1 {
+		t.Fatalf("lost first frame: replayed=%d err=%v", state.Replayed, err)
+	}
+	if _, err := reopened.GetProject(ctx, "second"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("failed write survived: %v", err)
+	}
+	if _, err := reopened.PutProject(ctx, domain.Project{ID: "next", Name: "next", Enabled: true}, 0, nil); err != nil {
+		t.Fatalf("write after recovery: %v", err)
 	}
 }

@@ -286,7 +286,7 @@ func (claim *inferenceIdempotency) settle(ctx context.Context, err error) error 
 	record := claim.record
 	restoreRefusal := record.CreationStatus == creationReserved && record.Status == inferenceRetryPending
 	if record.CreationStatus == creationReserved && !restoreRefusal {
-		if delErr := claim.service.resources.DeleteProviderResource(ctx, record.ProjectID, record.ID); delErr != nil {
+		if delErr := claim.service.resources.ReleaseInferenceReservation(ctx, record.ProjectID, record.ID, record.Revision); delErr != nil {
 			// The reservation stays, which refuses this key until it expires
 			// rather than for good. Conservative in the direction that costs a
 			// caller a retry window instead of a duplicate bill.

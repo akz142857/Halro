@@ -220,6 +220,8 @@ export const enUS = {
     readOnlyAction: "A read-only account cannot perform this action.",
     readOnlyNotice: "This account is read-only: every configuration and usage view is available, but the server refuses any write. Ask an administrator to make changes.",
     logout: "Sign out",
+    logoutFailed: "Sign-out unconfirmed",
+    logoutUnconfirmed: "You may still be signed in on this browser. Retry before leaving.",
     loggingOut: "Signing out…",
     gatewayOnline: "Console connected",
     gatewayOffline: "Browser offline",

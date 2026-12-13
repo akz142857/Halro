@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
+	"unicode/utf8"
 )
 
 // ErrRewriteRequired reports that the policy would have altered the document.
@@ -29,60 +31,51 @@ var ErrMalformedJSON = errors.New("payload is not a single valid JSON document")
 //
 // The native paths forward the caller's bytes verbatim, so "would this change"
 // is the only question they can act on — a rewrite is not an option there. Doing
-// it as one walk, rather than processing the document and diffing the result
-// against a re-marshalled baseline, drops a second full parse and both marshals
-// that the diff needed, and removes the class of false positives where the diff
-// measured Go's re-rendering (map order, number formatting) rather than the
-// policy's decision.
+// it on decoded tokens after checking the framing avoids re-marshalling and
+// false positives from changes to map order or number formatting.
 //
-// Unlike ProcessJSON this walk covers object member names and numbers as well
-// as string values. Those were the two shapes a secret could take and still pass
-// — `{"<key is the secret>": 1}` and an unquoted card number — which broke the
-// property the native paths depend on: that the inspected surface is the whole
-// accepted surface.
+// Inspect tokens in wire order. Decoding to a map would discard earlier
+// occurrences of a repeated name even though the caller forwards all of them.
 func (e *Engine) InspectJSON(policyID, scope string, raw json.RawMessage) error {
 	if scope != "inbound" && scope != "outbound" {
 		return errors.New("redaction scope is invalid")
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
+	// Token alone accepts successive top-level documents and can reach EOF
+	// inside an unfinished container. Validate framing before recording hits.
+	// encoding/json silently replaces invalid UTF-8 in strings, but the
+	// forwarded bytes would still contain the original undecodable data.
+	if !utf8.Valid(raw) || !json.Valid(raw) {
 		return ErrMalformedJSON
+	}
+	// Empty containers and boolean/null documents never reach inspectString.
+	if policyID != "" {
+		if _, ok := e.policy(policyID); !ok {
+			return ErrPolicyUnavailable
+		}
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
-	var value any
-	if err := decoder.Decode(&value); err != nil {
-		return ErrMalformedJSON
-	}
-	var extra any
-	if err := decoder.Decode(&extra); err == nil {
-		return ErrMalformedJSON
-	}
-	return e.inspectValue(policyID, scope, value)
-}
-
-func (e *Engine) inspectValue(policyID, scope string, value any) error {
-	switch typed := value.(type) {
-	case string:
-		return e.inspectString(policyID, scope, typed)
-	case json.Number:
-		return e.inspectString(policyID, scope, typed.String())
-	case []any:
-		for _, element := range typed {
-			if err := e.inspectValue(policyID, scope, element); err != nil {
-				return err
-			}
+	for {
+		token, err := decoder.Token()
+		if err == io.EOF {
+			return nil
 		}
-	case map[string]any:
-		for key, element := range typed {
-			if err := e.inspectString(policyID, scope, key); err != nil {
-				return err
-			}
-			if err := e.inspectValue(policyID, scope, element); err != nil {
-				return err
-			}
+		if err != nil {
+			return ErrMalformedJSON
+		}
+		var text string
+		switch v := token.(type) {
+		case string:
+			text = v
+		case json.Number:
+			text = v.String()
+		default:
+			continue
+		}
+		if err := e.inspectString(policyID, scope, text); err != nil {
+			return err
 		}
 	}
-	return nil
 }
 
 func (e *Engine) inspectString(policyID, scope, value string) error {

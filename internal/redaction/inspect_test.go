@@ -111,3 +111,26 @@ func TestStreamInspectorRejectsTooManyChannels(t *testing.T) {
 		t.Fatalf("expected channel limit error past %d channels, got %v", maxInspectChannels, err)
 	}
 }
+
+func TestInspectJSONChecksEveryOccurrenceAndTheWholeDocument(t *testing.T) {
+	engine := NewDefault()
+	if err := engine.InspectJSON("", "inbound", []byte{'"', 0xff, '"'}); !errors.Is(err, ErrMalformedJSON) {
+		t.Errorf("invalid UTF-8 accepted: %v", err)
+	}
+	if err := engine.InspectJSON("unknown", "outbound", []byte(`[null,{},true]`)); !errors.Is(err, ErrPolicyUnavailable) {
+		t.Errorf("missing policy accepted: %v", err)
+	}
+	for _, raw := range []string{`{"ok":1} junk`, `[1] {`, `true false`, `{"v":`} {
+		if err := engine.InspectJSON("", "inbound", []byte(raw)); !errors.Is(err, ErrMalformedJSON) {
+			t.Errorf("invalid document %q returned %v", raw, err)
+		}
+	}
+	// The original bytes are forwarded. A map would lose one occurrence.
+	raw := []byte(`{"nested":[{"note":"sk-abcdefghijklmnop","no\u0074e":"ok"}]}`)
+	if err := engine.InspectJSON("", "inbound", raw); !errors.Is(err, ErrSecretDetected) {
+		t.Errorf("inbound occurrence lost: %v", err)
+	}
+	if err := engine.InspectJSON("", "outbound", raw); !errors.Is(err, ErrRewriteRequired) {
+		t.Errorf("outbound occurrence lost: %v", err)
+	}
+}

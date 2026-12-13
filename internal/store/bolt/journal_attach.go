@@ -219,18 +219,22 @@ type journalPosition struct {
 	present bool
 }
 
+func readJournalPosition(meta *Bucket) (journalPosition, error) {
+	if meta == nil {
+		return journalPosition{}, errors.New("metadata bucket is missing")
+	}
+	epoch, hasEpoch := decodeUint64(meta.Get(keyMetadataJournalEpoch))
+	sequence, hasSequence := decodeUint64(meta.Get(keyAppliedJournalSequence))
+	return journalPosition{epoch: epoch, sequence: sequence, present: hasEpoch && hasSequence,
+		pendingEpochHead: bytes.Clone(meta.Get(keyJournalEpochPending))}, nil
+}
+
 func (s *Store) journalPosition() (journalPosition, error) {
 	var position journalPosition
 	err := s.view(func(tx *Tx) error {
-		meta := tx.Bucket(bucketMeta)
-		if meta == nil {
-			return errors.New("metadata bucket is missing")
-		}
-		epoch, hasEpoch := decodeUint64(meta.Get(keyMetadataJournalEpoch))
-		sequence, hasSequence := decodeUint64(meta.Get(keyAppliedJournalSequence))
-		position = journalPosition{epoch: epoch, sequence: sequence, present: hasEpoch && hasSequence,
-			pendingEpochHead: bytes.Clone(meta.Get(keyJournalEpochPending))}
-		return nil
+		var err error
+		position, err = readJournalPosition(tx.Bucket(bucketMeta))
+		return err
 	})
 	return position, err
 }

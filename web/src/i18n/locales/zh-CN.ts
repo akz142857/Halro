@@ -228,6 +228,8 @@ export const zhCN = {
     readOnlyAction: "只读账户无法执行此操作。",
     readOnlyNotice: "当前账户为只读权限：可以查看全部配置与用量，但所有写操作会被服务端拒绝。需要修改请联系管理员。",
     logout: "退出登录",
+    logoutFailed: "无法确认已退出登录",
+    logoutUnconfirmed: "此浏览器可能仍处于登录状态。请重试，确认退出后再离开。",
     loggingOut: "正在退出…",
     gatewayOnline: "控制台已连接",
     gatewayOffline: "浏览器已离线",

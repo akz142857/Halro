@@ -36,6 +36,21 @@ describe("admin accessibility baseline", () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
+  it("keeps IME cancellation and reverse tabbing inside the top dialog", () => {
+    const close = vi.fn();
+    render(<Modal title="编辑" onClose={close}><input aria-label="输入" /><button>保存</button></Modal>);
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveFocus();
+    fireEvent.keyDown(dialog, { key: "Tab", shiftKey: true });
+    expect(screen.getByText("保存")).toHaveFocus();
+    const input = screen.getByRole("textbox");
+    fireEvent.keyDown(input, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(input, { key: "Escape", keyCode: 229 });
+    expect(close).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(close).toHaveBeenCalledOnce();
+  });
+
   it("asks before Escape, the backdrop or Cancel discards a dirty form, and keeps the fields", () => {
     const close = vi.fn();
     render(

@@ -421,6 +421,16 @@ const MaxDeferredQueueCeiling = 10_000
 // whose request waits an hour.
 const DefaultMaxDeferredQueue = 100
 
+var ErrDeferredDuplicate = errors.New("deferred response key already exists")
+var ErrDeferredQueueFull = errors.New("the deferred response queue is full")
+
+func DeferredQueueLimit(configured int64) int64 {
+	if configured <= 0 {
+		return DefaultMaxDeferredQueue
+	}
+	return configured
+}
+
 func (p Project) Validate() error {
 	var problems []error
 	if p.ID == "" {

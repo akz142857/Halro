@@ -45,6 +45,9 @@ describe("Layout", () => {
     fireEvent.click(toggle);
     expect(screen.getByRole("button", { name: /关闭菜单/ })).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByRole("navigation", { name: "主导航" })).toHaveAttribute("id", "primary-navigation");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveFocus();
   });
 
   it("uses the console dialog rather than a native confirm for guarded navigation", () => {
@@ -93,5 +96,6 @@ describe("Layout", () => {
     expect(screen.getByRole("alertdialog", { name: "离开当前页面？" })).toHaveTextContent("Unsaved changes");
     fireEvent.click(screen.getByRole("button", { name: "留在此页" }));
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /admin\s*本地管理员/ })).toHaveFocus();
   });
 });

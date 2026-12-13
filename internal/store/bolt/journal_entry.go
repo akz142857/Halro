@@ -85,6 +85,13 @@ func (s *Store) updateAll(callbacks []func(*Tx) error) (metadatajournal.AppendRe
 	if err := recorder.finish(); err != nil {
 		return metadatajournal.AppendReceipt{}, false, err
 	}
+	// A lookup that found nothing to clean up, or a batch of only losing
+	// claims, has no changes to publish. Let the deferred rollback release
+	// the writer without rewriting bbolt's freelist and meta page. Derived
+	// and node-local writes have no journal operations but still need Commit.
+	if len(recorder.ops) == 0 && len(recorder.local) == 0 {
+		return metadatajournal.AppendReceipt{}, false, nil
+	}
 	if s.replica && len(recorder.replicated) > 0 {
 		return metadatajournal.AppendReceipt{}, false, errors.New("replica metadata projection refuses authoritative local update")
 	}
@@ -92,6 +99,19 @@ func (s *Store) updateAll(callbacks []func(*Tx) error) (metadatajournal.AppendRe
 	if len(recorder.ops) > 0 && !s.publishing && !s.replica {
 		if s.journal == nil {
 			return metadatajournal.AppendReceipt{}, false, fmt.Errorf("%w: refusing a metadata write that nothing would record", ErrJournalUnavailable)
+		}
+		// Commit can fail after a durable append without terminating the
+		// process. Under the bbolt writer and journalMu, this is the last
+		// applied prefix and no other primary writer can advance the head.
+		// Never let a later frame hide an unapplied one from startup replay.
+		meta := wrapped.Bucket(bucketMeta)
+		pos, err := readJournalPosition(meta)
+		if err != nil {
+			return metadatajournal.AppendReceipt{}, false, err
+		}
+		head := s.journal.Head()
+		if !pos.present || pos.epoch != head.Epoch || pos.sequence != head.Sequence {
+			return metadatajournal.AppendReceipt{}, false, fmt.Errorf("%w: projection %d/%d, journal %d/%d; reopen to reconcile before writing", ErrJournalDiverged, pos.epoch, pos.sequence, head.Epoch, head.Sequence)
 		}
 		var appendErr error
 		receipt, appendErr = s.journal.AppendWithReceipt(recorder.ops)
@@ -102,18 +122,16 @@ func (s *Store) updateAll(callbacks []func(*Tx) error) (metadatajournal.AppendRe
 		// frame that recorded the sequence it had just been assigned would be
 		// describing itself, and a Replica applying it would overwrite its own
 		// position with the Primary's.
-		meta := tx.Bucket(bucketMeta)
-		if meta == nil {
-			return metadatajournal.AppendReceipt{}, false, errors.New("metadata bucket is missing")
-		}
-		if err := meta.Put(keyAppliedJournalSequence, encodeUint64(receipt.Record.Sequence)); err != nil {
+		if err := meta.bucket.Put(keyAppliedJournalSequence, encodeUint64(receipt.Record.Sequence)); err != nil {
 			return metadatajournal.AppendReceipt{}, false, err
 		}
 	}
+	id := int64(tx.ID())
 	if err := tx.Commit(); err != nil {
 		return metadatajournal.AppendReceipt{}, false, err
 	}
 	committed = true
+	s.deferredQueue.advance(id, recorder.ops)
 	return receipt, recorder.requiresConfirmation, nil
 }
 
@@ -146,9 +164,9 @@ func decodeUint64(encoded []byte) (uint64, bool) {
 // db.Batch could not be kept. It calls db.Update internally, may run a callback
 // more than once, and has no point between "the callbacks have run" and "the
 // transaction commits" — which is exactly where the frame has to be written. So
-// the coalescing is rebuilt above the entry: callers queue, one of them runs
-// the whole queue in a single transaction, and the queue's writes become one
-// frame and one fsync.
+// the coalescing is rebuilt above the entry. One writer takes a bounded
+// prefix of the queue per transaction. The replicated writes in each
+// successful group share one frame and one journal sync.
 //
 // ADR 0012's three preconditions for a re-run callback are unchanged and still
 // load-bearing here: the expected outcome must not be returned as an error,
@@ -158,13 +176,17 @@ type batchState struct {
 	mu sync.Mutex
 	// commit is the commit turn: one runBatch at a time takes the queue and
 	// commits it (see runBatch).
-	commit  sync.Mutex
-	pending []*batchCall
-	timer   *time.Timer
-	// delay and size are the tunables, held per store rather than read from
-	// the constants directly so BenchmarkMetadataBatchDelay can sweep them.
-	// They were bbolt's MaxBatchDelay and MaxBatchSize until db.Batch was
-	// replaced; the numbers are the same and their meaning is unchanged.
+	commit   sync.Mutex
+	pending  []*batchCall
+	timer    *time.Timer
+	draining bool
+	// Remember the number of callers drained without going idle (capped
+	// at size) and the duration of the most recent commit.
+	lastSize int
+	lastCost time.Duration
+	// Per-store tunables let BenchmarkMetadataBatchDelay sweep the base
+	// delay. A single writer normally waits this long. Concurrent groups
+	// can wait longer (see window), or start immediately at the size cap.
 	delay time.Duration
 	size  int
 }
@@ -180,7 +202,7 @@ type batchCall struct {
 	done chan batchOutcome
 }
 
-// batch queues a callback and returns when its transaction has committed.
+// batch waits for the callback's outcome. Read-only batches need no commit.
 //
 // A failing callback is dropped and its siblings are re-run in a fresh
 // transaction, so one caller's error cannot fail another's write — the property
@@ -188,21 +210,54 @@ type batchCall struct {
 // failed attempt's operations never reach the journal, because the frame is
 // written after every surviving callback has run.
 func (s *Store) batch(fn func(*Tx) error) error {
+	return s.enqueueBatch(fn, false)
+}
+
+// A single budget decision can reject an entire wave of attempts. Group
+// their cleanup writes just like the reservations that preceded them. A
+// lone cleanup (including a lookup of an absent pin) need not wait for a
+// timer, and replicated writes retain independent confirmation boundaries.
+// Queue history is only a scheduling hint. All guards run inside the writer.
+func (s *Store) cleanupMetadata(ctx context.Context, fn func(*Tx) error) error {
+	q := &s.batches
+	q.mu.Lock()
+	busy := q.lastSize > 1 || q.draining || len(q.pending) > 0
+	q.mu.Unlock()
+	if busy && s.canBatchMetadataWrite() {
+		return s.batch(fn)
+	}
+	return s.updateContext(ctx, fn)
+}
+
+func (s *Store) enqueueBatch(fn func(*Tx) error, newClaim bool) error {
 	s.batchCalls.Add(1)
 	call := &batchCall{fn: fn, done: make(chan batchOutcome, 1)}
-	s.batches.mu.Lock()
-	s.batches.pending = append(s.batches.pending, call)
-	first := len(s.batches.pending) == 1
-	full := len(s.batches.pending) >= s.batches.size
-	if first {
-		s.batches.timer = time.AfterFunc(s.batches.delay, s.runBatch)
+	q := &s.batches
+	q.mu.Lock()
+	q.pending = append(q.pending, call)
+	if !q.draining {
+		n := len(q.pending)
+		window := q.window(n, newClaim)
+		switch {
+		case q.ready(n, newClaim):
+			// Only one writer owns the next turn, even if the timer fired
+			// just before the last slot was filled.
+			if q.timer == nil || q.timer.Stop() {
+				q.draining = true
+				q.timer = nil
+				go s.runBatch()
+			}
+		case n == 1:
+			q.timer = time.AfterFunc(window, s.runBatch)
+		case q.timer != nil && window > q.delay:
+			// At most one extension per group. An already-running timer
+			// owns the turn and cannot be reset.
+			if q.timer.Stop() {
+				q.timer.Reset(window)
+			}
+		}
 	}
-	if full && s.batches.timer != nil && s.batches.timer.Stop() {
-		s.batches.mu.Unlock()
-		go s.runBatch()
-		return s.finishBatchOutcome(<-call.done)
-	}
-	s.batches.mu.Unlock()
+	q.mu.Unlock()
 	return s.finishBatchOutcome(<-call.done)
 }
 
@@ -231,23 +286,71 @@ func (s *Store) finishBatchOutcome(out batchOutcome) error {
 // everything that arrived while the previous transaction committed goes into
 // the next one.
 func (s *Store) runBatch() {
-	s.batches.commit.Lock()
-	defer s.batches.commit.Unlock()
-	for {
-		s.batches.mu.Lock()
-		queued := s.batches.pending
-		if len(queued) > s.batches.size {
-			s.batches.pending = append([]*batchCall(nil), queued[s.batches.size:]...)
-			queued = queued[:s.batches.size]
-		} else {
-			s.batches.pending, s.batches.timer = nil, nil
+	q := &s.batches
+	q.commit.Lock()
+	defer q.commit.Unlock()
+	q.mu.Lock()
+	q.timer = nil
+	q.draining = true
+	drained := 0
+	for len(q.pending) != 0 {
+		n := min(len(q.pending), q.size)
+		// Transfer ownership of this prefix. The full slice expression
+		// prevents a retry from appending into the still-queued tail.
+		queued := q.pending[:n:n]
+		q.pending = q.pending[n:]
+		if len(q.pending) == 0 {
+			q.pending = nil
 		}
-		s.batches.mu.Unlock()
-		if len(queued) == 0 {
-			return
-		}
+		q.mu.Unlock()
+		start := time.Now()
 		s.commitBatch(queued)
+		clear(queued)
+		elapsed := time.Since(start)
+		q.mu.Lock()
+		// A short tail can be part of a large wave. Remembering only
+		// that tail can split the next wave at the base delay.
+		drained = min(q.size, drained+n)
+		q.lastSize, q.lastCost = drained, elapsed
 	}
+	q.draining = false
+	q.mu.Unlock()
+}
+
+const largeGroup = 16
+
+// A follow-up phase often reunites callers from the previous drain.
+// Start as soon as that many arrive, without shrinking the actual batch
+// limit. New claims may be a larger wave on independent HTTP connections.
+func (q *batchState) ready(n int, newClaim bool) bool {
+	return n >= q.size || (!newClaim && n >= largeGroup && n == q.lastSize)
+}
+
+// window returns the initial delay or a single opportunity to extend it.
+// A large group is likely to return after a ledger sync. A cold queue needs
+// a second arrival as evidence, and a steady small group must actually grow.
+// Initial inference claims arrive across HTTP connections, while later
+// stages wake together from a ledger commit. Splitting the first group can
+// duplicate every subsequent sync. Bound the wait by measured commit cost
+// and a hard cap per stage (docs/review/261213/storage-performance.md).
+func (q *batchState) window(n int, newClaim bool) time.Duration {
+	trigger := largeGroup
+	if q.lastSize >= largeGroup {
+		trigger = 1
+	} else if q.lastSize <= 1 {
+		trigger = 2
+	}
+	if n != trigger {
+		return q.delay
+	}
+	ceiling, allowance := 4*time.Millisecond, q.lastCost/4
+	if newClaim {
+		ceiling, allowance = 9*time.Millisecond, q.lastCost/2
+	}
+	if q.lastSize == 0 {
+		return max(q.delay, ceiling)
+	}
+	return max(q.delay, min(ceiling, allowance))
 }
 
 // commitBatch runs the queue, and on a callback error drops that caller and
@@ -263,7 +366,13 @@ func (s *Store) commitBatch(queued []*batchCall) {
 		for index, call := range queued {
 			index, call := index, call
 			callbacks[index] = func(tx *Tx) error {
-				if err := call.fn(tx); err != nil {
+				err := call.fn(tx)
+				if err == nil {
+					// Attribute a swallowed recorder failure to this callback
+					// so unrelated callers still retry on a clean transaction.
+					err = tx.recorder.err
+				}
+				if err != nil {
 					failedIndex = index
 					return err
 				}

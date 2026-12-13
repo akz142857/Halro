@@ -1,3 +1,4 @@
+import { navigate } from "../navigation";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -58,6 +59,17 @@ describe("ProvidersPage profile and credential bindings", () => {
       type: "volcengine", access_surface: "volcengine-ark-api", scheme: "bearer.static",
       base_url: "https://ark.cn-beijing.volces.com/api/v3",
     });
+  });
+
+  it("follows same-page links and leaves browser and IME keys alone", async () => {
+    window.history.replaceState({}, "", "/admin/providers?view=credentials");
+    renderPage();
+    const credentials = await screen.findByRole("tab", { name: /凭据库/ });
+    fireEvent.keyDown(credentials, { key: "ArrowLeft", altKey: true });
+    fireEvent.keyDown(credentials, { key: "ArrowLeft", isComposing: true });
+    expect(credentials).toHaveAttribute("aria-selected", "true");
+    act(() => navigate("/admin/providers"));
+    expect(screen.getByRole("tab", { name: "服务商 0" })).toHaveAttribute("aria-selected", "true");
   });
 
   it("uses the tabs as the only repeated resource headings", async () => {

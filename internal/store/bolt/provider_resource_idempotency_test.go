@@ -318,3 +318,214 @@ func TestUnbatchedKeyConflictWritesNothing(t *testing.T) {
 		t.Fatalf("a lost race wrote %d pages", writes)
 	}
 }
+
+func TestProviderResourceUpdatesPreserveIndexOwnership(t *testing.T) {
+	store, instance, deployment, project := tombstoneChain(t)
+	ctx := t.Context()
+	create := func(id string) domain.ProviderResource {
+		record := keyedResource(project.ID, instance.ID, deployment.ID, instance.ProfileID, id, sha256.Sum256([]byte(id)), time.Now().UTC())
+		created, err := store.PutProviderResource(ctx, record, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return created
+	}
+	first, second := create("idm_first"), create("idm_second")
+	for _, hash := range [][32]byte{second.IdempotencyKeyHash, {}, sha256.Sum256([]byte("unused"))} {
+		changed := first
+		changed.IdempotencyKeyHash = hash
+		if _, err := store.PutProviderResource(ctx, changed, first.Revision); !errors.Is(err, ErrIdempotencyConflict) {
+			t.Fatalf("changing an existing key returned %v", err)
+		}
+	}
+	first.CreationStatus = "in_flight"
+	before := journalHead(t, store)
+	updated, err := store.PutProviderResource(ctx, first, first.Revision)
+	if err != nil || updated.Revision != first.Revision+1 {
+		t.Fatalf("update: revision=%d err=%v", updated.Revision, err)
+	}
+	for _, record := range []domain.ProviderResource{updated, second} {
+		got, found, err := store.ProviderResourceByIdempotency(ctx, project.ID, record.Kind, record.IdempotencyKeyHash)
+		if err != nil || !found || got.ID != record.ID || got.Revision != record.Revision {
+			t.Fatalf("lost owner %s: found=%v id=%s revision=%d err=%v", record.ID, found, got.ID, got.Revision, err)
+		}
+	}
+	ops := 0
+	if _, err := metadatajournal.Replay(store.MetadataJournalPath(), testJournalKey(), func(record metadatajournal.Record) error {
+		if record.Sequence > before.Sequence {
+			ops += len(record.Ops)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ops != 1 {
+		t.Fatalf("status update recorded %d operations, want just the resource", ops)
+	}
+
+	// A matching version and unchanged tuple are not enough if a damaged
+	// index points elsewhere. Refuse the update without taking the key back.
+	key := providerResourceIdemKey(project.ID, updated.Kind, updated.IdempotencyKeyHash)
+	if err := store.update(func(tx *Tx) error {
+		return tx.Bucket(bucketProviderResourceIdem).Put(key, []byte(second.ID))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PutProviderResource(ctx, updated, updated.Revision); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("updating a record without its index returned %v", err)
+	}
+	got, err := store.ProviderResource(ctx, project.ID, updated.ID)
+	if err != nil || got.Revision != updated.Revision {
+		t.Fatalf("rejected write changed record: revision=%d err=%v", got.Revision, err)
+	}
+}
+
+func TestReleaseInferenceReservationOnlyDeletesOwnedRevision(t *testing.T) {
+	s, p, d, project := tombstoneChain(t)
+	ctx := t.Context()
+	r := keyedResource(project.ID, p.ID, d.ID, p.ProfileID, "claim", [32]byte{42}, time.Now().UTC())
+	put := func() {
+		t.Helper()
+		var err error
+		r, err = s.PutProviderResource(ctx, r, r.Revision)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	put()
+	if err := s.ReleaseInferenceReservation(ctx, project.ID, r.ID, r.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := s.ProviderResourceByIdempotency(ctx, project.ID, r.Kind, r.IdempotencyKeyHash); found || err != nil {
+		t.Fatalf("key retained after release: found=%v err=%v", found, err)
+	}
+	r.Revision = 0
+	put()
+	old := r.Revision
+	put()
+	reject := func(rev uint64) {
+		t.Helper()
+		if err := s.ReleaseInferenceReservation(ctx, project.ID, r.ID, rev); !errors.Is(err, ErrRevisionConflict) {
+			t.Fatalf("release revision %d: %v", rev, err)
+		}
+		if got, found, err := s.ProviderResourceByIdempotency(ctx, project.ID, r.Kind, r.IdempotencyKeyHash); !found || err != nil || got.Revision != r.Revision {
+			t.Fatalf("lost claim: found=%v revision=%d err=%v", found, got.Revision, err)
+		}
+	}
+	reject(0)
+	reject(old)
+	r.CreationStatus = "in_flight"
+	put()
+	reject(r.Revision)
+}
+
+// A retry can already own a key, or the attempt can already have committed
+// its price. Both guards must survive coalescing with legitimate deletes.
+func TestRefusalCleanupSharesCommitWithoutErasingSuccessors(t *testing.T) {
+	s, p, d, project := tombstoneChain(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	if _, err := s.CreateDeploymentPriceVersion(ctx, newStoredPrice("price_refusal", d.ID, now.Add(-time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"unused", "committed"} {
+		_, _, pin, err := s.PrepareDeploymentPricePin(ctx, d.ID, id, now, time.Now(), 2*time.Second, 30*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id == "committed" {
+			if _, err := s.CommitDeploymentPricePin(ctx, id, pin.SnapshotSHA256, 42, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, id := range []string{"abandoned", "reclaimed"} {
+		r := keyedResource(project.ID, p.ID, d.ID, p.ProfileID, id, sha256.Sum256([]byte(id)), now)
+		stored, err := s.PutProviderResource(ctx, r, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id == "reclaimed" {
+			if _, err := s.PutProviderResource(ctx, stored, stored.Revision); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	calls := []struct {
+		fn   func() error
+		want error
+	}{
+		{func() error { return s.DeletePreparedDeploymentPricePin(ctx, "unused") }, nil},
+		{func() error { return s.DeletePreparedDeploymentPricePin(ctx, "committed") }, domain.ErrPriceVersionUnavailable},
+		{func() error { return s.ReleaseInferenceReservation(ctx, project.ID, "abandoned", 1) }, nil},
+		{func() error { return s.ReleaseInferenceReservation(ctx, project.ID, "reclaimed", 1) }, ErrRevisionConflict},
+		{func() error { return s.ReleaseInferenceReservation(ctx, project.ID, "gone", 1) }, ErrNotFound},
+	}
+	s.batches.mu.Lock()
+	s.batches.lastSize, s.batches.size, s.batches.delay = len(calls), len(calls), time.Second
+	s.batches.mu.Unlock()
+	before, head := s.MetadataWriteStats(), journalHead(t, s)
+	done := make(chan struct{}, len(calls))
+	for i, c := range calls {
+		go func() {
+			if err := c.fn(); !errors.Is(err, c.want) {
+				t.Errorf("call %d: got %v want %v", i, err, c.want)
+			}
+			done <- struct{}{}
+		}()
+	}
+	for range calls {
+		<-done
+	}
+	after := s.MetadataWriteStats()
+	if after.BatchCalls-before.BatchCalls != uint64(len(calls)) || after.BatchTransactions-before.BatchTransactions != 1 || after.BatchRetries != before.BatchRetries || journalHead(t, s).Sequence != head.Sequence+1 {
+		t.Fatalf("cleanup split or retried: calls=%d transactions=%d retries=%d frames=%d", after.BatchCalls-before.BatchCalls, after.BatchTransactions-before.BatchTransactions, after.BatchRetries-before.BatchRetries, journalHead(t, s).Sequence-head.Sequence)
+	}
+	if err := s.view(func(tx *Tx) error {
+		pins := tx.Bucket(bucketDeploymentPricePins)
+		if pins.Get([]byte("unused")) != nil || pins.Get([]byte("committed")) == nil {
+			return errors.New("wrong pin removed")
+		}
+		for _, id := range []string{"abandoned", "reclaimed"} {
+			index := providerResourceIdemKey(project.ID, domain.ResourceInferenceCall, sha256.Sum256([]byte(id)))
+			live := id == "reclaimed"
+			if (tx.Bucket(bucketProviderResources).Get([]byte(id)) != nil) != live || (string(tx.Bucket(bucketProviderResourceIdem).Get(index)) == id) != live {
+				return errors.New("wrong claim or index removed")
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The local coalescing hint must not change the HA write path. A cleanup
+// has no confirmation requirement and cannot inherit another call's wait.
+func TestReplicatedRefusalCleanupRemainsIndependent(t *testing.T) {
+	s, p, d, project := tombstoneChain(t)
+	ctx := t.Context()
+	r, err := s.PutProviderResource(ctx, keyedResource(project.ID, p.ID, d.ID, p.ProfileID, "idle", [32]byte{7}, time.Now().UTC()), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frames, waits int
+	if err := s.SetMetadataJournalAfterDurable(func(metadatajournal.DurableBatch) (uint64, error) {
+		frames++
+		return uint64(frames), nil
+	}, func(context.Context, uint64) error { waits++; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	s.batches.mu.Lock()
+	s.batches.lastSize = largeGroup
+	s.batches.mu.Unlock()
+	before := s.MetadataWriteStats()
+	if err := s.ReleaseInferenceReservation(ctx, project.ID, r.ID, r.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeletePreparedDeploymentPricePin(ctx, "absent"); err != nil {
+		t.Fatal(err)
+	}
+	if calls := s.MetadataWriteStats().BatchCalls - before.BatchCalls; calls != 0 || frames != 1 || waits != 0 {
+		t.Fatalf("batched=%d frames=%d waits=%d", calls, frames, waits)
+	}
+}

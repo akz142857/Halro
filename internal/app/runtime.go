@@ -125,8 +125,7 @@ type Runtime struct {
 	adminLogin       adminRateState
 	adminSetupRateMu sync.Mutex
 	adminSetupRate   adminRateState
-	adminStepUpMu    sync.Mutex
-	adminStepUp      map[string]adminLoginWindow
+	adminStepUp      credentialBudget
 	// Kept in memory on purpose rather than on the session record: an elevation
 	// that survived a restart would be one the operator never granted to the
 	// process now holding it, and the durable session schema stays untouched.
@@ -961,7 +960,6 @@ func OpenWithOptions(ctx context.Context, cfg config.Config, logger *slog.Logger
 		adminSessions:       adminSessions,
 		adminLogin:          adminRateState{windows: make(map[string]adminLoginWindow)},
 		adminSetupRate:      adminRateState{windows: make(map[string]adminLoginWindow)},
-		adminStepUp:         make(map[string]adminLoginWindow),
 		adminElevation:      adminElevationState{grants: make(map[[32]byte]adminElevationGrant)},
 		setupToken:          setupToken,
 		setupTokenNeeded:    setupTokenNeeded,

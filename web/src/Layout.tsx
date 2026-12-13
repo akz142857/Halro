@@ -1,5 +1,5 @@
-import { useQueryClient } from "@tanstack/react-query";
-import { api, clearSensitiveClientState } from "./api";
+import { isComposing } from "./keyboard";
+import { api } from "./api";
 import { Modal } from "./components";
 import { confirmNavigation, Link, navigate, navigationConfirmationEvent, setNavigationBlocked, usePathname, type NavigationConfirmation } from "./navigation";
 import { useIsReadOnly } from "./session";
@@ -46,10 +46,10 @@ export function Layout({
   const path = usePathname();
   const timeZone = useAccountingTimeZone();
   const readOnly = useIsReadOnly();
-  const queryClient = useQueryClient();
   const accountRef = useRef<HTMLElement>(null);
   const accountTriggerRef = useRef<HTMLButtonElement>(null);
   const [accountOpen, setAccountOpen] = useState(false);
+  const [logoutFailed, setLogoutFailed] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [online, setOnline] = useState(() => (typeof navigator === "undefined" ? true : navigator.onLine));
   useEffect(() => {
@@ -62,6 +62,7 @@ export function Layout({
       window.removeEventListener("offline", onOffline);
     };
   }, []);
+  const menuTrigger = useRef<HTMLButtonElement>(null);
   const [mobileNavigationOpen, setMobileNavigationOpen] = useState(false);
   const connectionLabel = !online ? "navigation.gatewayOffline"
     : connection === "connected" ? "navigation.gatewayOnline"
@@ -75,14 +76,19 @@ export function Layout({
   }, []);
   useEffect(() => { setMobileNavigationOpen(false); setAccountOpen(false); }, [path]);
   useEffect(() => {
-    if (!accountOpen) return;
+    if (!accountOpen && !mobileNavigationOpen) return;
     const dismissOutside = (event: Event) => {
       if (event.target instanceof Node && !accountRef.current?.contains(event.target)) setAccountOpen(false);
     };
     const dismissEscape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      setAccountOpen(false);
-      accountTriggerRef.current?.focus();
+      if (event.key !== "Escape" || event.defaultPrevented || isComposing(event) || document.querySelector(".modal-backdrop")) return;
+      if (accountOpen) {
+        setAccountOpen(false);
+        accountTriggerRef.current?.focus();
+      } else {
+        setMobileNavigationOpen(false);
+        menuTrigger.current?.focus();
+      }
     };
     document.addEventListener("pointerdown", dismissOutside);
     document.addEventListener("focusin", dismissOutside);
@@ -92,21 +98,25 @@ export function Layout({
       document.removeEventListener("focusin", dismissOutside);
       document.removeEventListener("keydown", dismissEscape);
     };
-  }, [accountOpen]);
+  }, [accountOpen, mobileNavigationOpen]);
   const completeLogout = async () => {
     if (loggingOut) return;
     setLoggingOut(true);
     try {
       await api.logout();
-    } finally {
-      clearSensitiveClientState();
-      resetAppearance();
-      queryClient.clear();
-      setNavigationBlocked(false);
-      navigate("/admin/login");
+    } catch {
+      setLoggingOut(false);
+      setLogoutFailed(true);
+      return;
     }
+    resetAppearance();
+    setNavigationBlocked(false);
+    navigate("/admin/login", { replace: true });
   };
   const logout = () => {
+    // Dialogs must return focus to a control that survives closing the panel.
+    accountTriggerRef.current?.focus();
+    setAccountOpen(false);
     if (!confirmNavigation(() => { void completeLogout(); })) return;
     void completeLogout();
   };
@@ -121,7 +131,7 @@ export function Layout({
               <strong>HALRO</strong>
             </span>
           </Link>
-          <button type="button" className="mobile-navigation-toggle" aria-controls="primary-navigation" aria-expanded={mobileNavigationOpen} onClick={() => { setMobileNavigationOpen((open) => !open); setAccountOpen(false); }}>
+          <button type="button" className="mobile-navigation-toggle" ref={menuTrigger} aria-controls="primary-navigation" aria-expanded={mobileNavigationOpen} onClick={() => { setMobileNavigationOpen((open) => !open); setAccountOpen(false); }}>
             <span>{mobileNavigationOpen ? t("navigation.closeMenu") : t("navigation.openMenu")}</span>
             <span aria-hidden="true">{mobileNavigationOpen ? "×" : "☰"}</span>
           </button>
@@ -129,7 +139,7 @@ export function Layout({
         <nav id="primary-navigation" aria-label={t("navigation.label")}>
           {navigation.filter(([href]) => !restricted || href === "/admin/settings").map(([href, key, icon]) => {
             const active = href === "/admin"
-              ? path === href
+              ? path === href || path === "/admin/"
               : path === href || path.startsWith(`${href}/`);
             return (
               <Fragment key={href}>
@@ -173,6 +183,17 @@ export function Layout({
         {readOnly ? <div className="notice info" role="status">{t("navigation.readOnlyNotice")}</div> : null}
         {children}
       </main>
+      {logoutFailed && (
+        <Modal title={t("navigation.logoutFailed")} onClose={() => setLogoutFailed(false)} closeDisabled={loggingOut} dangerous describedBy="logout-failed-description">
+          <div className="confirmation-dialog">
+            <p id="logout-failed-description">{t("navigation.logoutUnconfirmed")}</p>
+            <div className="form-actions">
+              <button type="button" className="button ghost" disabled={loggingOut} onClick={() => setLogoutFailed(false)}>{t("common.cancel")}</button>
+              <button type="button" className="button primary" data-modal-initial disabled={loggingOut} onClick={() => void completeLogout()}>{loggingOut ? t("navigation.loggingOut") : t("common.retry")}</button>
+            </div>
+          </div>
+        </Modal>
+      )}
       {navigationConfirmation ? (
         <Modal title={t("navigation.leavePageTitle")} onClose={() => setNavigationConfirmation(null)} dangerous describedBy="navigation-leave-description">
           <div className="confirmation-dialog">
@@ -182,7 +203,6 @@ export function Layout({
               <button type="button" className="button danger" onClick={() => {
                 const action = navigationConfirmation.onConfirm;
                 setNavigationConfirmation(null);
-                setNavigationBlocked(false);
                 action();
               }}>{t("navigation.leavePage")}</button>
             </div>

@@ -127,30 +127,15 @@ func (r *Runtime) verifyStepUpAndElevate(
 // endpoints: a bound on how fast it can be attempted, and a record that it was.
 // It is the only entry point; the primitive underneath is unbounded and silent.
 func (r *Runtime) verifyAdminStepUp(writer http.ResponseWriter, request *http.Request, username, password, totpCode string) bool {
-	// The injectable clock, for the reason the login limiter already documents:
-	// the window is a wall-clock minute, so a test that spends its budget
-	// without pinning this depends on whether the attempts happen to straddle a
-	// minute boundary — which is how it failed roughly once per full-package run
-	// while passing every time on its own.
-	now := r.clockNow()
-	if locked, firstReject := r.stepUpExhausted(username, now); locked {
-		// Audited once per window rather than once per attempt, or the audit
-		// append becomes the amplifier the limit was added to remove.
-		if firstReject {
-			r.auditStepUp(username, "throttled", "rate_limited")
-		}
-		writer.Header().Set("Retry-After", "60")
-		writeJSON(writer, http.StatusTooManyRequests, map[string]string{
-			"error": "too many failed re-authentication attempts",
-			"code":  "reauth_rate_limited",
-		})
+	release := r.reserveCredentialCheck(writer, username, "too many failed re-authentication attempts")
+	if release == nil {
 		return false
 	}
 	if !r.verifyReauthenticationMaterial(writer, request, username, password, totpCode) {
-		r.recordStepUpFailure(username, now)
 		r.auditStepUp(username, "failure", "reauthentication_failed")
 		return false
 	}
+	release()
 	return true
 }
 
@@ -174,74 +159,65 @@ func (r *Runtime) verifyAdminStepUp(writer http.ResponseWriter, request *http.Re
 func (r *Runtime) guardAdminCredentialCheck(
 	writer http.ResponseWriter, username, action string, verify func() bool,
 ) (ok bool, answered bool) {
-	now := r.clockNow()
-	if locked, firstReject := r.stepUpExhausted(username, now); locked {
-		if firstReject {
-			r.auditStepUp(username, "throttled", "rate_limited")
-		}
-		writer.Header().Set("Retry-After", "60")
-		writeJSON(writer, http.StatusTooManyRequests, map[string]string{
-			"error": "too many failed credential attempts",
-			"code":  "reauth_rate_limited",
-		})
+	release := r.reserveCredentialCheck(writer, username, "too many failed credential attempts")
+	if release == nil {
 		return false, true
 	}
 	if !verify() {
-		r.recordStepUpFailure(username, now)
 		r.auditStepUp(username, "failure", action)
 		return false, false
 	}
+	release()
 	return true, false
 }
 
-// stepUpExhausted reports whether this account has already spent its failure
-// budget for the current minute, and whether this is the first request refused
-// on that basis within the window.
-func (r *Runtime) stepUpExhausted(username string, now time.Time) (bool, bool) {
-	minute := now.UTC().Truncate(time.Minute)
-	r.adminStepUpMu.Lock()
-	defer r.adminStepUpMu.Unlock()
-	window := r.adminStepUp[username]
-	if window.minute != minute || window.attempts < adminStepUpFailuresPerMinute {
-		return false, false
+func (r *Runtime) reserveCredentialCheck(writer http.ResponseWriter, username, message string) func() {
+	release, firstReject := r.adminStepUp.reserve(username, r.clockNow())
+	if release != nil {
+		return release
 	}
-	firstReject := !window.rejectAudited
-	window.rejectAudited = true
-	r.adminStepUp[username] = window
-	return true, firstReject
+	if firstReject {
+		r.auditStepUp(username, "throttled", "rate_limited")
+	}
+	writer.Header().Set("Retry-After", "60")
+	writeJSON(writer, http.StatusTooManyRequests, map[string]string{
+		"error": message,
+		"code":  "reauth_rate_limited",
+	})
+	return nil
 }
 
-func (r *Runtime) recordStepUpFailure(username string, now time.Time) {
-	minute := now.UTC().Truncate(time.Minute)
-	r.adminStepUpMu.Lock()
-	defer r.adminStepUpMu.Unlock()
-	window := r.adminStepUp[username]
-	if window.minute != minute {
-		window = adminLoginWindow{minute: minute}
-	}
-	window.attempts++
-	r.adminStepUp[username] = window
-	// Bounded like the login map: an instance can hold many account names over
-	// time, and a map that only ever grows is its own denial of service.
-	if len(r.adminStepUp) > 4096 {
-		for key, value := range r.adminStepUp {
-			if value.minute.Before(minute) {
-				delete(r.adminStepUp, key)
-			}
-		}
-	}
+// A verifier owns one slot until it succeeds. Failed checks keep their slot
+// for the minute they started in. No lock spans a password hash or store I/O.
+// Each new minute owns fresh counters, so even a late success can only
+// refund its original window. Account names come from authenticated state.
+type credentialBudget struct {
+	mu       sync.Mutex
+	minute   time.Time
+	accounts map[string]*adminLoginWindow
 }
 
-// recordAdminCredentialFailure accounts for a factor whose validity is only
-// known after an atomic store operation. Recovery codes used to disable MFA
-// are checked and consumed in the same transaction as the disable; separating
-// those operations would let a concurrent request reuse the code. The caller
-// still passes through guardAdminCredentialCheck before reaching the store, so
-// this completes the same shared failure protocol without weakening the
-// recovery-code transaction.
-func (r *Runtime) recordAdminCredentialFailure(username, action string) {
-	r.recordStepUpFailure(username, r.clockNow())
-	r.auditStepUp(username, "failure", action)
+func (b *credentialBudget) reserve(username string, now time.Time) (release func(), firstReject bool) {
+	minute := now.UTC().Truncate(time.Minute)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.accounts == nil || minute.After(b.minute) {
+		b.minute = minute
+		b.accounts = make(map[string]*adminLoginWindow)
+	}
+	window := b.accounts[username]
+	if window == nil {
+		window = &adminLoginWindow{}
+		b.accounts[username] = window
+	}
+	if allowed, report := window.tryCharge(adminStepUpFailuresPerMinute); !allowed {
+		return nil, report
+	}
+	return sync.OnceFunc(func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		window.attempts--
+	}), false
 }
 
 // auditStepUp records a refused re-authentication. A failure here is a signal

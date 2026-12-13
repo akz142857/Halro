@@ -797,3 +797,22 @@ func TestStreamAndEmbeddingsRateLimitAndIdempotencyParity(t *testing.T) {
 		}
 	})
 }
+
+// Expiry permits reclaim of the same ID. A delayed pre-dispatch cleanup
+// must not erase the replacement's protection.
+func TestLateInferenceCleanupKeepsNewOwner(t *testing.T) {
+	f := newDeferredFixture(t)
+	old := domain.ProviderResource{ID: "same", ProjectID: "p", Kind: domain.ResourceInferenceCall, CreationStatus: creationReserved, Revision: 1}
+	current := old
+	current.CreationStatus = creationInFlight
+	current.Revision++
+	f.store.resources[old.ID] = current
+	claim := inferenceIdempotency{service: f.service, record: old, held: true}
+	if err := claim.settle(t.Context(), errors.New("local refusal")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := f.store.ProviderResource(t.Context(), old.ProjectID, old.ID)
+	if err != nil || got.Revision != current.Revision || got.CreationStatus != creationInFlight {
+		t.Fatalf("lost replacement reservation: revision=%d status=%q err=%v", got.Revision, got.CreationStatus, err)
+	}
+}

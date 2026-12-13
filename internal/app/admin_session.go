@@ -27,7 +27,6 @@ type adminRateState struct {
 }
 
 type adminLoginWindow struct {
-	minute        time.Time
 	attempts      int
 	rejectAudited bool
 }
@@ -235,21 +234,22 @@ func (r *Runtime) loginReplicaAdmin(writer http.ResponseWriter, request *http.Re
 		return
 	}
 	if len(active) > 0 {
-		now := r.clockNow()
-		if locked, _ := r.stepUpExhausted(user.Username, now); locked {
+		release, _ := r.adminStepUp.reserve(user.Username, r.clockNow())
+		if release == nil {
 			r.logReplicaAdminAuthenticationFailure(user.Username, "mfa_rate_limited")
 			writer.Header().Set("Retry-After", "60")
 			writeJSON(writer, http.StatusTooManyRequests, map[string]string{"error": "too many failed authentication attempts"})
 			return
 		}
 		if _, reason, ok := r.verifyReplicaTOTP(active, input.TOTPCode, time.Now()); !ok {
-			if reason != "mfa_watermark_unavailable" {
-				r.recordStepUpFailure(user.Username, now)
+			if reason == "mfa_watermark_unavailable" {
+				release()
 			}
 			r.logReplicaAdminAuthenticationFailure(user.Username, reason)
 			writeJSON(writer, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
 			return
 		}
+		release()
 	}
 	created, err := r.adminSessions.Create(request.Context(), user, time.Now())
 	if err != nil {
@@ -640,37 +640,32 @@ func allowAdminRate(mu *sync.Mutex, state *adminRateState, remoteAddress string,
 	minute := now.UTC().Truncate(time.Minute)
 	mu.Lock()
 	defer mu.Unlock()
-	if !minute.Equal(state.minute) {
+	// Requests can acquire the lock in a different order from clock sampling.
+	if state.windows == nil || minute.After(state.minute) {
 		// A fresh map, not a clear: clearing keeps the backing array a flood
 		// grew, which is the memory this bound exists to give back.
 		state.minute = minute
 		state.windows = make(map[string]adminLoginWindow)
-		state.overflow = adminLoginWindow{minute: minute}
+		state.overflow = adminLoginWindow{}
 	}
 	window, tracked := state.windows[host]
 	if !tracked && len(state.windows) >= maxTrackedAdminSources {
-		window = state.overflow
-		if window.attempts >= limit {
-			firstReject := !window.rejectAudited
-			window.rejectAudited = true
-			state.overflow = window
-			return false, firstReject
-		}
-		window.attempts++
-		state.overflow = window
-		return true, false
+		return state.overflow.tryCharge(limit)
 	}
-	if window.minute != minute {
-		window = adminLoginWindow{minute: minute}
-	}
+	allowed, firstReject := window.tryCharge(limit)
+	state.windows[host] = window
+	return allowed, firstReject
+}
+
+// Call under the owning budget's lock. Only the first refusal in this
+// window should append an audit event.
+func (window *adminLoginWindow) tryCharge(limit int) (allowed, firstReject bool) {
 	if window.attempts >= limit {
-		firstReject := !window.rejectAudited
+		firstReject = !window.rejectAudited
 		window.rejectAudited = true
-		state.windows[host] = window
 		return false, firstReject
 	}
 	window.attempts++
-	state.windows[host] = window
 	return true, false
 }
 

@@ -497,7 +497,7 @@ func TestMetadataOpRequiresConfirmationCoversProviderDeploymentRouteLifecycle(t 
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := metadataOpRequiresConfirmation(tc.kind, tc.path, nil, tc.value); got != tc.want {
+			if got := metadataOpRequiresConfirmation(tc.kind, tc.path, false, tc.value); got != tc.want {
 				t.Fatalf("metadataOpRequiresConfirmation(%s) = %t, want %t", tc.name, got, tc.want)
 			}
 		})

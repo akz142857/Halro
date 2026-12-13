@@ -33,9 +33,10 @@ const (
 	DefaultMaxTrackedProjects = 4_096
 )
 
-type window struct {
-	minute int64
-	count  int
+// Overflow is a distinct identity, even for a principal named "overflow".
+type bucketID struct {
+	class, id string
+	overflow  bool
 }
 
 // Limiter owns one Key bucket set and one Project bucket set. Both checks and
@@ -48,8 +49,9 @@ type Limiter struct {
 	maxTrackedProjects int
 
 	mu       sync.Mutex
-	keys     map[string]window
-	projects map[string]window
+	minute   time.Time
+	keys     map[bucketID]int
+	projects map[bucketID]int
 
 	rejected  atomic.Uint64
 	overflows atomic.Uint64
@@ -81,36 +83,32 @@ func (l *Limiter) Allow(
 	class, keyID, projectID string,
 	keyLimit, projectLimit int,
 ) (bool, time.Duration) {
-	minute := now.UTC().Unix() / 60
-	// Whole seconds, always at least one: Retry-After is a seconds header, and
-	// a hint of zero invites the caller to retry into the same refusal.
-	wait := time.Duration(60-now.UTC().Unix()%60) * time.Second
-	keyName, projectName := class+"\x00"+keyID, class+"\x00"+projectID
-	overflow := class + "\x00overflow"
+	minute := now.UTC().Truncate(time.Minute)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.keys == nil {
+	// Callers sample time before acquiring the lock. A delayed request
+	// belongs to the current window and must never restore a spent budget.
+	// All entries share this minute, so saturation needs no expiry scan.
+	if l.keys == nil || minute.After(l.minute) {
+		l.minute = minute
+		l.keys = make(map[bucketID]int)
+		l.projects = make(map[bucketID]int)
 		if l.maxTrackedKeys < 1 {
 			l.maxTrackedKeys = DefaultMaxTrackedKeys
 		}
 		if l.maxTrackedProjects < 1 {
 			l.maxTrackedProjects = DefaultMaxTrackedProjects
 		}
-		l.keys = make(map[string]window)
-		l.projects = make(map[string]window)
 	}
-	keyName = l.bucket(l.keys, keyName, overflow, minute, l.maxTrackedKeys)
-	projectName = l.bucket(l.projects, projectName, overflow, minute, l.maxTrackedProjects)
-	keyWindow := current(l.keys[keyName], minute)
-	projectWindow := current(l.projects[projectName], minute)
-	if keyLimit > 0 && keyWindow.count >= keyLimit || projectLimit > 0 && projectWindow.count >= projectLimit {
+	key := l.bucket(l.keys, class, keyID, l.maxTrackedKeys)
+	project := l.bucket(l.projects, class, projectID, l.maxTrackedProjects)
+	if keyLimit > 0 && l.keys[key] >= keyLimit || projectLimit > 0 && l.projects[project] >= projectLimit {
 		l.rejected.Add(1)
-		return false, wait
+		wait := min(int64(60), l.minute.Unix()+60-now.Unix())
+		return false, time.Duration(wait) * time.Second
 	}
-	keyWindow.count++
-	projectWindow.count++
-	l.keys[keyName] = keyWindow
-	l.projects[projectName] = projectWindow
+	l.keys[key]++
+	l.projects[project]++
 	return true, 0
 }
 
@@ -122,7 +120,7 @@ func (l *Limiter) Rejected() uint64 {
 	return l.rejected.Load()
 }
 
-// Overflows is how many requests were charged to a shared overflow bucket
+// Overflows is how many Key or Project checks used a shared overflow bucket
 // because the window already tracked its ceiling of distinct principals. A
 // non-zero value means legitimate callers may be sharing a budget.
 func (l *Limiter) Overflows() uint64 {
@@ -132,29 +130,13 @@ func (l *Limiter) Overflows() uint64 {
 	return l.overflows.Load()
 }
 
-// bucket names the window a principal is charged under. Past the ceiling, the
-// entries left over from an earlier minute are dropped first — they are dead
-// weight, not budget — and only a window still full of live principals pushes
-// the newcomer onto the shared overflow bucket.
-func (l *Limiter) bucket(windows map[string]window, wanted, overflow string, minute int64, limit int) string {
-	if _, exists := windows[wanted]; exists || len(windows) < limit {
-		return wanted
-	}
-	for name, held := range windows {
-		if held.minute != minute {
-			delete(windows, name)
-		}
-	}
-	if len(windows) < limit {
+// Each fixed, caller-defined class has one shared overflow bucket per
+// dimension. As before, Overflows counts each saturated dimension.
+func (l *Limiter) bucket(windows map[bucketID]int, class, id string, limit int) bucketID {
+	wanted := bucketID{class: class, id: id}
+	if len(windows) < limit || windows[wanted] > 0 {
 		return wanted
 	}
 	l.overflows.Add(1)
-	return overflow
-}
-
-func current(held window, minute int64) window {
-	if held.minute != minute {
-		return window{minute: minute}
-	}
-	return held
+	return bucketID{class: class, overflow: true}
 }

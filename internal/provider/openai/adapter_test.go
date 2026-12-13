@@ -887,3 +887,25 @@ func TestUnaryOverloadCarriesRetryAfter(t *testing.T) {
 		t.Fatalf("classified error = %#v", upstream)
 	}
 }
+
+func TestCatalogRequiresAnActualList(t *testing.T) {
+	for _, body := range []string{`{}`, `{"data":null}`, `{"data":[]}`} {
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+		})}
+		endpoint, _ := url.Parse("https://provider.example")
+		adapter, err := New(endpoint, []byte("provider-key"), client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = adapter.ListInvocationTargets(context.Background(), domain.TargetQuery{})
+		probeErr := adapter.Probe(context.Background(), "")
+		adapter.Close()
+		if (probeErr == nil) != (err == nil) {
+			t.Errorf("probe and listing disagree for %s: %v and %v", body, probeErr, err)
+		}
+		if (err == nil) != (body == `{"data":[]}`) {
+			t.Errorf("list %s: %v", body, err)
+		}
+	}
+}

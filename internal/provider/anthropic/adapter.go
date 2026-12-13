@@ -191,6 +191,7 @@ func (adapter *Adapter) ListInvocationTargets(ctx context.Context, query domain.
 	}
 	var targets []domain.InvocationTargetDescriptor
 	afterID := ""
+	seen := make(map[string]bool)
 	for page := 0; page < 20; page++ {
 		request, err := adapter.newModelCatalogRequest(ctx, adapter.modelCatalogURL(1000, afterID))
 		if err != nil {
@@ -223,6 +224,9 @@ func (adapter *Adapter) ListInvocationTargets(ctx context.Context, query domain.
 		if err != nil {
 			return nil, err
 		}
+		if catalog.Data == nil {
+			return nil, malformed("Anthropic model catalog response omitted its model list", nil)
+		}
 		now := time.Now().UTC()
 		for _, item := range catalog.Data {
 			id := strings.TrimSpace(item.ID)
@@ -243,9 +247,10 @@ func (adapter *Adapter) ListInvocationTargets(ctx context.Context, query domain.
 			return targets, nil
 		}
 		afterID = strings.TrimSpace(catalog.LastID)
-		if afterID == "" {
-			return nil, malformed("Anthropic model catalog omitted pagination cursor", nil)
+		if afterID == "" || seen[afterID] {
+			return nil, malformed("Anthropic model catalog omitted or repeated pagination cursor", nil)
 		}
+		seen[afterID] = true
 	}
 	return nil, malformed("Anthropic model catalog exceeded page limit", nil)
 }
@@ -445,12 +450,6 @@ func (adapter *Adapter) probeModelCatalog(ctx context.Context) error {
 	// A 200 carrying something other than a model list means the endpoint is
 	// answering, but not as the Models API — a proxy login page reached over
 	// HTTPS should not read as a healthy provider.
-	var catalog struct {
-		Data []anthropicModelDescriptor `json:"data"`
-	}
-	if err := json.Unmarshal(payload, &catalog); err != nil {
-		return malformed("decode Anthropic model catalog response", err)
-	}
 	// Both shapes name their list `data`, so both are asserted. This used to fall
 	// back to "the reply is a JSON object" for a host whose shape Halro had only
 	// inferred, on the grounds that asserting a guessed member name would turn a
@@ -465,6 +464,12 @@ func (adapter *Adapter) probeModelCatalog(ctx context.Context) error {
 			return malformed("model catalog response omitted its model list", nil)
 		}
 		return nil
+	}
+	var catalog struct {
+		Data []anthropicModelDescriptor `json:"data"`
+	}
+	if err := json.Unmarshal(payload, &catalog); err != nil {
+		return malformed("decode Anthropic model catalog response", err)
 	}
 	// An empty list is a valid answer — an account can be entitled to nothing —
 	// but an absent one means this was not the Models API's reply.

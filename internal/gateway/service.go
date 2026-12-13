@@ -266,6 +266,11 @@ func (run *requestRun) finalize(outcome string) error {
 	}
 	run.finalized = true
 	err := run.service.finalizeRequest(run.requestLease, outcome)
+	run.recordFinalization(outcome, err)
+	return err
+}
+
+func (run *requestRun) recordFinalization(outcome string, err error) {
 	// One record per request, on the same once-only boundary the settlement
 	// uses, so a request cannot be reported as having failed twice — and a
 	// request that fell back and succeeded cannot be reported as having failed
@@ -278,7 +283,6 @@ func (run *requestRun) finalize(outcome string) error {
 	// a data-plane concurrency stall — and delayed the caller's answer by the
 	// write on top of it.
 	run.captureOutcome = outcome
-	return err
 }
 
 type activeAttempt struct {
@@ -894,7 +898,7 @@ func (s *Service) prepareAccountingLease(ctx context.Context, target provider.Ta
 	return accountingTermsFromSnapshot(price, snapshot, target, inputTokens, outputTokens)
 }
 
-func (attempt *activeAttempt) finish(providerErr error, settlement budget.Settlement) error {
+func (attempt *activeAttempt) prepareSettlement(providerErr error, settlement budget.Settlement) budget.Settlement {
 	attempt.logProviderFailure(providerErr)
 	// The upstream's own answer, kept for the capture store and nowhere else.
 	// The log deliberately refuses it — a provider body is the one place a
@@ -917,6 +921,11 @@ func (attempt *activeAttempt) finish(providerErr error, settlement budget.Settle
 	attempt.concurrency.Release()
 	attempt.run.recordProviderResult(providerErr, settlement)
 	enrichSettlement(&settlement, providerErr, attempt.pricingTarget, attempt.startedAt, attempt.service.now())
+	return settlement
+}
+
+func (attempt *activeAttempt) finish(providerErr error, settlement budget.Settlement) error {
+	settlement = attempt.prepareSettlement(providerErr, settlement)
 	if err := attempt.service.settleAttempt(attempt.accounting, settlement); err != nil {
 		attempt.reportGate(providerErr)
 		finalizeErr := attempt.run.finalize("accounting_error")
@@ -926,6 +935,44 @@ func (attempt *activeAttempt) finish(providerErr error, settlement budget.Settle
 		)
 	}
 	attempt.reportGate(providerErr)
+	return nil
+}
+
+// finishUnary is only for an attempt that got an upstream answer and
+// cannot retry. decide renders in memory and determines the caller outcome.
+// Strict and replicated logs settle before rendering as before.
+func (attempt *activeAttempt) finishUnary(settlement budget.Settlement, decide func() string) error {
+	run := attempt.run
+	if !attempt.service.accounting.CanGroupSettlement() || attempt.accounting.ProviderResourceID != "" {
+		if err := attempt.finish(nil, settlement); err != nil {
+			return err
+		}
+		if err := run.finalize(decide()); err != nil {
+			return gatewayError("accounting_unavailable", "request accounting could not be finalized", 503, err)
+		}
+		return nil
+	}
+	settlement = attempt.prepareSettlement(nil, settlement)
+	// Even if a renderer panics, the provider already served the request.
+	// Settle its actual usage before run.close finalizes during unwinding.
+	rendered := false
+	defer func() {
+		if !rendered {
+			_ = attempt.service.settleAttempt(attempt.accounting, settlement)
+			attempt.reportGate(nil)
+		}
+	}()
+	outcome := decide()
+	rendered = true
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer cancel()
+	err := attempt.service.accounting.SettleAndFinalize(ctx, attempt.accounting, settlement, outcome)
+	attempt.reportGate(nil)
+	if err != nil {
+		return gatewayError("accounting_unavailable", "request accounting could not be finalized", 503, errors.Join(err, run.finalize("accounting_error")))
+	}
+	run.finalized = true
+	run.recordFinalization(outcome, nil)
 	return nil
 }
 
@@ -1546,67 +1593,69 @@ func (s *Service) executeGenerate(
 			settlement := settlementForResult(
 				semanticResponse, providerErr, inputTokens, outputTokens, attempt.pricingTarget, attempt.accounting.ReservationMicrosUSD,
 			)
-			if err := attempt.finish(providerErr, settlement); err != nil {
-				return semantic.GenerateResult{}, err
-			}
 			if providerErr == nil {
-				semanticResponse, err = s.redactor.ProcessOutboundGenerateResult(
-					principal.Project.RedactionPolicyID, semanticResponse,
-				)
-				// The caller is answered with the model they named. The
-				// upstream identifier never leaves this function: a public alias
-				// is the whole point of the route, and restoring it per facade
-				// would be one place per endpoint to forget.
-				semanticResponse.Model = publicModel
-				// Everything that can still refuse this answer runs before the
-				// ledger is told how the request ended. Redaction can rewrite an
-				// answer into one that no longer satisfies its own invariants — a
-				// replacement template that expands to nothing empties a citation
-				// URL — and a wire form can be unable to carry a content kind the
-				// upstream produced. Both used to be discovered by the facade,
-				// after finish and finalize had already committed the attempt, so
-				// the ledger recorded success for a request the caller saw fail.
-				// Neither a refund nor a retry is owed: the upstream call really
-				// happened and really cost money. What is owed is that the record
-				// and the answer say the same thing.
-				outcome, failure := "success", error(nil)
-				switch {
-				case err != nil:
-					outcome = "policy_rejected"
-					failure = gatewayError(
-						"sensitive_output_detected", "provider output violated redaction policy", 422, err,
+				var failure error
+				finishErr := attempt.finishUnary(settlement, func() string {
+					semanticResponse, err = s.redactor.ProcessOutboundGenerateResult(
+						principal.Project.RedactionPolicyID, semanticResponse,
 					)
-				default:
-					if invalidErr := semanticResponse.Validate(); invalidErr != nil {
-						// The policy did not reject this answer, it broke it.
-						// Saying so names the operator's rule as the thing to
-						// fix, where a provider error would send them upstream.
+					// The caller is answered with the model they named. The
+					// upstream identifier never leaves this function: a public alias
+					// is the whole point of the route, and restoring it per facade
+					// would be one place per endpoint to forget.
+					semanticResponse.Model = publicModel
+					// Everything that can still refuse this answer runs before the
+					// ledger is told how the request ended. Redaction can rewrite an
+					// answer into one that no longer satisfies its own invariants — a
+					// replacement template that expands to nothing empties a citation
+					// URL — and a wire form can be unable to carry a content kind the
+					// upstream produced. Both used to be discovered by the facade,
+					// after finish and finalize had already committed the attempt, so
+					// the ledger recorded success for a request the caller saw fail.
+					// Neither a refund nor a retry is owed: the upstream call really
+					// happened and really cost money. What is owed is that the record
+					// and the answer say the same thing.
+					outcome := "success"
+					switch {
+					case err != nil:
 						outcome = "policy_rejected"
 						failure = gatewayError(
-							"redaction_policy_error",
-							"redaction rewrote the provider output into one that cannot be represented",
-							500, invalidErr,
+							"sensitive_output_detected", "provider output violated redaction policy", 422, err,
 						)
-					} else if renderErr := render(semanticResponse); renderErr != nil {
-						outcome = "provider_error"
-						// The upstream succeeded, but its prose is still
-						// untrusted. Capture only the safe response shape that
-						// explains why the wire renderer disagreed.
-						run.captureResponse(semanticResponse)
-						failure = gatewayError(
-							"provider_error", "provider response cannot be rendered safely", 502, renderErr,
-						)
+					default:
+						if invalidErr := semanticResponse.Validate(); invalidErr != nil {
+							// The policy did not reject this answer, it broke it.
+							// Saying so names the operator's rule as the thing to
+							// fix, where a provider error would send them upstream.
+							outcome = "policy_rejected"
+							failure = gatewayError(
+								"redaction_policy_error",
+								"redaction rewrote the provider output into one that cannot be represented",
+								500, invalidErr,
+							)
+						} else if renderErr := render(semanticResponse); renderErr != nil {
+							outcome = "provider_error"
+							// The upstream succeeded, but its prose is still
+							// untrusted. Capture only the safe response shape that
+							// explains why the wire renderer disagreed.
+							run.captureResponse(semanticResponse)
+							failure = gatewayError(
+								"provider_error", "provider response cannot be rendered safely", 502, renderErr,
+							)
+						}
 					}
-				}
-				if finalizeErr := run.finalize(outcome); finalizeErr != nil {
-					return semantic.GenerateResult{}, gatewayError(
-						"accounting_unavailable", "request accounting could not be finalized", 503, finalizeErr,
-					)
+					return outcome
+				})
+				if finishErr != nil {
+					return semantic.GenerateResult{}, finishErr
 				}
 				if failure != nil {
 					return semantic.GenerateResult{}, failure
 				}
 				return semanticResponse, nil
+			}
+			if err := attempt.finish(providerErr, settlement); err != nil {
+				return semantic.GenerateResult{}, err
 			}
 			lastErr = providerErr
 			upstream, rateLimited := definitiveRateLimit(providerErr, target)
@@ -3087,17 +3136,15 @@ func (s *Service) Embeddings(
 			settlement := embeddingSettlement(
 				semanticResponse, providerErr, inputTokens, attempt.pricingTarget, attempt.accounting.ReservationMicrosUSD,
 			)
-			if err := attempt.finish(providerErr, settlement); err != nil {
-				return openaiapi.EmbeddingResponse{}, err
-			}
 			if providerErr == nil {
-				if err := run.finalize("success"); err != nil {
-					return openaiapi.EmbeddingResponse{}, gatewayError(
-						"accounting_unavailable", "request accounting could not be finalized", 503, err,
-					)
+				if err := attempt.finishUnary(settlement, func() string { return "success" }); err != nil {
+					return openaiapi.EmbeddingResponse{}, err
 				}
 				response.Model = request.Model
 				return response, nil
+			}
+			if err := attempt.finish(providerErr, settlement); err != nil {
+				return openaiapi.EmbeddingResponse{}, err
 			}
 			lastErr = providerErr
 			upstream, rateLimited := definitiveRateLimit(providerErr, target)

@@ -1,3 +1,4 @@
+import { moveSelection } from "../keyboard";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
 import { api } from "../api";
@@ -151,14 +152,8 @@ export function UsagePage() {
     navigate(`${url.pathname}${url.search}${url.hash}`);
   };
   const onTabKeys = (event: KeyboardEvent<HTMLDivElement>) => {
-    const index = usageTabs.indexOf(tab);
-    const next = event.key === "ArrowRight" ? (index + 1) % usageTabs.length
-      : event.key === "ArrowLeft" ? (index + usageTabs.length - 1) % usageTabs.length
-        : event.key === "Home" ? 0
-          : event.key === "End" ? usageTabs.length - 1
-            : -1;
+    const next = moveSelection(event, usageTabs.indexOf(tab), usageTabs.length);
     if (next < 0) return;
-    event.preventDefault();
     selectTab(usageTabs[next]);
     document.getElementById(usageTabID(usageTabs[next]))?.focus();
   };

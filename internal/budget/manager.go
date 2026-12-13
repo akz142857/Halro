@@ -1179,6 +1179,14 @@ func unservedSettlement(settlement Settlement) bool {
 // worth of under-estimation, and admission refuses further attempts once the
 // balance reflects it.
 func (m *Manager) settle(ctx context.Context, eventID string, attempt Attempt, settlement Settlement) error {
+	settled, err := m.settlementEvent(eventID, attempt, settlement)
+	if err != nil {
+		return err
+	}
+	return m.appendApply(ctx, settled)
+}
+
+func (m *Manager) settlementEvent(eventID string, attempt Attempt, settlement Settlement) (ledger.Event, error) {
 	if settlement.CommittedMicrosUSD < 0 || settlement.VideoSeconds < 0 ||
 		(settlement.VideoSeconds != 0 && (attempt.ProviderResourceID == "" || settlement.ProviderOutputTokens != 0)) ||
 		settlement.ProviderInputTokens < 0 ||
@@ -1189,13 +1197,13 @@ func (m *Manager) settle(ctx context.Context, eventID string, attempt Attempt, s
 		settlement.EstimatedInputTokens > settlement.ProviderInputTokens ||
 		settlement.EstimatedOutputTokens > settlement.ProviderOutputTokens ||
 		(settlement.TokenEstimated && (settlement.EstimatedInputTokens != 0 || settlement.EstimatedOutputTokens != 0)) {
-		return ErrInvalidAmount
+		return ledger.Event{}, ErrInvalidAmount
 	}
 	// The tiers partition the input total. A sum that overruns it means a caller
 	// added them on top instead of reporting a breakdown, which would let a
 	// later re-rating charge the cached span twice.
 	if settlement.billedTokens().Validate() != nil {
-		return ErrInvalidAmount
+		return ledger.Event{}, ErrInvalidAmount
 	}
 	var priceSnapshot *domain.PriceSnapshot
 	inputCost, outputCost, fixedCost := int64(0), int64(0), int64(0)
@@ -1205,10 +1213,10 @@ func (m *Manager) settle(ctx context.Context, eventID string, attempt Attempt, s
 		if copy.CostValueStatus == domain.CostValueKnown && !unservedSettlement(settlement) {
 			cost, costErr := copy.CalculateAttempt(settlement.billedTokens(), attempt.FixedFeeExempt)
 			if costErr != nil {
-				return costErr
+				return ledger.Event{}, costErr
 			}
 			if cost.TotalCostMicrosUSD != settlement.CommittedMicrosUSD {
-				return fmt.Errorf("settlement cost does not match immutable price snapshot: calculated=%d committed=%d", cost.TotalCostMicrosUSD, settlement.CommittedMicrosUSD)
+				return ledger.Event{}, fmt.Errorf("settlement cost does not match immutable price snapshot: calculated=%d committed=%d", cost.TotalCostMicrosUSD, settlement.CommittedMicrosUSD)
 			}
 			inputCost, outputCost, fixedCost = cost.InputCostMicrosUSD, cost.OutputCostMicrosUSD, cost.FixedCostMicrosUSD
 		}
@@ -1289,7 +1297,7 @@ func (m *Manager) settle(ctx context.Context, eventID string, attempt Attempt, s
 		LatencyMillis:                     settlement.LatencyMillis,
 	}
 	attempt.Period.Stamp(&settled)
-	return m.appendApply(ctx, settled)
+	return settled, nil
 }
 
 // RecoverPendingLeases resolves every durable lease before listeners become
@@ -1462,9 +1470,17 @@ func (m *Manager) Finalize(ctx context.Context, request Request, outcome string)
 	// Released whether or not the event is written: a Ledger that cannot take
 	// it is unavailable, and refuses new work on that ground already.
 	defer m.openRequests.release(request.RequestID)
-	eventID, err := id.New("evt")
+	finalized, err := m.finalizationEvent(request, outcome)
 	if err != nil {
 		return err
+	}
+	return m.appendApply(ctx, finalized)
+}
+
+func (m *Manager) finalizationEvent(request Request, outcome string) (ledger.Event, error) {
+	eventID, err := id.New("evt")
+	if err != nil {
+		return ledger.Event{}, err
 	}
 	finalized := ledger.Event{
 		EventID:    eventID,
@@ -1478,7 +1494,43 @@ func (m *Manager) Finalize(ctx context.Context, request Request, outcome string)
 		Outcome:    outcome,
 	}
 	request.Period.Stamp(&finalized)
-	return m.appendApply(ctx, finalized)
+	return finalized, nil
+}
+
+func (m *Manager) CanGroupSettlement() bool { return m.log.CanGroupSettlement() }
+
+// SettleAndFinalize closes a terminal unary attempt. As with Settle, an
+// error leaves the caller responsible for finalizing the accounting error.
+// An apply failure is terminal, so that fallback cannot append a duplicate.
+func (m *Manager) SettleAndFinalize(ctx context.Context, attempt Attempt, settlement Settlement, outcome string) error {
+	eventID, err := id.New("evt")
+	if err != nil {
+		return err
+	}
+	settled, err := m.settlementEvent(eventID, attempt, settlement)
+	if err != nil {
+		return err
+	}
+	final, err := m.finalizationEvent(attempt.Request(), outcome)
+	if err != nil {
+		// Failure to mint a finalization ID must not drop billable usage.
+		return errors.Join(err, m.appendApply(ctx, settled))
+	}
+	if err := m.applyFailure(); err != nil {
+		return err
+	}
+	first, last, err := m.log.AppendSettlementAndFinalization(ctx, settled, final)
+	if err != nil {
+		return err
+	}
+	if _, err := m.applyDurable(settled, first); err != nil {
+		return err
+	}
+	if _, err := m.applyDurable(final, last); err != nil {
+		return err
+	}
+	m.openRequests.release(attempt.RequestID)
+	return nil
 }
 
 func (m *Manager) appendApply(ctx context.Context, event ledger.Event) error {
@@ -1521,10 +1573,17 @@ func (m *Manager) appendApplyLocal(ctx context.Context, event ledger.Event) (led
 	if err != nil {
 		return ledger.Record{}, ledger.AppendReceipt{}, err
 	}
+	record, err := m.applyDurable(event, receipt.Watermark)
+	return record, receipt, err
+}
+
+// Preserve the same ordering, observers and terminal failure latch for
+// every frame, including the two that can share a durability barrier.
+func (m *Manager) applyDurable(event ledger.Event, wm ledger.Watermark) (ledger.Record, error) {
 	record := ledger.Record{
-		Generation: receipt.Watermark.Generation,
-		Sequence:   receipt.Watermark.Sequence,
-		Offset:     receipt.Watermark.Offset,
+		Generation: wm.Generation,
+		Sequence:   wm.Sequence,
+		Offset:     wm.Offset,
 		Event:      event,
 	}
 	m.applyMu.Lock()
@@ -1541,7 +1600,7 @@ func (m *Manager) appendApplyLocal(ctx context.Context, event ledger.Event) (led
 	if m.applyErr != nil {
 		err := m.applyErr
 		m.applyMu.Unlock()
-		return ledger.Record{}, ledger.AppendReceipt{}, err
+		return ledger.Record{}, err
 	}
 	if err := m.state.Apply(record); err != nil {
 		m.applyErr = fmt.Errorf("apply durable accounting event: %w", err)
@@ -1554,7 +1613,7 @@ func (m *Manager) appendApplyLocal(ctx context.Context, event ledger.Event) (led
 		// ledger's status. Leaving that healthy while this manager can no
 		// longer apply anything would give two answers to one question.
 		m.log.Status().MarkUnavailable()
-		return ledger.Record{}, ledger.AppendReceipt{}, fmt.Errorf("apply durable accounting event: %w", err)
+		return ledger.Record{}, fmt.Errorf("apply durable accounting event: %w", err)
 	}
 	m.observerMu.RLock()
 	var observers []func(ledger.Record)
@@ -1573,7 +1632,7 @@ func (m *Manager) appendApplyLocal(ctx context.Context, event ledger.Event) (led
 	if event.CompleteResourceRequest {
 		m.openRequests.release(event.RequestID)
 	}
-	return record, receipt, nil
+	return record, nil
 }
 
 // billedTokens is the split the settlement is priced on. Every tier is

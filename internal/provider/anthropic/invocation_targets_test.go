@@ -131,3 +131,21 @@ func TestAnthropicCapabilityClaimsDropUnsupportedThinking(t *testing.T) {
 		}
 	}
 }
+
+func TestListingRejectsIncompletePages(t *testing.T) {
+	for _, last := range []string{`{}`, `{"data":null}`, `{"data":[],"has_more":true,"last_id":"a"}`} {
+		requests := 0
+		adapter := newTestAdapter(t, func(w http.ResponseWriter, r *http.Request) {
+			requests++
+			if r.URL.Query().Get("after_id") == "" {
+				_, _ = w.Write([]byte(`{"data":[{"id":"a"}],"has_more":true,"last_id":"a"}`))
+			} else {
+				_, _ = w.Write([]byte(last))
+			}
+		})
+		targets, err := adapter.ListInvocationTargets(context.Background(), domain.TargetQuery{})
+		if err == nil || targets != nil || requests != 2 {
+			t.Errorf("last=%s targets=%d requests=%d err=%v", last, len(targets), requests, err)
+		}
+	}
+}

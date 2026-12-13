@@ -1,7 +1,6 @@
 package ledger
 
 import (
-	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -286,9 +285,13 @@ func (s AppendStats) MarshalJSON() ([]byte, error) {
 }
 
 type appendRequest struct {
-	event   Event
+	// Only the encoded snapshot crosses the queue. Keeping the Event as
+	// well copied a large struct and retained its caller-owned pointers.
+	kind    EventKind
+	version byte
 	payload []byte
 	result  chan appendResult
+	final   *appendRequest // optional adjacent RequestFinalized frame
 }
 
 type appendResult struct {
@@ -616,50 +619,92 @@ func (l *Log) Append(ctx context.Context, event Event) (Watermark, error) {
 // It deliberately does not wait for a network ACK: the accounting manager
 // must first apply the event to local State, then call WaitConfirmed.
 func (l *Log) AppendWithReceipt(ctx context.Context, event Event) (AppendReceipt, error) {
-	if l.options.Replica {
-		return AppendReceipt{}, errors.New("ledger is replica-owned and refuses local append")
-	}
-	if err := event.validateForAppend(); err != nil {
-		return AppendReceipt{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return AppendReceipt{}, err
-	}
-	payload, err := json.Marshal(event)
+	request, err := l.prepareAppend(ctx, event)
 	if err != nil {
-		return AppendReceipt{}, fmt.Errorf("encode ledger event: %w", err)
+		return AppendReceipt{}, err
 	}
-	if len(payload) > maxPayloadSize {
-		return AppendReceipt{}, fmt.Errorf("ledger payload exceeds %d bytes", maxPayloadSize)
-	}
-
-	if l.status.Load() != AccountingHealthy {
-		return AppendReceipt{}, errors.New("accounting is not healthy")
-	}
-
-	request := appendRequest{
-		event: event, payload: payload, result: make(chan appendResult, 1),
-	}
-	l.lifecycle.RLock()
-	if l.closed {
-		l.lifecycle.RUnlock()
-		return AppendReceipt{}, errors.New("ledger is closed")
-	}
-	select {
-	case l.appendQueue <- request:
-		l.lifecycle.RUnlock()
-	case <-ctx.Done():
-		l.lifecycle.RUnlock()
-		return AppendReceipt{}, ctx.Err()
-	case <-l.closeSignal:
-		l.lifecycle.RUnlock()
-		return AppendReceipt{}, errors.New("ledger is closed")
+	if err := l.enqueue(ctx, request); err != nil {
+		return AppendReceipt{}, err
 	}
 	// Once accepted, wait for the durability result even if the caller is
 	// canceled: returning early would make an eventually committed event look
 	// uncommitted to its caller.
 	result := <-request.result
 	return result.receipt, result.err
+}
+
+// CanGroupSettlement excludes strict durability and replicated ordering.
+func (l *Log) CanGroupSettlement() bool {
+	return l.options.MaxBatch >= 2 && !l.options.Replica && l.options.AfterDurable == nil
+}
+
+// AppendSettlementAndFinalization admits both terminal events together.
+// They remain two separately authenticated records. A torn tail may retain
+// just the settlement, never the finalization without its settlement.
+func (l *Log) AppendSettlementAndFinalization(ctx context.Context, settled, final Event) (Watermark, Watermark, error) {
+	if !l.CanGroupSettlement() || settled.Kind != EventAttemptSettled || settled.CompleteResourceRequest || settled.ProviderResourceID != "" ||
+		final.Kind != EventRequestFinalized || settled.RequestID != final.RequestID || settled.ProjectID != final.ProjectID ||
+		settled.EventID == final.EventID || settled.KeyID != final.KeyID || settled.WorkUnitID != final.WorkUnitID || settled.RunID != final.RunID ||
+		settled.PeriodID != final.PeriodID || settled.PeriodTimezoneVersion != final.PeriodTimezoneVersion {
+		return Watermark{}, Watermark{}, errors.New("invalid terminal accounting pair")
+	}
+	a, err := l.prepareAppend(ctx, settled)
+	if err != nil {
+		return Watermark{}, Watermark{}, err
+	}
+	b, err := l.prepareAppend(ctx, final)
+	if err != nil {
+		return Watermark{}, Watermark{}, err
+	}
+	a.final = &b
+	if err := l.enqueue(ctx, a); err != nil {
+		return Watermark{}, Watermark{}, err
+	}
+	first, last := <-a.result, <-b.result
+	return first.receipt.Watermark, last.receipt.Watermark, first.err
+}
+
+func (l *Log) prepareAppend(ctx context.Context, event Event) (appendRequest, error) {
+	if l.options.Replica {
+		return appendRequest{}, errors.New("ledger is replica-owned and refuses local append")
+	}
+	if err := event.validateForAppend(); err != nil {
+		return appendRequest{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return appendRequest{}, err
+	}
+	payload, err := json.Marshal(event)
+	if err != nil {
+		return appendRequest{}, fmt.Errorf("encode ledger event: %w", err)
+	}
+	if len(payload) > maxPayloadSize {
+		return appendRequest{}, fmt.Errorf("ledger payload exceeds %d bytes", maxPayloadSize)
+	}
+
+	if l.status.Load() != AccountingHealthy {
+		return appendRequest{}, errors.New("accounting is not healthy")
+	}
+
+	return appendRequest{
+		kind: event.Kind, version: eventFrameVersion(event), payload: payload, result: make(chan appendResult, 1),
+	}, nil
+}
+
+func (l *Log) enqueue(ctx context.Context, request appendRequest) error {
+	l.lifecycle.RLock()
+	defer l.lifecycle.RUnlock()
+	if l.closed {
+		return errors.New("ledger is closed")
+	}
+	select {
+	case l.appendQueue <- request:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-l.closeSignal:
+		return errors.New("ledger is closed")
+	}
 }
 
 // WaitConfirmed enforces the request-path ACK rule represented by a receipt.
@@ -891,21 +936,30 @@ func (l *Log) Stats() AppendStats {
 
 func (l *Log) writerLoop() {
 	defer close(l.writerDone)
+	// One writer owns the scratch space. Drop payloads and result channels
+	// before going idle, including after a failed write.
+	scratch := make([]appendRequest, l.options.MaxBatch)
+	flush := func(first appendRequest) {
+		for first.result != nil {
+			started := time.Now()
+			batch, carry := l.collectBatch(scratch, first)
+			l.writeBatch(batch, started)
+			clear(batch)
+			first = carry
+		}
+	}
 	for {
 		select {
 		case first := <-l.appendQueue:
 			// Timed from here, not from inside writeBatch: collectBatch's linger
 			// is part of what a batch costs, and leaving it out is what made the
 			// derived ceiling optimistic.
-			started := time.Now()
-			batch := l.collectBatch(first)
-			l.writeBatch(batch, started)
+			flush(first)
 		case <-l.closeSignal:
 			for {
 				select {
 				case request := <-l.appendQueue:
-					started := time.Now()
-					l.writeBatch(l.collectBatch(request), started)
+					flush(request)
 				default:
 					return
 				}
@@ -914,33 +968,49 @@ func (l *Log) writerLoop() {
 	}
 }
 
-func (l *Log) collectBatch(first appendRequest) []appendRequest {
-	batch := make([]appendRequest, 1, l.options.MaxBatch)
-	batch[0] = first
+// A terminal pair counts as two frames against MaxBatch. If one slot
+// remains, carry the whole pair into the next batch ahead of the queue.
+// The writer drains that carry even when Close races this read.
+func (l *Log) collectBatch(scratch []appendRequest, first appendRequest) ([]appendRequest, appendRequest) {
+	batch := scratch[:0]
+	var timeout <-chan time.Time
 	if l.options.FlushInterval > 0 {
 		timer := time.NewTimer(l.options.FlushInterval)
 		defer timer.Stop()
-		for len(batch) < l.options.MaxBatch {
+		timeout = timer.C
+	}
+	for {
+		if first.final != nil && len(batch)+2 > l.options.MaxBatch {
+			return batch, first
+		}
+		batch = append(batch, first)
+		if first.final != nil {
+			batch = append(batch, *first.final)
+		}
+		if len(batch) == l.options.MaxBatch {
+			break
+		}
+		if timeout == nil {
 			select {
-			case request := <-l.appendQueue:
-				batch = append(batch, request)
-			case <-timer.C:
-				return batch
-			case <-l.closeSignal:
-				return batch
+			case first = <-l.appendQueue:
+				continue
+			default:
+				return batch, appendRequest{}
 			}
 		}
-		return batch
-	}
-	for len(batch) < l.options.MaxBatch {
 		select {
-		case request := <-l.appendQueue:
-			batch = append(batch, request)
-		default:
-			return batch
+		case first = <-l.appendQueue:
+		case <-timeout:
+			return batch, appendRequest{}
+		case <-l.closeSignal:
+			return batch, appendRequest{}
 		}
 	}
-	return batch
+	return batch, appendRequest{}
+}
+
+func (kind EventKind) requiresConfirmation() bool {
+	return kind == EventReservationCreated || kind == EventAttemptStarted
 }
 
 func (l *Log) writeBatch(batch []appendRequest, started time.Time) {
@@ -976,19 +1046,30 @@ func (l *Log) writeBatch(batch []appendRequest, started time.Time) {
 	previousHash := l.chainHash
 	watermarks := make([]Watermark, len(batch))
 	requiresConfirmation := false
-	var encoded bytes.Buffer
+	// One fresh allocation for the whole batch. Each frame owns its
+	// exact range and the replication hook can retain the finished bytes.
+	total := 0
+	for _, request := range batch {
+		size := chainHeaderSize + len(request.payload)
+		if total > int(^uint(0)>>1)-size {
+			finish(nil, 0, errors.New("ledger batch exceeds addressable memory"))
+			return
+		}
+		total += size
+	}
+	encoded := make([]byte, total)
+	tail := encoded
+	mac := hmac.New(sha256.New, l.chainKey)
 	for index, request := range batch {
-		if request.event.Kind == EventReservationCreated || request.event.Kind == EventAttemptStarted {
+		if request.kind.requiresConfirmation() {
 			requiresConfirmation = true
 		}
 		sequence++
-		frame, nextHash := encodeChainFrameVersion(eventFrameVersion(request.event), l.chainKey, sequence, request.event.Kind, request.payload, previousHash)
-		if _, err := encoded.Write(frame); err != nil {
-			finish(nil, 0, fmt.Errorf("encode ledger batch: %w", err))
-			return
-		}
+		size := chainHeaderSize + len(request.payload)
+		frame := tail[:size:size]
+		tail = tail[size:]
+		previousHash = fillChainFrame(frame, mac, request.version, sequence, request.kind, request.payload, previousHash)
 		offset += int64(len(frame))
-		previousHash = nextHash
 		watermarks[index] = Watermark{Generation: l.generation, Offset: offset, Sequence: sequence}
 	}
 	// Position the write at the committed tail the log tracks, never at
@@ -1002,7 +1083,7 @@ func (l *Log) writeBatch(batch []appendRequest, started time.Time) {
 		finish(nil, 0, fmt.Errorf("seek ledger tail: %w", err))
 		return
 	}
-	if err := writeFull(l.durability, encoded.Bytes()); err != nil {
+	if err := writeFull(l.durability, encoded); err != nil {
 		l.status.MarkUnavailable()
 		l.appendErrors.Add(uint64(len(batch)))
 		finish(nil, 0, fmt.Errorf("append ledger: %w", err))
@@ -1024,7 +1105,7 @@ func (l *Log) writeBatch(batch []appendRequest, started time.Time) {
 	// Past the barrier: these bytes are committed, so they join the generation's
 	// running checksum here and nowhere else. Hashing before the sync would
 	// fold in a write that may not have survived.
-	l.plainDigest.Write(encoded.Bytes())
+	l.plainDigest.Write(encoded)
 	l.sequence = sequence
 	l.offset = offset
 	l.chainHash = previousHash
@@ -1041,7 +1122,7 @@ func (l *Log) writeBatch(batch []appendRequest, started time.Time) {
 			Generation: l.generation, FirstSequence: watermarks[0].Sequence,
 			LastSequence:         watermarks[len(watermarks)-1].Sequence,
 			RequiresConfirmation: requiresConfirmation,
-			Frames:               append([]byte(nil), encoded.Bytes()...),
+			Frames:               encoded,
 		})
 		if err != nil {
 			l.status.MarkUnavailable()
@@ -1067,7 +1148,7 @@ func respondBatchWithReplication(batch []appendRequest, watermarks []Watermark, 
 		}
 		request.result <- appendResult{receipt: AppendReceipt{
 			Watermark: watermark, ReplicationIndex: replicationIndex,
-			RequiresConfirmation: request.event.Kind == EventReservationCreated || request.event.Kind == EventAttemptStarted,
+			RequiresConfirmation: request.kind.requiresConfirmation(),
 		}, err: err}
 	}
 }
@@ -1111,24 +1192,30 @@ func encodeChainFrame(key []byte, sequence uint64, kind EventKind, payload []byt
 
 func encodeChainFrameVersion(version byte, key []byte, sequence uint64, kind EventKind, payload []byte, previousHash [32]byte) ([]byte, [32]byte) {
 	frame := make([]byte, chainHeaderSize+len(payload))
+	return frame, fillChainFrame(frame, hmac.New(sha256.New, key), version, sequence, kind, payload, previousHash)
+}
+
+// fillChainFrame writes into a fresh zeroed frame, including the reserved
+// zero bytes at offsets 6 and 7. The MAC is reset for every record.
+func fillChainFrame(frame []byte, mac hash.Hash, version byte, sequence uint64, kind EventKind, payload []byte, previousHash [32]byte) [32]byte {
 	copy(frame[:4], frameMagic)
 	frame[4] = version
 	frame[5] = byte(kind)
 	binary.BigEndian.PutUint64(frame[8:16], sequence)
 	binary.BigEndian.PutUint32(frame[16:20], uint32(len(payload)))
-	copy(frame[frameHeaderSize+chainPreviousHashSize+chainMACSize:], payload)
-	checksum := crc32.NewIEEE()
-	checksum.Write(frame[4:20])
-	checksum.Write(payload)
-	binary.BigEndian.PutUint32(frame[20:24], checksum.Sum32())
-	copy(frame[frameHeaderSize:frameHeaderSize+chainPreviousHashSize], previousHash[:])
-	mac := hmac.New(sha256.New, key)
-	mac.Write(frame[:frameHeaderSize])
-	mac.Write(previousHash[:])
+	copy(frame[chainHeaderSize:], payload)
+	checksum := crc32.Update(crc32.ChecksumIEEE(frame[4:20]), crc32.IEEETable, payload)
+	binary.BigEndian.PutUint32(frame[20:24], checksum)
+	const macStart = frameHeaderSize + chainPreviousHashSize
+	copy(frame[frameHeaderSize:macStart], previousHash[:])
+	mac.Reset()
+	mac.Write(frame[:macStart])
 	mac.Write(payload)
-	sum := mac.Sum(nil)
-	copy(frame[frameHeaderSize+chainPreviousHashSize:frameHeaderSize+chainPreviousHashSize+chainMACSize], sum)
-	return frame, sha256.Sum256(sum)
+	sum := mac.Sum(frame[macStart:macStart:chainHeaderSize])
+	// Sum normally appends in place, but the hash.Hash contract also
+	// permits returning a new backing array.
+	copy(frame[macStart:chainHeaderSize], sum)
+	return sha256.Sum256(sum)
 }
 
 func scan(file io.ReadSeeker, generation uint64, fromOffset int64, initialSequence uint64, visit func(Record) error, verifier *chainVerifier) (Watermark, bool, error) {

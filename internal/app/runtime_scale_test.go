@@ -105,8 +105,9 @@ const (
 	// keeping it on Runtime gives both one process-wide observation.
 	// 79/9: auditBatch now groups the admin audit batching mutex, pending slice,
 	// running/closed flags, and shutdown WaitGroup into one adminAuditBatcher.
-	runtimeFieldBudget = 79
-	runtimeMutexBudget = 9
+	// 78/8: credentialBudget owns both the step-up reservations and their lock.
+	runtimeFieldBudget = 78
+	runtimeMutexBudget = 8
 )
 
 func TestRuntimeStaysWithinItsDeclaredBreadth(t *testing.T) {
