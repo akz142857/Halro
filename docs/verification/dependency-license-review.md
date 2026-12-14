@@ -259,7 +259,7 @@ Node lock, and `pip-audit` for the complete hashed Python lock.
 | Go | `github.com/anthropics/anthropic-sdk-go` 1.84.0 | MIT |
 | Go | `github.com/openai/openai-go/v3` 3.111.0 | Apache-2.0 |
 | Node | `@anthropic-ai/sdk` 1.18.0 | Apache-2.0 |
-| Node | `openai` 7.71.0 | Apache-2.0 |
+| Node | `openai` 3.66.0 | Apache-2.0 |
 | Python | `anthropic` 2.18.0 | Apache-2.0 |
 | Python | `openai` 3.39.0 | Apache-2.0 |
 | Python tooling | `pip-audit` 2.10.1 | Apache-2.0 |
@@ -676,6 +676,8 @@ The 2026-12-14 Node compatibility update (#559) moves the Anthropic SDK to 1.18.
 
 The 2026-12-14 Python compatibility update (#560) pins the Anthropic SDK to 2.18.0 with new package hashes. It retains the filelock audit fix and changes no runtime dependency.
 
+The 2026-12-14 Python compatibility update (#561) pins OpenAI to 3.66.0 with new package hashes. It keeps Anthropic 2.18.0 and the existing transitive pins in the isolated SDK suite.
+
 ## Drift gate
 
 The 2026-11-09 console preview update adds only the `preview:console` script
@@ -695,8 +697,8 @@ document is deliberately refreshed with the new inventory and hashes.
 - `tests/compatibility/go/go.sum`: `123c52d1e2c7017311d9568e81f9e26480e180c5`
 - `tests/compatibility/node/package.json`: `efe6eb5b8a662ef0f306a9842f9ce375331f1bfc`
 - `tests/compatibility/node/package-lock.json`: `ac0dbaf9631998fa1c3d20e316e5bf0445d63f7b`
-- `tests/compatibility/python/requirements.in`: `21174923eac9675f72f16e70da60c138fa71a958`
-- `tests/compatibility/python/requirements.txt`: `26a9ed629003ce5847ba32ea8c28a58da6035fa6`
+- `tests/compatibility/python/requirements.in`: `8e57ddc3371e9c3310b3b628ebfd7b0937cdfd2c`
+- `tests/compatibility/python/requirements.txt`: `4f242ec0c1305a0ac5cc1d3896aff414e3ce3aa3`
 
 The Python lock hash records the 2026-11-15 OpenTelemetry patch above.
 All ten hashes moved for the 2026-10-23 refreshes recorded above, and
