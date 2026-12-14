@@ -1000,3 +1000,59 @@ func TestCatalogOwnsEvidenceAcrossAllBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestDecemberModelContracts(t *testing.T) {
+	lookup := func(profile domain.ProviderProfileID, model string) Entry {
+		t.Helper()
+		for _, candidate := range Builtin().Entries() {
+			if candidate.Key.Profile == profile && candidate.Key.Model == model {
+				if candidate.Source != SourceBuiltin {
+					t.Fatal(candidate.Source)
+				}
+				return candidate
+			}
+		}
+		t.Fatalf("%s missing %s", profile, model)
+		return Entry{}
+	}
+	for _, model := range []string{"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"} {
+		chat := lookup(domain.ProfileOpenAIChatEmbeddings, model)
+		response := lookup(domain.ProfileOpenAIResponses, model)
+		if chat.Capabilities.Tools || !response.Capabilities.Tools || !response.ReasonsUnasked || !chat.Capabilities.Reasoning {
+			t.Error(model)
+		}
+	}
+	for _, model := range []string{"gpt-image-2.6-sunburst", "gpt-image-2.6-flare"} {
+		caps := lookup(domain.ProfileOpenAIMediaResources, model).Capabilities
+		if !caps.Images || caps.Chat {
+			t.Error(model)
+		}
+	}
+	for _, model := range []string{"claude-fable-5-1", "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"} {
+		caps := lookup(domain.ProfileAnthropicMessages, model).Capabilities
+		if !caps.Tools || !caps.Reasoning || !caps.Vision || caps.MaxOutputTokens != 128000 {
+			t.Error(model)
+		}
+	}
+	for _, model := range []string{"MiniMax-M4", "MiniMax-M4-Highspeed"} {
+		entry := lookup(domain.ProfileMiniMaxChat, model)
+		if !entry.ReasonsUnasked || !entry.Capabilities.Reasoning || entry.Capabilities.MaxOutputTokens != 0 {
+			t.Error(model)
+		}
+	}
+	for _, profile := range []domain.ProviderProfileID{domain.ProfileBigModelCNChatEmbeddings, domain.ProfileBigModelGlobalChat, domain.ProfileBigModelCNCodingChat, domain.ProfileBigModelGlobalCodingChat} {
+		coding := profile == domain.ProfileBigModelCNCodingChat || profile == domain.ProfileBigModelGlobalCodingChat
+		for _, model := range []string{"glm-5.4", "glm-5.3-flashx"} {
+			if coding && model == "glm-5.3-flashx" {
+				if _, ok := Builtin().Lookup(Key{ProviderType: domain.ProviderBigModel, Profile: profile, Model: model}); ok {
+					t.Errorf("unexpected FlashX entry on %s", profile)
+				}
+				continue
+			}
+			entry := lookup(profile, model)
+			if !entry.ReasonsUnasked || !entry.Capabilities.Reasoning || !entry.Capabilities.Tools || entry.Capabilities.Vision == coding {
+				t.Errorf("%s/%s", profile, model)
+			}
+		}
+	}
+}

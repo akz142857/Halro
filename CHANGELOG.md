@@ -6,6 +6,18 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- Use Responses for tool calls on GPT-6.3 Astra and GPT-6.2 Astra/Sol. Halro
+  now checks these models' reasoning and sampling parameters and recognizes
+  GPT-Image 2.6 Sunburst and Flare on the image generation path.
+- Use native Messages for Claude Fable 5 through 5.2, Opus 5.5 and Sonnet 5.5.
+  Portable routing now skips deployments that cannot disable signed thinking.
+  Native routing checks incompatible thinking settings before reserving a budget.
+- Preserve reasoning depth on MiniMax M4 and M4 Highspeed Chat. Support
+  GLM-5.4 on both regional APIs and Coding Plans, and GLM-5.3 FlashX on
+  the general APIs. See the [model compatibility review](docs/verification/provider-api-review-2026-12.md).
+
 ## [0.20.0] - 2026-12-14
 
 ### Added

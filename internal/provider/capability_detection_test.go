@@ -715,3 +715,46 @@ func TestCapabilityProbeImageIsAValidPNG(t *testing.T) {
 		t.Fatalf("probe image is %d bytes, past what a bounded probe should carry", len(raw))
 	}
 }
+
+func TestReviewedModelProbeEfforts(t *testing.T) {
+	for _, tt := range []struct {
+		profile       domain.ProviderProfileID
+		model, effort string
+	}{
+		{domain.ProfileMiniMaxChat, "MiniMax-M4", "low"},
+		{domain.ProfileMiniMaxChat, "MiniMax-M4-Highspeed", "low"},
+		{domain.ProfileOpenAIResponses, "gpt-6.3-astra", "low"},
+		{domain.ProfileBigModelGlobalChat, "glm-5.4", "low"},
+		{domain.ProfileBigModelCNCodingChat, "glm-5.4", "low"},
+		{domain.ProfileBigModelCNChatEmbeddings, "glm-5.3-flashx", "low"},
+		{domain.ProfileBigModelGlobalCodingChat, "glm-5.3-flashx", ""},
+	} {
+		effort, ok := reasoningProbeEffortForTarget(tt.profile, tt.model)
+		if effort != tt.effort || ok != (tt.effort != "") {
+			t.Errorf("%s/%s: %q, %v", tt.profile, tt.model, effort, ok)
+		}
+	}
+}
+
+func TestReviewedModelDetectionSkipsIncompatibleProbes(t *testing.T) {
+	for _, tt := range []struct {
+		profile           domain.ProviderProfileID
+		model             string
+		nativeOnly, tools bool
+	}{
+		{domain.ProfileAnthropicMessages, "claude-opus-5-5", true, false},
+		{domain.ProfileOpenAIChatEmbeddings, "gpt-6.3-astra", false, false},
+		{domain.ProfileOpenAIResponses, "gpt-6.3-astra", false, true},
+		{domain.ProfileOpenAIChatEmbeddings, "unknown", false, true},
+	} {
+		manifest, _ := BuiltinProfile(tt.profile)
+		bridge := &LegacyAdapterBridge{Adapter: &capabilityDetectorAdapter{}, manifest: manifest}
+		plan, err := bridge.CapabilityDetectionPlan(ModelCapabilityDetectionTarget{ProviderModel: tt.model, BindingID: "binding", ProfileID: tt.profile, RiskTier: "safe_automatic"})
+		if (err != nil) != tt.nativeOnly {
+			t.Fatalf("%s/%s: %v", tt.profile, tt.model, err)
+		}
+		if got := slices.ContainsFunc(plan.Probes, func(p CapabilityProbe) bool { return p.Kind == "tool_call" }); got != tt.tools {
+			t.Errorf("%s/%s tools=%v", tt.profile, tt.model, got)
+		}
+	}
+}

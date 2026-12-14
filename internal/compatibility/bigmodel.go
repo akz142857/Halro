@@ -60,7 +60,7 @@ const (
 func bigModelReasoningFor(profileID domain.ProviderProfileID, model string) bigModelReasoningMode {
 	if profileID == domain.ProfileBigModelCNCodingChat || profileID == domain.ProfileBigModelGlobalCodingChat {
 		switch model {
-		case "glm-5.3", "glm-5.3-flash":
+		case "glm-5.4", "glm-5.3", "glm-5.3-flash":
 			return bigModelForcedEffortReasoning
 		default:
 			return bigModelReasoningUnknown
@@ -73,7 +73,7 @@ func bigModelReasoningFor(profileID domain.ProviderProfileID, model string) bigM
 		return bigModelReasoningUnknown
 	}
 	switch model {
-	case "glm-5.3", "glm-5.3-flash":
+	case "glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx":
 		return bigModelForcedEffortReasoning
 	case "glm-5.2":
 		return bigModelEffortReasoningDisableable
@@ -96,11 +96,11 @@ func bigModelReasoningModelKnownOnProfile(profileID domain.ProviderProfileID, mo
 	switch profileID {
 	case domain.ProfileBigModelCNChatEmbeddings:
 		switch model {
-		case "glm-5.3", "glm-5.2", "glm-5.1", "glm-5-turbo", "glm-5",
+		case "glm-5.4", "glm-5.3", "glm-5.2", "glm-5.1", "glm-5-turbo", "glm-5",
 			"glm-4.7", "glm-4.7-flash", "glm-4.7-flashx", "glm-4.6",
 			"glm-4.5-air", "glm-4.5-airx", "glm-4.5-flash",
 			"glm-4-flash-250414", "glm-4-flashx-250414",
-			"glm-5.3-flash", "glm-5v-turbo", "glm-4.6v", "autoglm-phone",
+			"glm-5.3-flash", "glm-5.3-flashx", "glm-5v-turbo", "glm-4.6v", "autoglm-phone",
 			"glm-4.6v-flash", "glm-4.6v-flashx", "glm-4v-flash",
 			"glm-4.1v-thinking-flashx", "glm-4.1v-thinking-flash",
 			"embedding-2", "embedding-3":
@@ -108,10 +108,10 @@ func bigModelReasoningModelKnownOnProfile(profileID domain.ProviderProfileID, mo
 		}
 	case domain.ProfileBigModelGlobalChat:
 		switch model {
-		case "glm-5.3", "glm-5.2", "glm-5.1", "glm-5", "glm-4.7",
+		case "glm-5.4", "glm-5.3", "glm-5.2", "glm-5.1", "glm-5", "glm-4.7",
 			"glm-4.7-flash", "glm-4.7-flashx", "glm-4.6", "glm-4.5",
 			"glm-4.5-air", "glm-4.5-x", "glm-4.5-airx", "glm-4.5-flash",
-			"glm-4-32b-0414-128k", "glm-5.3-flash", "glm-4.6v",
+			"glm-4-32b-0414-128k", "glm-5.3-flash", "glm-5.3-flashx", "glm-4.6v",
 			"autoglm-phone-multilingual", "glm-4.6v-flash", "glm-4.6v-flashx", "glm-4.5v":
 			return true
 		}
@@ -134,6 +134,19 @@ func bigModelReasoningSupported(profileID domain.ProviderProfileID, model, effor
 		return effort == "none"
 	default:
 		return false
+	}
+}
+
+// BigModelProbeEffort keeps capability detection on the same per-profile
+// contract as admission and rendering. Boolean-only switches have no depth.
+func BigModelProbeEffort(profile domain.ProviderProfileID, model string) (string, bool) {
+	switch bigModelReasoningFor(profile, model) {
+	case bigModelForcedEffortReasoning:
+		return "low", true
+	case bigModelEffortReasoningDisableable:
+		return "high", true
+	default:
+		return "", false
 	}
 }
 
@@ -247,7 +260,7 @@ func RenderBigModelChatRequest(profileID domain.ProviderProfileID, request opena
 		ResponseFormat: responseFormat, RequestID: requestID, UserID: request.User,
 	}
 	applyBigModelReasoning(&result, profileID, request.Model, request.ReasoningEffort)
-	if request.Model == "glm-5.3" || request.Model == "glm-5.3-flash" {
+	if bigModelReasoningFor(profileID, request.Model) == bigModelForcedEffortReasoning {
 		result.ToolStream = request.Stream && len(request.Tools) > 0
 		for _, message := range request.Messages {
 			if message.ReasoningContent != "" {

@@ -88,3 +88,26 @@ func TestHaiku55AcceptsOnlyItsStatedDefaults(t *testing.T) {
 		t.Fatalf("Haiku 5.5 refused its own default temperature: %v", got)
 	}
 }
+
+func TestClaudeThinkingAdmissionIsScopedToTheWire(t *testing.T) {
+	for _, tt := range []struct {
+		profile    domain.ProviderProfileID
+		model      string
+		nativeOnly bool
+	}{
+		{domain.ProfileAnthropicMessages, "claude-opus-5-5", true},
+		{domain.ProfileAnthropicSubscriptionMessages, "claude-sonnet-5-5", true},
+		{domain.ProfileBedrockMantleAnthropicMessages, "global.anthropic.claude-fable-5-2", true},
+		{domain.ProfileMiniMaxAnthropicMessages, "MiniMax-M4", true},
+		{domain.ProfileMiniMaxChat, "MiniMax-M4", false},
+		{domain.ProfileAnthropicMessages, "claude-haiku-5-5", false},
+		{domain.ProfileAnthropicMessages, "claude-opus-5", false},
+		{domain.ProfileAnthropicMessages, "claude-future", false},
+		{domain.ProfileOpenAICompatible, "claude-opus-5-5", false},
+	} {
+		fields := UnsupportedGenerateFieldsForTarget(tt.profile, tt.model, semantic.GenerateRequest{})
+		if slices.Contains(fields, "signed thinking requires native Messages") != tt.nativeOnly {
+			t.Errorf("%s/%s: %v", tt.profile, tt.model, fields)
+		}
+	}
+}

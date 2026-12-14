@@ -2311,7 +2311,7 @@ func (s *Service) prepareNativeMessages(ctx context.Context, plaintextKey, versi
 			missingCapabilities(nativeCandidates, requirements),
 		)
 	}
-	// Native mode forwards the caller's bytes, so a sampling member the exact
+	// Native mode forwards the caller's bytes, so a sampling or thinking setting the exact
 	// Claude model refuses would otherwise be found out upstream, after the
 	// budget is reserved and with no fallback. Judged per target because two
 	// deployments behind one alias can be different Claude generations.
@@ -2323,16 +2323,29 @@ func (s *Service) prepareNativeMessages(ctx context.Context, plaintextKey, versi
 		if err != nil {
 			return auth.AuthResult{}, provider.Target{}, nil, 0, 0, gatewayError("invalid_request_error", "native request is not a JSON object", 400, err)
 		}
-		samplingReasons := newReasonSet()
+		var thinking struct {
+			Type string `json:"type"`
+		}
+		if len(request.Thinking) > 0 {
+			if err := json.Unmarshal(request.Thinking, &thinking); err != nil {
+				return auth.AuthResult{}, provider.Target{}, nil, 0, 0, gatewayError("invalid_request_error", "invalid thinking object", 400, err)
+			}
+		}
+		var effort string
+		if request.OutputConfig != nil {
+			effort = request.OutputConfig.Effort
+		}
+		reasons := newReasonSet()
 		targets = slices.DeleteFunc(slices.Clone(targets), func(target provider.Target) bool {
 			refused := compatibility.AnthropicSamplingUnsupportedFields(target.ProfileID, target.ProviderModel, sampling)
-			samplingReasons.addAll(refused)
+			refused = append(refused, compatibility.AnthropicThinkingUnsupportedFields(target.ProfileID, target.ProviderModel, thinking.Type, effort)...)
+			reasons.addAll(refused)
 			return len(refused) > 0
 		})
 		if len(targets) == 0 {
 			return auth.AuthResult{}, provider.Target{}, nil, 0, 0, s.unservableError(
-				"model route does not support the requested Anthropic Messages sampling parameters",
-				samplingReasons.values,
+				"model route does not support the requested Anthropic Messages sampling or thinking parameters",
+				reasons.values,
 			)
 		}
 	}
