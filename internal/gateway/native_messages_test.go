@@ -1003,3 +1003,42 @@ func TestNativeMessagesStreamEndsAtTheProjectsMaxStreamDuration(t *testing.T) {
 		t.Fatalf("a native stream past its Project's 100ms limit ran %s and ended with %v", took, err)
 	}
 }
+
+func TestNativeMessagesChoosesOnlyCompatibleThinkingModes(t *testing.T) {
+	for _, tt := range []struct {
+		name, settings string
+		models         []string
+		served         int
+	}{
+		{"adaptive", `"thinking":{"type":"adaptive"}`, []string{"claude-fable-5-2"}, 0},
+		{"disabled fallback", `"thinking":{"type":"disabled"}`, []string{"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"}, 2},
+		{"disabled refused", `"thinking":{"type":"disabled"}`, []string{"claude-fable-5", "claude-fable-5-1", "claude-fable-5-2"}, -1},
+		{"between tools", `"thinking":{"type":"between_tools"},"output_config":{"effort":"high"}`, []string{"claude-opus-5-5", "claude-sonnet-5-5"}, 1},
+		{"between tools max", `"thinking":{"type":"between_tools"},"output_config":{"effort":"max"}`, []string{"claude-sonnet-5-5"}, -1},
+		{"disabled xhigh", `"thinking":{"type":"disabled"},"output_config":{"effort":"xhigh"}`, []string{"claude-haiku-5-5"}, -1},
+		{"manual budget", `"thinking":{"type":"enabled","budget_tokens":20}`, []string{"claude-haiku-5-5"}, -1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			service, fakes, key, closeFixture := newNativeMessagesFixtureTargets(t, domain.ProfileAnthropicMessages, nil, ledger.Options{ChainKey: testChainKey}, ServiceOptions{}, tt.models)
+			defer closeFixture()
+			request, err := anthropicapi.DecodeMessageRequest(strings.NewReader(`{"model":"claude","max_tokens":64,` + tt.settings + `,"messages":[{"role":"user","content":"hi"}]}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = service.MessagesNative(context.Background(), key, anthropicapi.SupportedVersion, nil, request)
+			var ge *Error
+			if tt.served < 0 {
+				if !errors.As(err, &ge) || ge.Code != "unsupported_feature" {
+					t.Fatalf("expected rejection, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			for i, f := range fakes {
+				if (f.payload != nil) != (i == tt.served) {
+					t.Errorf("unexpected routing to %s: %s", tt.models[i], f.payload)
+				}
+			}
+		})
+	}
+}

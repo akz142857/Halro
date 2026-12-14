@@ -8,10 +8,10 @@ import (
 )
 
 // Exact IDs reviewed against the OpenAI model pages and GPT-6 migration guide
-// on 2026-11-03. An unknown model never inherits a contract from its prefix.
+// on 2026-12-14. An unknown model never inherits a contract from its prefix.
 func OpenAIModelEfforts(model string) []string {
 	switch model {
-	case "gpt-6-astra", "gpt-6.1-sol":
+	case "gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra":
 		return []string{"low", "medium", "high", "xhigh", "max"}
 	case "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna":
 		return []string{"none", "low", "medium", "high", "xhigh", "max"}
@@ -45,7 +45,8 @@ func OpenAITargetUnsupportedGenerateFields(profile domain.ProviderProfileID, mod
 		fields = append(fields, "max_tokens")
 	}
 	if profile == domain.ProfileOpenAIChatEmbeddings && len(r.Tools) > 0 {
-		if model == "gpt-6-astra" || model == "gpt-6.1-sol" || model == "gpt-6.1-terra" || thinking {
+		// Only the original Sol and Luna support Chat tools with thinking off.
+		if thinking || (model != "gpt-6-sol" && model != "gpt-6-luna") {
 			fields = append(fields, "tools")
 		}
 	}

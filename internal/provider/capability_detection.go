@@ -123,6 +123,11 @@ func (b *LegacyAdapterBridge) CapabilityDetectionPlan(target ModelCapabilityDete
 	if target.RiskTier != "safe_automatic" || target.ProviderModel == "" || target.BindingID == "" || target.ProfileID != b.manifest.ID {
 		return CapabilityDetectionPlan{}, errors.New("capability detection target does not match adapter profile")
 	}
+	// Chat probes use the portable renderer and cannot verify a target
+	// whose replies require the native signed-thinking contract.
+	if compatibility.RequiresNativeThinking(target.ProfileID, target.ProviderModel) {
+		return CapabilityDetectionPlan{}, errors.New("model requires native Messages and cannot be probed through portable Chat")
+	}
 	c := b.Capabilities()
 	probes := make([]CapabilityProbe, 0, maxDetectionProbes)
 	var deferred []string
@@ -143,7 +148,7 @@ func (b *LegacyAdapterBridge) CapabilityDetectionPlan(target ModelCapabilityDete
 	if c.StreamUsage {
 		add("stream_usage", "stream_usage", "streaming")
 	}
-	if c.Tools {
+	if c.Tools && !(target.ProfileID == domain.ProfileOpenAIChatEmbeddings && len(compatibility.OpenAIModelEfforts(target.ProviderModel)) > 0) {
 		add("tools", "tool_call", "chat")
 	}
 	if c.JSONObject {
@@ -269,17 +274,13 @@ func reasoningProbeEffortForTarget(profile domain.ProviderProfileID, model strin
 		}
 		return "", false
 	}
+	if profile == domain.ProfileMiniMaxChat && compatibility.MiniMaxAlwaysReasons(model) {
+		return "low", true
+	}
 	if !isBigModelChatProfile(profile) {
 		return reasoningProbeEffort(profile)
 	}
-	switch model {
-	case "glm-5.2":
-		return "high", true
-	case "glm-5.3", "glm-5.3-flash":
-		return "low", true
-	default:
-		return "", false
-	}
+	return compatibility.BigModelProbeEffort(profile, model)
 }
 
 // shallowestEffort reads the cheapest depth off a wire format's own ladder.

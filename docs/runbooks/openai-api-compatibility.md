@@ -6,9 +6,13 @@ No real-provider inference was run. A declaration is not live verification.
 
 ## GPT-6 tools and reasoning
 
+The [December model review](../verification/provider-api-review-2026-12.md)
+extends the table with the GPT-6.2 and 6.3 models. The remaining findings
+below refer to the November review.
+
 | Exact upstream model | Chat Completions function tools | Reasoning effort |
 | --- | --- | --- |
-| `gpt-6-astra`, `gpt-6.1-sol` | Responses required | low / medium / high / xhigh / max |
+| `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, `gpt-6.1-sol` | Responses required | low / medium / high / xhigh / max |
 | `gpt-6.1-terra` | Responses required | none / low / medium / high / xhigh / max |
 | `gpt-6-sol`, `gpt-6-luna` | Only with explicit `none`; otherwise use Responses | none / low / medium / high / xhigh / max |
 

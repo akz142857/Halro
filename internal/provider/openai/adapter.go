@@ -248,12 +248,8 @@ func (a *Adapter) encodeChatRequest(request openaiapi.ChatCompletionRequest, req
 		}
 		return json.Marshal(body)
 	case a.miniMax:
-		// MiniMax's member list is smaller than OpenAI's in the same direction
-		// DeepSeek's is, and worse in one respect: it documents its unsupported
-		// parameters as ignored rather than refused, so a member sent here comes
-		// back 200 having done nothing. The one that costs money is the top-level
-		// reasoning_effort, which MiniMax does not read — its switch is `thinking`
-		// — so a request asking not to think would think, and bill, in silence.
+		// Match the model's thinking contract before sending a depth that
+		// older models ignore or a disabled switch that newer models reject.
 		body, err := compatibility.RenderMiniMaxChatRequest(request)
 		if err != nil {
 			return nil, err

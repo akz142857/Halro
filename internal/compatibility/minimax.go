@@ -13,43 +13,12 @@ import (
 // MiniMax speaks three wire shapes on one host, and only one of them needs a
 // body of its own.
 //
-// Fields MiniMax documents on Chat Completions (platform.minimax.io and
-// platform.minimax.cn, read 2026-08-31):
+// On M3, depth requests reach a binary thinking switch. M3.1 Flash and
+// M4 always think and also accept reasoning_effort. The Chat renderer
+// separates reasoning from answer text in both cases. Native Messages
+// and Responses have independent wire contracts.
 //
-//	model, messages, service_tier, thinking, reasoning_split, stream,
-//	stream_options, max_completion_tokens, temperature, top_p, tools, tool_choice
-//
-// presence_penalty, frequency_penalty and logit_bias are documented as
-// "会被忽略" — accepted and silently dropped. Halro's OpenAI request type has no
-// such members, so there is nothing here to declare for them.
-//
-// What is not on the accepted list matters more than usual on this upstream,
-// because MiniMax ignores rather than refuses: n above 1, seed, stop,
-// response_format, user, and — the expensive one — the top-level
-// reasoning_effort every other OpenAI-shaped profile sends. A request carrying
-// reasoning_effort: none would come back 200 having thought and billed for it,
-// with nothing anywhere saying the switch was not read. That is the whole reason
-// this file exists; the OpenAI adapter cannot be shared unmodified the way it
-// looked like it could.
-//
-// The Anthropic face needs no counterpart. The portable Messages mapper already
-// emits {"type":"disabled"} for a request that asked for no depth, which is
-// exactly MiniMax's spelling, and a request that does ask reaches
-// output_config.effort — a member MiniMax does not accept, so it is declared
-// unsupported in provider_fields.go rather than rendered into something else.
-//
-// The Responses face needs none either: MiniMax accepts reasoning.effort under
-// its OpenAI name.
-//
-// Most of this is read from published documentation. What was measured against a
-// live account on 2026-08-31 is marked where it applies — json_object on this
-// face is the one member that moved on evidence rather than on documentation.
-// See docs/prd/minimax-adaptation-plan.zh-CN.md.
-
-// MiniMaxThinkingOn is MiniMax's single "think" state. The switch has two
-// values and no depth ladder, so every portable effort that is not "none"
-// reaches this one — which is a real loss of resolution and is declared as a
-// transform on the endpoint manifests rather than hidden here.
+// MiniMaxThinkingOn selects adaptive thinking.
 const MiniMaxThinkingOn = "adaptive"
 
 // MiniMaxThinkingOff is the portable ladder's "do not think", which MiniMax
@@ -115,10 +84,10 @@ type MiniMaxChatRequest struct {
 // sending a request the caller did not make.
 func RenderMiniMaxChatRequest(request openaiapi.ChatCompletionRequest) (MiniMaxChatRequest, error) {
 	if fields := miniMaxSamplingUnsupportedFields(request.Model, request.Temperature, request.TopP); len(fields) > 0 {
-		return MiniMaxChatRequest{}, errors.New("MiniMax-M3.1-Flash cannot preserve " + strings.Join(fields, ", "))
+		return MiniMaxChatRequest{}, fmt.Errorf("%s cannot preserve %s", request.Model, strings.Join(fields, ", "))
 	}
-	if MiniMaxAlwaysReasons(request.Model) && request.ReasoningEffort != "" && !slices.Contains([]string{"low", "medium", "high", "xhigh", "max"}, request.ReasoningEffort) {
-		return MiniMaxChatRequest{}, errors.New("MiniMax-M3.1-Flash requires low, medium, high, xhigh or max reasoning effort")
+	if MiniMaxAlwaysReasons(request.Model) && !miniMaxEffortSupported(request.ReasoningEffort) {
+		return MiniMaxChatRequest{}, fmt.Errorf("%s requires low, medium, high, xhigh or max reasoning effort", request.Model)
 	}
 	if request.N != nil && *request.N > 1 {
 		return MiniMaxChatRequest{}, errors.New("MiniMax Chat Completions accepts only n=1")
@@ -239,10 +208,25 @@ func RenderMiniMaxChatRequest(request openaiapi.ChatCompletionRequest) (MiniMaxC
 	return result, nil
 }
 
-// Exact model contract reviewed against MiniMax's OpenAI API on 2026-11-03.
-func MiniMaxAlwaysReasons(model string) bool { return model == "MiniMax-M3.1-Flash" }
+// Reviewed against https://platform.minimax.io/docs/api-reference/text-openai-api
+// on 2026-12-14. M3 still accepts a disabled switch and ignores depth.
+func MiniMaxAlwaysReasons(model string) bool {
+	switch model {
+	case "MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash":
+		return true
+	}
+	return false
+}
 
-// M3.1 fixes these values upstream; different values would be silently ignored.
+func miniMaxEffortSupported(effort string) bool {
+	switch effort {
+	case "", "low", "medium", "high", "xhigh", "max":
+		return true
+	}
+	return false
+}
+
+// These models fix both sampling values upstream.
 func miniMaxSamplingUnsupportedFields(model string, temperature, topP *float64) []string {
 	if !MiniMaxAlwaysReasons(model) {
 		return nil

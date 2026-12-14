@@ -215,6 +215,9 @@ func openAIChatModels() []Entry {
 		builtinEntry(provider, profile, "gpt-5.6-luna", with(chat(1_050_000, 128_000), vision, structuredOutputs, reasoning)),
 		builtinEntry(provider, profile, "gpt-6-astra", withoutTools(with(chat(1_050_000, 128_000), vision, structuredOutputs, reasoning))),
 		builtinEntry(provider, profile, "gpt-6.1-sol", withoutTools(with(chat(1_050_000, 128_000), vision, structuredOutputs, reasoning))),
+		builtinEntry(provider, profile, "gpt-6.2-astra", withoutTools(with(chat(1_050_000, 128_000), vision, structuredOutputs, reasoning))),
+		builtinEntry(provider, profile, "gpt-6.2-sol", withoutTools(with(chat(1_050_000, 128_000), vision, structuredOutputs, reasoning))),
+		builtinEntry(provider, profile, "gpt-6.3-astra", withoutTools(with(chat(1_050_000, 128_000), vision, structuredOutputs, reasoning))),
 		builtinEntry(provider, profile, "gpt-6.1-terra", withoutTools(with(chat(1_050_000, 128_000), vision, structuredOutputs, reasoning))),
 		builtinEntry(provider, profile, "gpt-6-sol", with(chat(1_050_000, 128_000), vision, structuredOutputs, reasoning)),
 		builtinEntry(provider, profile, "gpt-6-luna", with(chat(1_050_000, 128_000), vision, structuredOutputs, reasoning)),
@@ -242,6 +245,9 @@ func openAIResponsesModels() []Entry {
 		builtinEntry(provider, profile, "gpt-5.6-luna", with(openAIResponses(1_050_000, 128_000), vision, structuredOutputs, reasoning)),
 		unaskedOpenAIResponsesEntry(provider, profile, "gpt-6-astra", with(openAIResponses(1_050_000, 128_000), vision, structuredOutputs, reasoning)),
 		unaskedOpenAIResponsesEntry(provider, profile, "gpt-6.1-sol", with(openAIResponses(1_050_000, 128_000), vision, structuredOutputs, reasoning)),
+		unaskedOpenAIResponsesEntry(provider, profile, "gpt-6.2-astra", with(openAIResponses(1_050_000, 128_000), vision, structuredOutputs, reasoning)),
+		unaskedOpenAIResponsesEntry(provider, profile, "gpt-6.2-sol", with(openAIResponses(1_050_000, 128_000), vision, structuredOutputs, reasoning)),
+		unaskedOpenAIResponsesEntry(provider, profile, "gpt-6.3-astra", with(openAIResponses(1_050_000, 128_000), vision, structuredOutputs, reasoning)),
 		unaskedOpenAIResponsesEntry(provider, profile, "gpt-6.1-terra", with(openAIResponses(1_050_000, 128_000), vision, structuredOutputs, reasoning)),
 		unaskedOpenAIResponsesEntry(provider, profile, "gpt-6-sol", with(openAIResponses(1_050_000, 128_000), vision, structuredOutputs, reasoning)),
 		unaskedOpenAIResponsesEntry(provider, profile, "gpt-6-luna", with(openAIResponses(1_050_000, 128_000), vision, structuredOutputs, reasoning)),
@@ -290,6 +296,8 @@ func openAIMediaModels() []Entry {
 		builtinEntry(provider, profile, "gpt-image-2", images),
 		builtinEntry(provider, profile, "gpt-image-2.5-sunburst", images),
 		builtinEntry(provider, profile, "gpt-image-2.5-flare", images),
+		builtinEntry(provider, profile, "gpt-image-2.6-sunburst", images),
+		builtinEntry(provider, profile, "gpt-image-2.6-flare", images),
 		builtinEntry(provider, profile, "gpt-transcribe", transcriptions),
 		builtinEntry(provider, profile, "whisper-1", transcriptions),
 		builtinEntry(provider, profile, "gpt-4o-transcribe", transcriptions),
@@ -370,6 +378,11 @@ func anthropicModels() []Entry {
 	}
 	return []Entry{
 		builtinEntry(provider, profile, "claude-fable-5", claude(1_000_000, 128_000)),
+		builtinEntry(provider, profile, "claude-fable-5-1", claude(1_000_000, 128_000)),
+		builtinEntry(provider, profile, "claude-fable-5-2", claude(1_000_000, 128_000)),
+		builtinEntry(provider, profile, "claude-opus-5-5", claude(1_000_000, 128_000)),
+		builtinEntry(provider, profile, "claude-sonnet-5-5", claude(1_000_000, 128_000)),
+		builtinEntry(provider, profile, "claude-haiku-5-5", claude(1_000_000, 128_000)),
 		builtinEntry(provider, profile, "claude-opus-5", claude(1_000_000, 128_000)),
 		builtinEntry(provider, profile, "claude-sonnet-5", claude(1_000_000, 128_000)),
 		builtinEntry(provider, profile, "claude-opus-4-8", claude(1_000_000, 128_000)),
@@ -385,7 +398,7 @@ func anthropicModels() []Entry {
 // mainland ones — so the entries are not region-scoped; only the connection's
 // base URL is.
 //
-// The metered API is MiniMax-M3 alone. The M2 line (M2, M2.1, M2.5, M2.7 and
+// On the metered API the M2 line (M2, M2.1, M2.5, M2.7 and
 // their -highspeed variants) was retired: measured 2026-10-24 on an
 // international account, every one of the seven answers 404 "The model ... is
 // no longer available" on /v1/chat/completions, /anthropic/v1/messages and
@@ -437,10 +450,16 @@ func minimaxModels() []Entry {
 	// window, and that reads as a missing row rather than a model that can emit
 	// its whole window.
 	const m2Context int64 = 204_800
-	m31 := builtinEntry(provider, domain.ProfileMiniMaxChat, "MiniMax-M3.1-Flash", with(openAIChat(m3Context, m3Output), reasoning, vision))
-	m31.ReasonsUnasked = true
+	// M4 publishes a 1M context. Do not copy M3's output bound to M4.
+	alwaysThinking := func(model string, output int64) Entry {
+		entry := builtinEntry(provider, domain.ProfileMiniMaxChat, model, with(openAIChat(1_000_000, output), reasoning, vision))
+		entry.ReasonsUnasked = compatibility.MiniMaxAlwaysReasons(model)
+		return entry
+	}
 	entries := []Entry{
-		m31,
+		alwaysThinking("MiniMax-M3.1-Flash", m3Output),
+		alwaysThinking("MiniMax-M4", 0),
+		alwaysThinking("MiniMax-M4-Highspeed", 0),
 		// M3 sees images and can be asked not to think.
 		builtinEntry(provider, domain.ProfileMiniMaxAnthropicMessages, "MiniMax-M3", with(anthropicChat(m3Context, m3Output), reasoning, vision)),
 		builtinEntry(provider, domain.ProfileMiniMaxChat, "MiniMax-M3", with(openAIChat(m3Context, m3Output), reasoning, vision)),
@@ -656,11 +675,8 @@ func kimiCodeModel(contextTokens int64) domain.ProviderCapabilities {
 // No context or output window is inferred where the documents do not state a
 // stable per-model value.
 //
-// GLM-5.3 and GLM-5.3-Flash are marked ReasonsUnasked because their documented
-// thinking contract only permits enabled. GLM-5.2 can disable thinking and is
-// therefore not marked. Earlier models are not credited with portable
-// reasoning: their boolean thinking switch cannot preserve Halro's effort
-// ladder exactly.
+// The renderer supplies the default reasoning behavior for each profile.
+// Older models with only a boolean switch cannot preserve an effort ladder.
 func bigModelModels() []Entry {
 	const provider = domain.ProviderBigModel
 	base := domain.ProviderCapabilities{
@@ -686,11 +702,11 @@ func bigModelModels() []Entry {
 				Chat: true, Streaming: true, StreamUsage: true, Vision: true, FetchedImage: true,
 			}
 			switch model {
-			case "glm-5.3-flash", "glm-4.6v", "glm-4.6v-flash", "glm-4.6v-flashx",
+			case "glm-5.4", "glm-5.3-flash", "glm-5.3-flashx", "glm-4.6v", "glm-4.6v-flash", "glm-4.6v-flashx",
 				"autoglm-phone", "autoglm-phone-multilingual":
 				capabilities.Tools = true
 			}
-			if model == "glm-5.3-flash" {
+			if model == "glm-5.4" || model == "glm-5.3-flash" || model == "glm-5.3-flashx" {
 				capabilities.Reasoning = true
 			}
 			entry := builtinEntry(provider, profile, model, capabilities)
@@ -709,7 +725,7 @@ func bigModelModels() []Entry {
 		"glm-4-flash-250414", "glm-4-flashx-250414",
 	})
 	entries = append(entries, visionModels(cn, []string{
-		"glm-5.3-flash", "glm-5v-turbo", "glm-4.6v", "autoglm-phone",
+		"glm-5.4", "glm-5.3-flash", "glm-5.3-flashx", "glm-5v-turbo", "glm-4.6v", "autoglm-phone",
 		"glm-4.6v-flash", "glm-4.6v-flashx", "glm-4v-flash",
 		"glm-4.1v-thinking-flashx", "glm-4.1v-thinking-flash",
 	})...)
@@ -717,43 +733,21 @@ func bigModelModels() []Entry {
 		builtinEntry(provider, cn, "embedding-3", domain.ProviderCapabilities{Embeddings: true, MaxContextTokens: 3_072}),
 		builtinEntry(provider, cn, "embedding-2", domain.ProviderCapabilities{Embeddings: true, MaxContextTokens: 512}),
 	)
-	// The GLM Coding Plan, measured against a real subscription on 2026-09-09.
-	//
-	// Two entries and not the ten its /models route lists, because the route is
-	// the general catalogue echoed on the coding path: every other identifier is
-	// answered by one of these two. Enumeration still comes from the upstream, as
-	// it does for every profile — this table only says what a known model does
-	// here, so a model the plan gains later appears in the picker and is declared
-	// or detected rather than waiting for a Halro release.
-	//
-	// Both reason unconditionally: `thinking: {"type": "disabled"}` was sent and
-	// ignored. No vision on either — glm-5.3-flash carries it on the general
-	// profiles and it was not measured here, and a capability is per (profile,
-	// model), not per model.
-	coding := domain.ProfileBigModelCNCodingChat
-	codingSet := domain.ProviderCapabilities{
-		Chat: true, Streaming: true, StreamUsage: true, Tools: true,
-		JSONObject: true, Reasoning: true,
-	}
-	for _, model := range []string{"glm-5.3", "glm-5.3-flash"} {
-		entry := builtinEntry(provider, coding, model, codingSet)
-		entry.ReasonsUnasked = compatibility.BigModelReasonsUnasked(coding, model)
-		entries = append(entries, entry)
-	}
-	// The international plan is registered from Z.AI's first-party contract,
-	// not from a live subscription. Z.AI currently names these two models as the
-	// plan's actual targets and documents older identifiers as aliases routed to
-	// one of them. Only the actual targets are seeded; dynamic enumeration may
-	// still expose aliases, and the substitution guard keeps their probe evidence
-	// from being attributed to the alias.
-	globalCoding := domain.ProfileBigModelGlobalCodingChat
-	globalCodingSet := domain.ProviderCapabilities{
-		Chat: true, Streaming: true, Tools: true, Reasoning: true,
-	}
-	for _, model := range []string{"glm-5.3", "glm-5.3-flash"} {
-		entry := builtinEntry(provider, globalCoding, model, globalCodingSet)
-		entry.ReasonsUnasked = compatibility.BigModelReasonsUnasked(globalCoding, model)
-		entries = append(entries, entry)
+	// The 2026-09-09 mainland subscription measurement covered only the
+	// 5.3 pair. Keep those extra claims scoped to those targets. The 5.4
+	// entry on both plans comes from the December regional docs. FlashX
+	// belongs to the general API. Account availability still comes from /models.
+	for _, profile := range []domain.ProviderProfileID{domain.ProfileBigModelCNCodingChat, domain.ProfileBigModelGlobalCodingChat} {
+		for _, model := range []string{"glm-5.4", "glm-5.3", "glm-5.3-flash"} {
+			caps := domain.ProviderCapabilities{Chat: true, Streaming: true, Tools: true, Reasoning: true}
+			if profile == domain.ProfileBigModelCNCodingChat && model != "glm-5.4" {
+				caps.StreamUsage = true
+				caps.JSONObject = true
+			}
+			entry := builtinEntry(provider, profile, model, caps)
+			entry.ReasonsUnasked = compatibility.BigModelReasonsUnasked(profile, model)
+			entries = append(entries, entry)
+		}
 	}
 	entries = append(entries, text(global, []string{
 		"glm-5.3", "glm-5.2", "glm-5.1", "glm-5", "glm-4.7",
@@ -762,7 +756,7 @@ func bigModelModels() []Entry {
 		"glm-4-32b-0414-128k",
 	})...)
 	entries = append(entries, visionModels(global, []string{
-		"glm-5.3-flash", "glm-4.6v", "autoglm-phone-multilingual",
+		"glm-5.4", "glm-5.3-flash", "glm-5.3-flashx", "glm-4.6v", "autoglm-phone-multilingual",
 		"glm-4.6v-flash", "glm-4.6v-flashx", "glm-4.5v",
 	})...)
 	return entries

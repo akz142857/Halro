@@ -230,3 +230,22 @@ func mantleMessagesCall() provider.NativeMessageCall {
 	payload := []byte(`{"model":"public","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`)
 	return provider.NativeMessageCall{RequestID: "req_1", ProviderModel: "anthropic.claude-test", Version: anthropicapi.SupportedVersion, Payload: payload}
 }
+
+func TestMantleReviewedClaudeModelsPreserveCurrentVersion(t *testing.T) {
+	for _, model := range []string{"global.anthropic.claude-fable-5-2", "anthropic.claude-opus-5-5", "anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5", "anthropic.claude-future"} {
+		t.Run(model, func(t *testing.T) {
+			adapter := newMantleMessagesAdapter(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected network request") }, "")
+			call := mantleMessagesCall()
+			call.ProviderModel = model
+			call.Version = anthropicapi.CurrentVersion
+			request, err := adapter.request(context.Background(), call, call.Payload, false)
+			if model == "anthropic.claude-future" {
+				if err == nil {
+					t.Fatal("accepted unreviewed ID")
+				}
+			} else if err != nil || request.Header.Get("anthropic-version") != call.Version {
+				t.Fatalf("version lost: %v", err)
+			}
+		})
+	}
+}

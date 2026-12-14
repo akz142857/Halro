@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/akz142857/Halro/internal/anthropicapi"
+	"github.com/akz142857/Halro/internal/compatibility"
 	anthropicwire "github.com/akz142857/Halro/internal/compatibility/anthropic"
 	openaiwire "github.com/akz142857/Halro/internal/compatibility/openai"
 	"github.com/akz142857/Halro/internal/domain"
@@ -479,12 +480,19 @@ func (adapter *Adapter) probeModelCatalog(ctx context.Context) error {
 	return nil
 }
 
+func (adapter *Adapter) renderPortable(request semantic.GenerateRequest, model string) (anthropicapi.MessageRequest, error) {
+	if compatibility.RequiresNativeThinking(adapter.profileID, model) {
+		return anthropicapi.MessageRequest{}, errors.New("signed thinking requires native Messages")
+	}
+	return anthropicwire.RenderPortableRequest(request, model)
+}
+
 func (adapter *Adapter) Chat(ctx context.Context, call provider.ChatCall) (openaiapi.ChatCompletionResponse, error) {
 	canonical, err := openaiwire.DecodeGenerate(call.Request)
 	if err != nil {
 		return openaiapi.ChatCompletionResponse{}, badRequest("decode portable request", err)
 	}
-	request, err := anthropicwire.RenderPortableRequest(canonical, call.ProviderModel)
+	request, err := adapter.renderPortable(canonical, call.ProviderModel)
 	if err != nil {
 		return openaiapi.ChatCompletionResponse{}, badRequest("render Anthropic request", err)
 	}
@@ -514,7 +522,7 @@ func (adapter *Adapter) ChatStream(ctx context.Context, call provider.ChatCall, 
 	if err != nil {
 		return nil, badRequest("decode portable stream request", err)
 	}
-	request, err := anthropicwire.RenderPortableRequest(canonical, call.ProviderModel)
+	request, err := adapter.renderPortable(canonical, call.ProviderModel)
 	if err != nil {
 		return nil, badRequest("render Anthropic stream request", err)
 	}
@@ -678,7 +686,10 @@ func (adapter *Adapter) requestTo(ctx context.Context, call provider.NativeMessa
 		case string(domain.ProviderAnthropic):
 		case string(domain.ProviderBedrock):
 			switch call.ProviderModel {
-			case "anthropic.claude-opus-4-7", "anthropic.claude-opus-4-8", "anthropic.claude-fable-5", "anthropic.claude-opus-5", "anthropic.claude-sonnet-5":
+			case "anthropic.claude-opus-4-7", "anthropic.claude-opus-4-8", "anthropic.claude-fable-5",
+				"anthropic.claude-opus-5", "anthropic.claude-sonnet-5",
+				"global.anthropic.claude-fable-5-2", "anthropic.claude-opus-5-5",
+				"anthropic.claude-sonnet-5-5", "anthropic.claude-haiku-5-5":
 			default:
 				return nil, badRequest("anthropic-version 2026-10-21 requires a reviewed Claude 4.7 or later Bedrock model", nil)
 			}

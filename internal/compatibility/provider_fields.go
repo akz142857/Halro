@@ -683,7 +683,7 @@ func UnsupportedGenerateFieldsForTarget(profileID domain.ProviderProfileID, prov
 		targetFields = GeminiTargetUnsupportedGenerateFields(providerModel, request)
 	} else if profileID == domain.ProfileMiniMaxChat && MiniMaxAlwaysReasons(providerModel) {
 		targetFields = miniMaxSamplingUnsupportedFields(providerModel, request.Temperature, request.TopP)
-		if request.ReasoningEffort == "none" || request.ReasoningEffort == "minimal" {
+		if !miniMaxEffortSupported(request.ReasoningEffort) {
 			targetFields = append(targetFields, "reasoning_effort")
 		}
 		if request.VisibleOutputTokenLimit != nil {
@@ -697,6 +697,9 @@ func UnsupportedGenerateFieldsForTarget(profileID domain.ProviderProfileID, prov
 			Temperature: request.Temperature != nil, TopP: request.TopP != nil,
 			TemperatureValue: request.Temperature, TopPValue: request.TopP,
 		})
+	}
+	if RequiresNativeThinking(profileID, providerModel) {
+		targetFields = append(targetFields, "signed thinking requires native Messages")
 	}
 	if len(targetFields) == 0 {
 		return unsupported

@@ -427,3 +427,19 @@ func TestAnthropicRetryAfterFollowsTheSharedRule(t *testing.T) {
 		}
 	}
 }
+
+func TestPortableSignedThinkingIsRefusedBeforeProviderIO(t *testing.T) {
+	adapter := newTestAdapter(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected provider call") })
+	for _, model := range []string{"claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5"} {
+		call := provider.ChatCall{ProviderModel: model, Request: openaiapi.ChatCompletionRequest{Model: "public", Messages: []openaiapi.Message{{Role: "user", Content: openaiapi.TextContent("hi")}}}}
+		_, unary := adapter.Chat(context.Background(), call)
+		call.Request.Stream = true
+		_, stream := adapter.ChatStream(context.Background(), call, func(semantic.Event) error { return nil })
+		for _, err := range []error{unary, stream} {
+			var classified *provider.Error
+			if !errors.As(err, &classified) || classified.Class != provider.ErrorBadRequest || classified.Cause == nil || !strings.Contains(classified.Cause.Error(), "native Messages") {
+				t.Fatalf("%s: %v", model, err)
+			}
+		}
+	}
+}

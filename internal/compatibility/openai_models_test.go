@@ -16,6 +16,9 @@ func TestOpenAIReviewedModelParameterContracts(t *testing.T) {
 		tools         bool
 		want          []string
 	}{
+		{"gpt-6.3-astra", "none", true, []string{"reasoning_effort", "tools"}},
+		{"gpt-6.2-astra", "high", true, []string{"tools"}},
+		{"gpt-6.2-sol", "minimal", true, []string{"reasoning_effort", "tools"}},
 		{"gpt-6.1-sol", "none", true, []string{"reasoning_effort", "tools"}},
 		{"gpt-6.1-sol", "max", true, []string{"tools"}},
 		{"gpt-6-sol", "none", true, nil},
@@ -33,15 +36,17 @@ func TestOpenAIReviewedModelParameterContracts(t *testing.T) {
 			t.Errorf("%s/%s: %v want %v", test.model, test.effort, fields, test.want)
 		}
 	}
-	request := semantic.GenerateRequest{ReasoningEffort: "high", Tools: []semantic.Tool{{Name: "ping"}}}
-	if fields := OpenAITargetUnsupportedGenerateFields(domain.ProfileOpenAIResponses, "gpt-6.1-sol", request); len(fields) > 0 {
-		t.Fatal(fields)
-	}
-	request.Temperature = &temperature
-	request.TopP = &temperature
-	request.VisibleOutputTokenLimit = &limit
-	fields := OpenAITargetUnsupportedGenerateFields(domain.ProfileOpenAIResponses, "gpt-6.1-sol", request)
-	if !slices.Equal(fields, []string{"temperature", "top_p", "max_tokens"}) {
-		t.Fatal(fields)
+	for _, model := range []string{"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol"} {
+		request := semantic.GenerateRequest{ReasoningEffort: "high", Tools: []semantic.Tool{{Name: "ping"}}}
+		if fields := OpenAITargetUnsupportedGenerateFields(domain.ProfileOpenAIResponses, model, request); len(fields) > 0 {
+			t.Fatal(fields)
+		}
+		request.Temperature = &temperature
+		request.TopP = &temperature
+		request.VisibleOutputTokenLimit = &limit
+		fields := OpenAITargetUnsupportedGenerateFields(domain.ProfileOpenAIResponses, model, request)
+		if !slices.Equal(fields, []string{"temperature", "top_p", "max_tokens"}) {
+			t.Fatal(fields)
+		}
 	}
 }
