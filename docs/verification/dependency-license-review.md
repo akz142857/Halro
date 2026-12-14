@@ -134,14 +134,14 @@ is linked into the Go runtime.
 
 | Package | Version | License |
 |---|---:|---|
-| `@hookform/resolvers` | 7.0.6 | MIT |
-| `@tanstack/react-query` | 5.107.1 | MIT |
-| `i18next` | 27.1.3 | MIT |
+| `@hookform/resolvers` | 7.0.12 | MIT |
+| `@tanstack/react-query` | 5.108.6 | MIT |
+| `i18next` | 27.2.11 | MIT |
 | `qrcode` | 1.5.4 | MIT |
 | `react` | 19.3.1 | MIT |
 | `react-dom` | 19.3.1 | MIT |
-| `react-hook-form` | 7.92.0 | MIT |
-| `react-i18next` | 18.0.2 | MIT |
+| `react-hook-form` | 7.93.0 | MIT |
+| `react-i18next` | 18.0.3 | MIT |
 | `uplot` | 1.6.32 | MIT |
 | `zod` | 4.6.7 | MIT |
 
@@ -666,6 +666,8 @@ The 2026-12-14 Go refresh (#565) updates the AWS SDK and Smithy, Parquet, bbolt,
 LZ4 v4.1.35 includes an additional BSD-2-Clause notice for Yann Collet.
 Both LZ4 notices are included in THIRD_PARTY_NOTICES.md.
 
+The 2026-12-14 Admin update (#562) keeps all direct runtime dependencies MIT. The lock adds two optional development bindings for WASI and Windows under MIT. The embedded console was rebuilt with Node 22.
+
 ## Drift gate
 
 The 2026-11-09 console preview update adds only the `preview:console` script
@@ -679,8 +681,8 @@ document is deliberately refreshed with the new inventory and hashes.
 
 - `go.mod`: `2021358bc0b4b2544b58409353ae6f2de3e7828c`
 - `go.sum`: `e34282c604e6e4e53aaf93232fe0346d5961f4fb`
-- `web/package.json`: `959bc77165b8b88c998944fdf1e2c5745471e366`
-- `web/package-lock.json`: `81954dd63d0df3d09edf4ff35b9fa0921406f5bf`
+- `web/package.json`: `b3aeaece179cd0a32a40e9c29da28face196af94`
+- `web/package-lock.json`: `eacd6fa05b26f0bbe47d3d84e916a2b00922854c`
 - `tests/compatibility/go/go.mod`: `dcd748f8c9de07f96d3684a44c46171deb03ab70`
 - `tests/compatibility/go/go.sum`: `9a8d56b6c70b6587958234bfb531d3320ff52b34`
 - `tests/compatibility/node/package.json`: `c22d59a568206a08fb5899d0f797843a361130e1`
