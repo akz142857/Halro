@@ -461,9 +461,13 @@ func TestRefusalCleanupSharesCommitWithoutErasingSuccessors(t *testing.T) {
 		{func() error { return s.ReleaseInferenceReservation(ctx, project.ID, "reclaimed", 1) }, ErrRevisionConflict},
 		{func() error { return s.ReleaseInferenceReservation(ctx, project.ID, "gone", 1) }, ErrNotFound},
 	}
+	// Setup callers receive their results before runBatch records lastSize.
+	// Wait for that drain to finish so it cannot overwrite our scheduling hint.
+	s.batches.commit.Lock()
 	s.batches.mu.Lock()
 	s.batches.lastSize, s.batches.size, s.batches.delay = len(calls), len(calls), time.Second
 	s.batches.mu.Unlock()
+	s.batches.commit.Unlock()
 	before, head := s.MetadataWriteStats(), journalHead(t, s)
 	done := make(chan struct{}, len(calls))
 	for i, c := range calls {

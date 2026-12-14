@@ -91,7 +91,7 @@ integration instructions without exposing or creating a Gateway Key.
 Release images support `linux/amd64` and `linux/arm64`:
 
 ```bash
-docker pull ghcr.io/akz142857/halro:v0.19.0
+docker pull ghcr.io/akz142857/halro:v0.20.0
 ```
 
 Follow the [container deployment guide](docs/guides/operator-guide.md#optional-container-image)
@@ -149,7 +149,7 @@ branch identity below, while the attestation must match the **exact release comm
 (
 set -eu
 # Download all assets so the complete checksum manifest can be checked.
-gh release download v0.19.0 --repo akz142857/Halro
+gh release download v0.20.0 --repo akz142857/Halro
 : "${RELEASE_COMMIT:?Set RELEASE_COMMIT to the full SHA from the release notes}"
 COSIGN_IDENTITY='https://github.com/akz142857/Halro/.github/workflows/release.yml@refs/heads/main'
 COSIGN_ISSUER='https://token.actions.githubusercontent.com'
@@ -185,7 +185,7 @@ identity; use that release's own verification instructions.
 | Understand contracts | [API compatibility](docs/compatibility/README.md) · [Gateway correctness](docs/contracts/gateway-correctness.md) · [Audit integrity](docs/contracts/audit-integrity.md) |
 | Explore the project | [Documentation index](docs/README.md) · [Architecture decisions](docs/adr/) · [Implementation evidence](docs/milestones/implementation-status.md) |
 
-Build and start from source with Go 1.26.11+:
+Build and start from source with Go 1.26.12+:
 
 ```bash
 git clone https://github.com/akz142857/Halro.git
