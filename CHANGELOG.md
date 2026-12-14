@@ -6,6 +6,8 @@ semantic versioning.
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-14
+
 ### Changed
 
 - Use Responses for tool calls on GPT-6.3 Astra and GPT-6.2 Astra/Sol. Halro
@@ -17,6 +19,18 @@ semantic versioning.
 - Preserve reasoning depth on MiniMax M4 and M4 Highspeed Chat. Support
   GLM-5.4 on both regional APIs and Coding Plans, and GLM-5.3 FlashX on
   the general APIs. See the [model compatibility review](docs/verification/provider-api-review-2026-12.md).
+- Refresh Go and console dependencies, the OpenAI and Anthropic SDK test
+  matrix, and GitHub Actions used for builds, signing and SBOM generation.
+
+### Upgrading
+
+- Keep the existing data directory. No configuration or storage migration is
+  required from v0.20.0. Take a verified backup before upgrading. For rollback,
+  restore the pre-upgrade backup in an empty directory using v0.20.0.
+- Refresh provider models and review alias targets. For the Claude models
+  requiring native Messages, keep signed thinking blocks in tool history.
+  Move tool calls on the GPT models listed above to Responses. Check deployment
+  prices and entitlements before routing traffic to a new model.
 
 ## [0.20.0] - 2026-12-14
 
