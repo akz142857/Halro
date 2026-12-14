@@ -54,9 +54,16 @@ func TestExporterPublishesVerifiableIdempotentPartitions(t *testing.T) {
 	if err := exporter.Verify(&snapshot); err != nil {
 		t.Fatal(err)
 	}
-	report, err := exporter.Reconcile(snapshot)
+	if err := exporter.Verify(nil); err != nil {
+		t.Fatal(err)
+	}
+	source := &countedAttemptSource{AttemptSource: snapshot}
+	report, err := exporter.Reconcile(source)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if source.walks != 1 {
+		t.Fatalf("reconciliation read the attempt source %d times, want 1", source.walks)
 	}
 	if report.LedgerRecords != 2 || report.ParquetRecords != 2 ||
 		report.Missing != 0 || report.Duplicates != 0 || report.Extra != 0 {
@@ -78,6 +85,16 @@ func TestExporterPublishesVerifiableIdempotentPartitions(t *testing.T) {
 			t.Fatalf("unexpected parquet permissions: %o", info.Mode().Perm())
 		}
 	}
+}
+
+type countedAttemptSource struct {
+	AttemptSource
+	walks int
+}
+
+func (s *countedAttemptSource) AttemptsAfter(after uint64, visit func(AttemptEvent) error) error {
+	s.walks++
+	return s.AttemptSource.AttemptsAfter(after, visit)
 }
 
 func TestExporterReconciliationRejectsMissingAndDuplicateEventIDs(t *testing.T) {

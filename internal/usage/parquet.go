@@ -313,35 +313,54 @@ func (e *Exporter) LoadManifest() (Manifest, error) {
 }
 
 func (e *Exporter) Verify(source AttemptSource) error {
+	_, err := e.verify(source)
+	return err
+}
+
+// Reconcile verifies checksums, schemas, summaries, duplicate Event IDs and
+// the retained Ledger-to-Parquet set before returning explicit zero-difference
+// counts suitable for an offline release/operations gate.
+func (e *Exporter) Reconcile(source AttemptSource) (ReconciliationReport, error) {
+	if source == nil {
+		return ReconciliationReport{}, errors.New("usage reconciliation requires a Ledger attempt source")
+	}
+	return e.verify(source)
+}
+
+func (e *Exporter) verify(source AttemptSource) (ReconciliationReport, error) {
 	manifest, err := e.LoadManifest()
 	if err != nil {
-		return err
+		return ReconciliationReport{}, err
 	}
 	if !supportedManifestSchema(manifest.SchemaVersion) {
-		return fmt.Errorf("usage manifest schema version %d is not supported", manifest.SchemaVersion)
+		return ReconciliationReport{}, fmt.Errorf("usage manifest schema version %d is not supported", manifest.SchemaVersion)
 	}
 	seen := make(map[string]struct{})
-	canonicalRows := make(map[string]parquetAttempt)
+	var canonicalRows map[string]parquetAttempt
+	if source != nil {
+		canonicalRows = make(map[string]parquetAttempt)
+	}
 	var lastSequence uint64
 	var firstRetainedSequence uint64
+	var report ReconciliationReport
 	for _, entry := range manifest.Files {
 		path, err := e.safeManifestPath(entry.Path)
 		if err != nil {
-			return err
+			return ReconciliationReport{}, err
 		}
 		checksum, err := fileSHA256(path)
 		if err != nil {
-			return err
+			return ReconciliationReport{}, err
 		}
 		if checksum != entry.SHA256 {
-			return fmt.Errorf("usage parquet checksum mismatch: %s", entry.Path)
+			return ReconciliationReport{}, fmt.Errorf("usage parquet checksum mismatch: %s", entry.Path)
 		}
 		rows, readErr := readAttemptRows(path, entry.format())
 		if readErr != nil {
-			return fmt.Errorf("read usage partition %s: %w", entry.Path, readErr)
+			return ReconciliationReport{}, fmt.Errorf("read usage partition %s: %w", entry.Path, readErr)
 		}
 		if err := verifyRows(rows, entry, seen, canonicalRows); err != nil {
-			return fmt.Errorf("verify usage partition %s: %w", entry.Path, err)
+			return ReconciliationReport{}, fmt.Errorf("verify usage partition %s: %w", entry.Path, err)
 		}
 		if entry.MaxSequence > lastSequence {
 			lastSequence = entry.MaxSequence
@@ -352,69 +371,34 @@ func (e *Exporter) Verify(source AttemptSource) error {
 	}
 	if lastSequence > manifest.LastSequence ||
 		(len(manifest.Files) > 0 && lastSequence != manifest.LastSequence) {
-		return errors.New("usage manifest last sequence does not match its files")
+		return ReconciliationReport{}, errors.New("usage manifest last sequence does not match its files")
 	}
-	if source != nil {
-		// Everything the archive still holds is matched one for one, by count
-		// and by content, against the attempts the source holds in the same
-		// range.
-		expected := 0
-		if firstRetainedSequence > 0 {
-			if err := source.AttemptsAfter(firstRetainedSequence-1, func(attempt AttemptEvent) error {
-				if attempt.Sequence > manifest.LastSequence {
-					return errStopWalk
-				}
-				expected++
-				if _, exists := seen[attempt.EventID]; !exists {
-					return fmt.Errorf("usage reconciliation missing event %s", attempt.EventID)
-				}
-				if row := canonicalRows[attempt.EventID]; row.ProviderCacheWriteLongInputTokens != attempt.ProviderCacheWriteLongInputTokens ||
-					row != narrowToSchema(toParquetAttempt(attempt), row.SchemaVersion) {
-					return fmt.Errorf("usage reconciliation content mismatch for event %s", attempt.EventID)
-				}
-				return nil
-			}); err != nil && !errors.Is(err, errStopWalk) {
-				return err
-			}
-		}
-		if expected != len(seen) {
-			return fmt.Errorf("usage reconciliation mismatch: parquet=%d ledger=%d", len(seen), expected)
-		}
+	report.ParquetRecords = int64(len(seen))
+	if source == nil || firstRetainedSequence == 0 {
+		return report, nil
 	}
-	return nil
-}
 
-// Reconcile verifies checksums, schemas, summaries, duplicate Event IDs and
-// the retained Ledger-to-Parquet set before returning explicit zero-difference
-// counts suitable for an offline release/operations gate.
-func (e *Exporter) Reconcile(source AttemptSource) (ReconciliationReport, error) {
-	report := ReconciliationReport{}
-	if err := e.Verify(source); err != nil {
-		return report, err
-	}
-	manifest, err := e.LoadManifest()
-	if err != nil {
-		return report, err
-	}
-	var firstRetained uint64
-	for _, entry := range manifest.Files {
-		if err := addInt64(&report.ParquetRecords, entry.Records); err != nil {
-			return report, err
+	// Count attempts during the content check. HistoryStore authenticates and
+	// decodes each attempt it visits, so a separate count would repeat that work.
+	if err := source.AttemptsAfter(firstRetainedSequence-1, func(attempt AttemptEvent) error {
+		if attempt.Sequence > manifest.LastSequence {
+			return errStopWalk
 		}
-		if firstRetained == 0 || entry.MinSequence < firstRetained {
-			firstRetained = entry.MinSequence
+		report.LedgerRecords++
+		row, exists := canonicalRows[attempt.EventID]
+		if !exists {
+			return fmt.Errorf("usage reconciliation missing event %s", attempt.EventID)
 		}
+		if row.ProviderCacheWriteLongInputTokens != attempt.ProviderCacheWriteLongInputTokens ||
+			row != narrowToSchema(toParquetAttempt(attempt), row.SchemaVersion) {
+			return fmt.Errorf("usage reconciliation content mismatch for event %s", attempt.EventID)
+		}
+		return nil
+	}); err != nil && !errors.Is(err, errStopWalk) {
+		return ReconciliationReport{}, err
 	}
-	if firstRetained > 0 {
-		if err := source.AttemptsAfter(firstRetained-1, func(attempt AttemptEvent) error {
-			if attempt.Sequence > manifest.LastSequence {
-				return errStopWalk
-			}
-			report.LedgerRecords++
-			return nil
-		}); err != nil && !errors.Is(err, errStopWalk) {
-			return report, err
-		}
+	if report.LedgerRecords != report.ParquetRecords {
+		return ReconciliationReport{}, fmt.Errorf("usage reconciliation mismatch: parquet=%d ledger=%d", report.ParquetRecords, report.LedgerRecords)
 	}
 	return report, nil
 }
@@ -765,7 +749,9 @@ func verifyRows(rows []parquetAttempt, entry ManifestFile, seen map[string]struc
 			return fmt.Errorf("duplicate event ID %s", row.EventID)
 		}
 		seen[row.EventID] = struct{}{}
-		canonical[row.EventID] = row
+		if canonical != nil {
+			canonical[row.EventID] = row
+		}
 		if err := addInt64(&inputTokens, row.ProviderInputTokens); err != nil {
 			return err
 		}
