@@ -1,6 +1,6 @@
 # Dependency and License Review
 
-Date: 2026-11-25
+Date: 2026-12-14
 
 Halro is distributed under Apache-2.0. The source tree includes the project
 license in `LICENSE`, required attribution in `NOTICE`, and the runtime
@@ -17,17 +17,17 @@ module and lock files.
 
 | Module | Version | License | Distribution scope |
 |---|---:|---|---|
-| `github.com/aws/aws-sdk-go-v2` | 1.48.0 | Apache-2.0 | runtime |
-| `github.com/aws/aws-sdk-go-v2/config` | 1.33.19 | Apache-2.0 | runtime |
-| `github.com/aws/aws-sdk-go-v2/credentials` | 1.21.1 | Apache-2.0 | runtime |
-| `github.com/aws/aws-sdk-go-v2/service/kms` | 1.63.0 | Apache-2.0 | runtime |
-| `github.com/aws/smithy-go` | 1.28.9 | Apache-2.0 | runtime |
+| `github.com/aws/aws-sdk-go-v2` | 1.49.1 | Apache-2.0 | runtime |
+| `github.com/aws/aws-sdk-go-v2/config` | 1.33.30 | Apache-2.0 | runtime |
+| `github.com/aws/aws-sdk-go-v2/credentials` | 1.21.11 | Apache-2.0 | runtime |
+| `github.com/aws/aws-sdk-go-v2/service/kms` | 1.64.1 | Apache-2.0 | runtime |
+| `github.com/aws/smithy-go` | 1.29.0 | Apache-2.0 | runtime |
 | `github.com/go-chi/chi/v5` | 5.5.0 | MIT | runtime |
-| `github.com/google/jsonschema-go` | 0.4.3 | MIT | test/release tooling |
-| `github.com/parquet-go/parquet-go` | 0.32.0 | Apache-2.0 | runtime |
-| `go.etcd.io/bbolt` | 1.5.0 | MIT | runtime |
-| `golang.org/x/crypto` | 0.59.0 | BSD-3-Clause | runtime |
-| `golang.org/x/sys` | 0.50.0 | BSD-3-Clause | runtime |
+| `github.com/google/jsonschema-go` | 0.4.4 | MIT | test/release tooling |
+| `github.com/parquet-go/parquet-go` | 0.33.1 | Apache-2.0 | runtime |
+| `go.etcd.io/bbolt` | 1.5.1 | MIT | runtime |
+| `golang.org/x/crypto` | 0.61.0 | BSD-3-Clause | runtime |
+| `golang.org/x/sys` | 0.51.0 | BSD-3-Clause | runtime |
 | `gopkg.in/yaml.v3` | 3.0.1 | MIT and Apache-2.0 | runtime |
 
 The 2026-10-23 refresh (Dependabot #460) moves
@@ -662,6 +662,10 @@ lockfile integrity and retains byte-identical Apache-2.0 and vendored license
 files. The combined lock keeps Anthropic 1.9.0 with no transitive version changes.
 These SDKs are confined to compatibility tests.
 
+The 2026-12-14 Go refresh (#565) updates the AWS SDK and Smithy, Parquet, bbolt, compression, protobuf, x/crypto, x/sys and the test schema validator. The set of module paths and distribution scopes is unchanged.
+LZ4 v4.1.35 includes an additional BSD-2-Clause notice for Yann Collet.
+Both LZ4 notices are included in THIRD_PARTY_NOTICES.md.
+
 ## Drift gate
 
 The 2026-11-09 console preview update adds only the `preview:console` script
@@ -673,8 +677,8 @@ CI runs `scripts/check-dependency-license-review.sh`. These are Git blob hashes
 of the reviewed dependency inputs; a dependency change cannot pass until this
 document is deliberately refreshed with the new inventory and hashes.
 
-- `go.mod`: `a4a3c28618f07c0e57e1d707b2deaafd46ebd3ff`
-- `go.sum`: `fa1db6415f270cc09ab06b5b4694a1bcc78922b5`
+- `go.mod`: `2021358bc0b4b2544b58409353ae6f2de3e7828c`
+- `go.sum`: `e34282c604e6e4e53aaf93232fe0346d5961f4fb`
 - `web/package.json`: `959bc77165b8b88c998944fdf1e2c5745471e366`
 - `web/package-lock.json`: `81954dd63d0df3d09edf4ff35b9fa0921406f5bf`
 - `tests/compatibility/go/go.mod`: `dcd748f8c9de07f96d3684a44c46171deb03ab70`
