@@ -6,6 +6,58 @@ semantic versioning.
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-14
+
+### Added
+
+- Run `halro config reference` offline to print the annotated settings and
+  HA example for the installed binary. New installations start with a
+  compact version 2 configuration.
+
+### Changed
+
+- A restarting Primary in an established term can resume once one Replica
+  confirms the recovered prefix. Starting a new term at startup requires
+  all configured Replica sessions. Route writes to the sole member passing
+  `GET /health/writable`. Losing the last Replica stops new mutations.
+- Batch replicated metadata writes while keeping confirmation separate for
+  each caller. With no explicit WAL interval, balanced HA can collect a
+  burst for up to 12 ms. Existing explicit intervals still apply.
+- Preserve usage history during replay and speed up console queries. Show
+  estimated token counts and costs alongside the totals they contribute to.
+  Keep Provider and policy filters across navigation. Admin usage endpoints
+  now return HTTP 400 for duplicate parameters or malformed query encoding.
+
+### Fixed
+
+- Protect keyed inference before a billable attempt starts, settle accepted
+  work before rendering a reply and prevent duplicate terminal Ledger writes.
+  Restore interrupted requests without repricing completed attempts.
+- Distinguish missing usage counters from explicit zero, preserve cache and
+  reasoning evidence, and reserve output per Chat candidate. Stop retrying
+  a Gemini embedding array after partial execution.
+- Check duplicate JSON fields during pass-through inspection. Preserve large
+  integers in tool arguments. Reject malformed model lists and paging loops.
+- Limit concurrent Admin credential checks, discard late responses after
+  session changes and offer retry when sign-out cannot be confirmed.
+  Fix rate-limit accounting across clock changes and late reconciliations.
+
+### Upgrading
+
+- Back up the configuration, keys and data before upgrading. Standalone
+  upgrades in place. Allow time for the first start to rebuild older state
+  snapshots from the authenticated Ledger for snapshot version 3. The WAL
+  format is unchanged. Keep existing configuration and run
+  `halro config check --config ./config.yaml` before restarting.
+- Upgrade HA members in one maintenance window. Verify the writable member
+  and Replica progress before restoring traffic. To roll back, restore the
+  verified pre-upgrade backup with its matching binary, configuration and keys.
+
+### Security
+
+- Build with Go 1.26.12 to address GO-2026-7037, GO-2026-7039,
+  GO-2026-7049, GO-2026-7051 and GO-2026-7052 in the standard library.
+
 ## [0.19.0] - 2026-12-02
 
 ### Changed
@@ -3173,6 +3225,7 @@ to act on.
 - A file, batch or async creation interrupted before the provider was called can
   be retried after a restart, instead of holding its idempotency key for days.
 
+[0.20.0]: https://github.com/akz142857/Halro/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/akz142857/Halro/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/akz142857/Halro/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/akz142857/Halro/compare/v0.16.0...v0.17.0

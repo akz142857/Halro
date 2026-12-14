@@ -279,6 +279,16 @@ release. `urllib3` remains MIT licensed, the 42-package lock set is unchanged,
 and this dependency is installed only for SDK compatibility tests, not shipped
 in Halro artifacts.
 
+On 2026-12-14 the Go toolchain minimum moved to 1.26.12 for the HTTP and
+multipart findings in the release scan. Module requirements and go.sum
+are unchanged. CI, release and container builds follow the patch level.
+The external probe pins the official Bookworm multi-architecture index.
+
+On 2026-12-14 the Python compatibility lock moved filelock from 4.2.4
+to 4.3.0 for the pip-audit findings in CI run 49139232333. This remains a
+MIT-licensed test-only dependency of cachecontrol. The distributed binaries and console
+do not include it.
+
 The 2026-10-24 PR #467 CI recovery moved `filelock` in the Python compatibility lock
 from 3.32.6 to 4.2.4 (CVE-2026-112907, CVE-2026-112913 and CVE-2026-112940,
 fixed in 4.2.1). `filelock` is reached only through `cachecontrol` for `pip-audit`,
@@ -663,16 +673,16 @@ CI runs `scripts/check-dependency-license-review.sh`. These are Git blob hashes
 of the reviewed dependency inputs; a dependency change cannot pass until this
 document is deliberately refreshed with the new inventory and hashes.
 
-- `go.mod`: `c9166192bc3ee5f0c3f3d3a282a3dcc18b588b44`
+- `go.mod`: `a4a3c28618f07c0e57e1d707b2deaafd46ebd3ff`
 - `go.sum`: `fa1db6415f270cc09ab06b5b4694a1bcc78922b5`
-- `web/package.json`: `49236c2cbcd5a97c838b7f28394b60b726ce7cc0`
-- `web/package-lock.json`: `baeff00369102d4957dce996abf55bb17c1cc72e`
+- `web/package.json`: `959bc77165b8b88c998944fdf1e2c5745471e366`
+- `web/package-lock.json`: `81954dd63d0df3d09edf4ff35b9fa0921406f5bf`
 - `tests/compatibility/go/go.mod`: `dcd748f8c9de07f96d3684a44c46171deb03ab70`
 - `tests/compatibility/go/go.sum`: `9a8d56b6c70b6587958234bfb531d3320ff52b34`
 - `tests/compatibility/node/package.json`: `c22d59a568206a08fb5899d0f797843a361130e1`
 - `tests/compatibility/node/package-lock.json`: `5cee90813782deb68f5183dd98790aa91c447f6b`
 - `tests/compatibility/python/requirements.in`: `83faff2527d7acc243f2228fd1bcb3426f8ce8d1`
-- `tests/compatibility/python/requirements.txt`: `6cb02e8a11186c547815065caa42589f671f8a2e`
+- `tests/compatibility/python/requirements.txt`: `dfbe061d70dc3d5c39c5f014ae388a5471db67c8`
 
 The Python lock hash records the 2026-11-15 OpenTelemetry patch above.
 All ten hashes moved for the 2026-10-23 refreshes recorded above, and
@@ -684,7 +694,7 @@ seven-direct-package Admin UI refresh, and before that for the nine-package
 Admin UI bump,
 and before that only
 for `chore(release): v0.2.0`, again for `v0.3.0`, again for `v0.4.0`, and again
-for `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.7.1`, `v0.8.0`, `v0.8.3`, `v0.8.4`, `v0.8.5`, `v0.9.0`, `v0.9.1`, `v0.9.2`, `v0.10.0`, `v0.10.1`, `v0.11.0`, `v0.12.0`, `v0.12.1`, `v0.12.2`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, and now `v0.19.0`, each of which bumped the
+for `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.7.1`, `v0.8.0`, `v0.8.3`, `v0.8.4`, `v0.8.5`, `v0.9.0`, `v0.9.1`, `v0.9.2`, `v0.10.0`, `v0.10.1`, `v0.11.0`, `v0.12.0`, `v0.12.1`, `v0.12.2`, `v0.13.0`, `v0.14.0`, `v0.15.0`, `v0.16.0`, `v0.17.0`, `v0.18.0`, `v0.19.0`, and now `v0.20.0`, each of which bumped the
 `version`
 field in both files and changed nothing else.
 The inventory above includes the 2026-10-30 version updates and the
