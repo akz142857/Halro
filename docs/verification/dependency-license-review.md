@@ -257,7 +257,7 @@ Node lock, and `pip-audit` for the complete hashed Python lock.
 | Ecosystem | Reviewed direct dependencies | License |
 |---|---|---|
 | Go | `github.com/anthropics/anthropic-sdk-go` 1.84.0 | MIT |
-| Go | `github.com/openai/openai-go/v3` 3.88.0 | Apache-2.0 |
+| Go | `github.com/openai/openai-go/v3` 3.111.0 | Apache-2.0 |
 | Node | `@anthropic-ai/sdk` 1.3.0 | Apache-2.0 |
 | Node | `openai` 7.45.0 | Apache-2.0 |
 | Python | `anthropic` 2.3.0 | Apache-2.0 |
@@ -668,6 +668,8 @@ Both LZ4 notices are included in THIRD_PARTY_NOTICES.md.
 
 The 2026-12-14 Admin update (#562) keeps all direct runtime dependencies MIT. The lock adds two optional development bindings for WASI and Windows under MIT. The embedded console was rebuilt with Node 22.
 
+The 2026-12-14 Go compatibility update (#557) moves OpenAI to 3.111.0 with gjson, pretty and x/sync updates in the test module. It changes no runtime dependency.
+
 ## Drift gate
 
 The 2026-11-09 console preview update adds only the `preview:console` script
@@ -683,8 +685,8 @@ document is deliberately refreshed with the new inventory and hashes.
 - `go.sum`: `e34282c604e6e4e53aaf93232fe0346d5961f4fb`
 - `web/package.json`: `b3aeaece179cd0a32a40e9c29da28face196af94`
 - `web/package-lock.json`: `eacd6fa05b26f0bbe47d3d84e916a2b00922854c`
-- `tests/compatibility/go/go.mod`: `dcd748f8c9de07f96d3684a44c46171deb03ab70`
-- `tests/compatibility/go/go.sum`: `9a8d56b6c70b6587958234bfb531d3320ff52b34`
+- `tests/compatibility/go/go.mod`: `51d1d0d85a5c183ee30a66defd23b372cc6ce24a`
+- `tests/compatibility/go/go.sum`: `123c52d1e2c7017311d9568e81f9e26480e180c5`
 - `tests/compatibility/node/package.json`: `c22d59a568206a08fb5899d0f797843a361130e1`
 - `tests/compatibility/node/package-lock.json`: `5cee90813782deb68f5183dd98790aa91c447f6b`
 - `tests/compatibility/python/requirements.in`: `83faff2527d7acc243f2228fd1bcb3426f8ce8d1`
