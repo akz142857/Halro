@@ -258,7 +258,7 @@ Node lock, and `pip-audit` for the complete hashed Python lock.
 |---|---|---|
 | Go | `github.com/anthropics/anthropic-sdk-go` 1.84.0 | MIT |
 | Go | `github.com/openai/openai-go/v3` 3.111.0 | Apache-2.0 |
-| Node | `@anthropic-ai/sdk` 1.3.0 | Apache-2.0 |
+| Node | `@anthropic-ai/sdk` 1.18.0 | Apache-2.0 |
 | Node | `openai` 7.71.0 | Apache-2.0 |
 | Python | `anthropic` 2.3.0 | Apache-2.0 |
 | Python | `openai` 3.39.0 | Apache-2.0 |
@@ -672,6 +672,8 @@ The 2026-12-14 Go compatibility update (#557) moves OpenAI to 3.111.0 with gjson
 
 The 2026-12-14 Node compatibility update (#558) moves OpenAI to 7.71.0. The Apache-2.0 client remains test-only.
 
+The 2026-12-14 Node compatibility update (#559) moves the Anthropic SDK to 1.18.0. The existing standardwebhooks pin satisfies its narrower range. The SDK remains test-only.
+
 ## Drift gate
 
 The 2026-11-09 console preview update adds only the `preview:console` script
@@ -689,8 +691,8 @@ document is deliberately refreshed with the new inventory and hashes.
 - `web/package-lock.json`: `eacd6fa05b26f0bbe47d3d84e916a2b00922854c`
 - `tests/compatibility/go/go.mod`: `51d1d0d85a5c183ee30a66defd23b372cc6ce24a`
 - `tests/compatibility/go/go.sum`: `123c52d1e2c7017311d9568e81f9e26480e180c5`
-- `tests/compatibility/node/package.json`: `f1a4e15fe4df14a4299a0a4df596328847b67311`
-- `tests/compatibility/node/package-lock.json`: `e70ff85fba541b4c8eaab899365e77bebdaf7497`
+- `tests/compatibility/node/package.json`: `efe6eb5b8a662ef0f306a9842f9ce375331f1bfc`
+- `tests/compatibility/node/package-lock.json`: `ac0dbaf9631998fa1c3d20e316e5bf0445d63f7b`
 - `tests/compatibility/python/requirements.in`: `83faff2527d7acc243f2228fd1bcb3426f8ce8d1`
 - `tests/compatibility/python/requirements.txt`: `dfbe061d70dc3d5c39c5f014ae388a5471db67c8`
 
