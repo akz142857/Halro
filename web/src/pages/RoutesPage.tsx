@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { api } from "../api";
+import { ApiError, api } from "../api";
 import {
   ConfirmButton,
   EmptyState,
@@ -38,6 +38,35 @@ function routeUpdateBody(route: Route, enabled: boolean) {
   };
 }
 
+type TargetIssue = {
+  message: string;
+  requiresReplacement?: boolean;
+  action?: { href: string; label: string };
+};
+
+function TargetHelp({ issue, id, dirty }: { issue: TargetIssue; id: string; dirty?: boolean }) {
+  const { message, action } = issue;
+  return (
+    <div className="route-target-help" id={id}>
+      <span>{message}</span>
+      {action && (dirty
+        ? <a className="route-target-link" href={action.href} target="_blank" rel="noopener noreferrer">{action.label}</a>
+        : <Link className="route-target-link" href={action.href}>{action.label}</Link>)}
+    </div>
+  );
+}
+
+// A target can change after the page loads. Refresh both dependency lists
+// when the server refuses a write, including requests from the edit dialog.
+function useRefreshRouteTargets() {
+  const queryClient = useQueryClient();
+  return (error: unknown) => {
+    if (!(error instanceof ApiError) || !/^route_(deployment|provider)_/.test(error.code)) return;
+    void queryClient.invalidateQueries({ queryKey: ["deployments"] });
+    void queryClient.invalidateQueries({ queryKey: ["providers"] });
+  };
+}
+
 export function RoutesPage() {
   const { t } = useTranslation();
   const readOnly = useIsReadOnly();
@@ -59,13 +88,11 @@ export function RoutesPage() {
   // through the same full-body update rather than a second, partial one.
   const setEnabled = useMutation({
     mutationFn: (route: Route) => api.updateRoute(route.id, routeUpdateBody(route, !route.enabled), route.revision),
+    onError: useRefreshRouteTargets(),
     onSuccess: (_result, route) => {
       queryClient.invalidateQueries({ queryKey: ["routes"] });
       notify({ tone: "success", title: t(route.enabled ? "routes.notifyDisabled" : "routes.notifyEnabled"), description: route.public_model });
     },
-    // No onError: this mutation renders an ErrorState in place, which carries the
-    // reason. A second copy in the notification column says less and, on the
-    // confirm-gated path, appears above a modal whose Tab trap cannot reach it.
   });
   // Whether an alias keeps answering after this route is switched off depends
   // on what else still serves it, so the confirmation has to count — and a
@@ -91,6 +118,22 @@ export function RoutesPage() {
     () => new Map(providers.data?.items.map((item) => [item.id, item]) ?? []),
     [providers.data],
   );
+  function targetIssue(id: string): TargetIssue | undefined {
+    if (deployments.isPending || providers.isPending) return { message: t("common.loading") };
+    if (deployments.isError || providers.isError) return { message: t("routes.targetReadFailed") };
+    const deployment = deploymentByID.get(id);
+    if (!deployment) return { message: t("errors.routeDeploymentMissing"), requiresReplacement: true };
+    const provider = providerByID.get(deployment.provider_id);
+    if (!provider) return { message: t("errors.routeProviderMissing"), requiresReplacement: true };
+    if (!provider.enabled) return {
+      message: t("errors.routeProviderDisabled"),
+      action: { href: `/admin/providers#provider-${encodeURIComponent(provider.id)}`, label: t("deployments.openProviders") },
+    };
+    if (!deployment.enabled) return {
+      message: t("errors.routeDeploymentDisabled"),
+      action: { href: `/admin/deployments?q=${encodeURIComponent(id)}`, label: t("routes.openDeployments") },
+    };
+  }
   // Which projects let an application ask for an alias. It is the fact that
   // decides whether publishing one finished anything, and until now the console
   // only revealed it by refusing a delete. A failed read leaves the count
@@ -289,6 +332,8 @@ export function RoutesPage() {
               </tr>
               {group.ordered.map((route) => {
                 const deployment = deploymentByID.get(route.deployment_id);
+                const issue = !route.enabled ? targetIssue(route.deployment_id) : undefined;
+                const helpID = `route-target-help-${route.id}`;
                 // What still serves the alias once THIS row is off: the row
                 // itself is only subtracted when it was serving, so disabling a
                 // withheld route does not report the alias as going dark when a
@@ -328,6 +373,7 @@ export function RoutesPage() {
                         <small className="route-target-meta">
                           {deployment?.name || route.deployment_id} · <span className="route-id">{route.id}</span>
                         </small>
+                        {issue && <TargetHelp issue={issue} id={helpID} />}
                       </div>
                     }
                     actions={
@@ -345,7 +391,8 @@ export function RoutesPage() {
                               onConfirm={() => setEnabled.mutateAsync(route)}
                             />
                           ) : (
-                            <button className="button ghost" disabled={readOnly || setEnabled.isPending} onClick={() => setEnabled.mutate(route)}>{t("common.enable")}</button>
+                            <button className="button ghost" disabled={readOnly || setEnabled.isPending || !!issue}
+                              aria-describedby={issue ? helpID : undefined} onClick={() => setEnabled.mutate(route)}>{t("common.enable")}</button>
                           )}
                           <ConfirmButton
                             label={t("common.delete")}
@@ -365,11 +412,11 @@ export function RoutesPage() {
           </table>
         </div>
       )}
-      {creating && (
-        <RouteForm routes={routes.data?.items ?? []} deployments={deployments.data?.items ?? []} onClose={() => setCreating(false)} />
+      {creating && !deployments.isPending && (
+        <RouteForm routes={routes.data?.items ?? []} deployments={deployments.data?.items ?? []} targetIssue={targetIssue} onClose={() => setCreating(false)} />
       )}
       {editing && (
-        <RouteForm current={editing} routes={routes.data?.items ?? []} deployments={deployments.data?.items ?? []} onClose={() => setEditing(undefined)} />
+        <RouteForm current={editing} routes={routes.data?.items ?? []} deployments={deployments.data?.items ?? []} targetIssue={targetIssue} onClose={() => setEditing(undefined)} />
       )}
     </>
   );
@@ -463,17 +510,28 @@ function RouteRow({ route, target, actions }: { route: Route; target: ReactNode;
   );
 }
 
-function RouteForm({ current, routes, deployments, onClose }: { current?: Route; routes: Route[]; deployments: Deployment[]; onClose: () => void }) {
+function RouteForm({ current, routes, deployments, targetIssue, onClose }: {
+  current?: Route;
+  routes: Route[];
+  deployments: Deployment[];
+  targetIssue: (id: string) => TargetIssue | undefined;
+  onClose: () => void;
+}) {
   const { t } = useTranslation();
   const enabled = deployments.filter((item) => item.enabled || item.id === current?.deployment_id);
   // Empty rather than a guessed "chat": the field is a combobox now, and a
   // prefilled value is also a filter — it would hide every alias that does not
   // contain it, which is the opposite of offering what exists.
   const [publicModel, setPublicModel] = useState(current?.public_model ?? "");
+  // Preserve the chosen ID across refreshes, even if the target disappears.
+  // Falling back to the first option would silently reroute traffic.
   const [deploymentID, setDeploymentID] = useState(current?.deployment_id ?? enabled[0]?.id ?? "");
   const [priority, setPriority] = useState(current?.priority ?? 10);
   const [strategy, setStrategy] = useState<"ordered" | "round_robin">(current?.strategy || "ordered");
   const [routeEnabled, setRouteEnabled] = useState(current?.enabled ?? true);
+  const issue = targetIssue(deploymentID);
+  const helpID = useId();
+  const saveBlocked = !deploymentID || issue?.requiresReplacement || (routeEnabled && !!issue);
   const queryClient = useQueryClient();
   const { notify } = useNotify();
   // One key per open form: a retry after a lost response reaches the same
@@ -481,6 +539,7 @@ function RouteForm({ current, routes, deployments, onClose }: { current?: Route;
   // opens the form again and gets a new key.
   const idempotencyKey = useRef(crypto.randomUUID());
   const mutation = useMutation({
+    onError: useRefreshRouteTargets(),
     mutationFn: () => {
       const value = {
       public_model: publicModel,
@@ -501,7 +560,7 @@ function RouteForm({ current, routes, deployments, onClose }: { current?: Route;
   });
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (publicModel.trim() && deploymentID) mutation.mutate();
+    if (publicModel.trim() && !saveBlocked && !mutation.isPending) mutation.mutate();
   };
   const dirty = useDirty({ publicModel, deploymentID, priority, strategy, routeEnabled });
   const deploymentNames = useMemo(
@@ -551,7 +610,9 @@ function RouteForm({ current, routes, deployments, onClose }: { current?: Route;
   }, [routes, publicModel, current?.id, deploymentID, strategy, routeEnabled]);
   return (
     <Modal title={current ? t("routes.edit") : t("routes.createTitle")} dirty={dirty} onClose={onClose}>
-      {enabled.length === 0 ? (
+      {!deploymentID && issue && !issue.requiresReplacement ? (
+        <TargetHelp issue={issue} id={helpID} />
+      ) : !deploymentID ? (
         <div className="notice warning"><strong>{t("routes.deploymentRequired")}</strong><span>{t("routes.deploymentRequiredDescription")}</span><Link className="notice-link" href="/admin/deployments">{t("routes.openDeployments")}</Link></div>
       ) : (
         <form className="route-form" onSubmit={submit}>
@@ -572,15 +633,20 @@ function RouteForm({ current, routes, deployments, onClose }: { current?: Route;
             emptyText={t("routes.aliasNoMatches")}
             note={t("routes.publicAliasHint")}
             required
-            autoFocus
+            autoFocus={!current}
           />
           <Field label={t("routes.deployment")}>
-            <select required value={deploymentID} onChange={(event) => setDeploymentID(event.target.value)}>
+            <select required autoFocus={!!current} value={deploymentID} aria-describedby={issue ? helpID : undefined} disabled={mutation.isPending}
+              onChange={(event) => { setDeploymentID(event.target.value); mutation.reset(); }}>
+              {!enabled.some((item) => item.id === deploymentID) && (
+                <option value={deploymentID} disabled>{deploymentID}</option>
+              )}
               {enabled.map((deployment) => (
-                <option value={deployment.id} key={deployment.id}>{deployment.name} · {deployment.provider_model}</option>
+                <option value={deployment.id} key={deployment.id}>{deployment.name} · {deployment.provider_model}{!deployment.enabled && ` · ${t("common.disabled")}`}</option>
               ))}
             </select>
           </Field>
+          {issue && <TargetHelp issue={issue} id={helpID} dirty={dirty} />}
           <Field label={t("routes.routeStrategy")}>
             <select value={strategy} onChange={(event) => setStrategy(event.target.value as typeof strategy)}>
               <option value="ordered">{t("routes.ordered")}</option>
@@ -630,7 +696,9 @@ function RouteForm({ current, routes, deployments, onClose }: { current?: Route;
           <div className="form-actions sticky-form-actions">
             <div className="form-footer-state">
               <label className="form-footer-enable">
-                <input type="checkbox" aria-label={t("routes.enable")} checked={routeEnabled} onChange={(event) => setRouteEnabled(event.target.checked)} />
+                <input type="checkbox" aria-label={t("routes.enable")} checked={routeEnabled}
+                  disabled={!!issue && !routeEnabled} aria-describedby={issue ? helpID : undefined}
+                  onChange={(event) => setRouteEnabled(event.target.checked)} />
                 <span>
                   <strong>{t("routes.enable")}</strong>
                   {!routeEnabled && <small>{t("routes.disabledImpact")}</small>}
@@ -638,7 +706,7 @@ function RouteForm({ current, routes, deployments, onClose }: { current?: Route;
               </label>
             </div>
             <button type="button" className="button ghost" data-modal-close>{t("common.cancel")}</button>
-            <button className="button primary" disabled={mutation.isPending}>{current ? t("routes.save") : t("routes.createAndLoad")}</button>
+            <button className="button primary" disabled={mutation.isPending || saveBlocked}>{current ? t("routes.save") : t("routes.createAndLoad")}</button>
           </div>
         </form>
       )}

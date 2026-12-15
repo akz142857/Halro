@@ -414,4 +414,48 @@ func TestWideningDisablesTheDeploymentAndNarrowingDoesNot(t *testing.T) {
 	if widened.LastTestRevision == widened.Revision {
 		t.Fatal("the existing test did not go stale after a capability change")
 	}
+	// A disabled route can still be edited, but a stale console trying to
+	// turn it back on needs to know which dependency to repair first.
+	route, err = runtime.store.GetRoute(context.Background(), route.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit := map[string]any{
+		"public_model": route.PublicModel, "deployment_id": route.DeploymentID,
+		"priority": route.Priority + 1, "strategy": route.Strategy, "enabled": true,
+	}
+	path := "/admin/api/v1/routes/" + route.ID
+	rejected := performAdminMutation(t, runtime, cookie, csrf, http.MethodPut, path, revisionETag(route.Revision), edit)
+	if rejected.Code != http.StatusBadRequest || !bytes.Contains(rejected.Body.Bytes(), []byte("route_deployment_disabled")) {
+		t.Fatalf("enable route status=%d body=%s", rejected.Code, rejected.Body.String())
+	}
+	edit["enabled"] = false
+	saved := performAdminMutation(t, runtime, cookie, csrf, http.MethodPut, path, revisionETag(route.Revision), edit)
+	if saved.Code != http.StatusOK {
+		t.Fatalf("edit disabled route status=%d body=%s", saved.Code, saved.Body.String())
+	}
+}
+
+func TestRouteCreateIdentifiesMissingDeploymentAndDisabledProvider(t *testing.T) {
+	runtime, bootstrap := bootstrapForCapabilityTest(t)
+	cookie, csrf := loginAdminForTest(t, runtime)
+	instance, err := runtime.store.GetProvider(context.Background(), bootstrap.ProviderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance.Enabled = false
+	if _, err := runtime.store.PutProvider(context.Background(), instance, instance.Revision, nil); err != nil {
+		t.Fatal(err)
+	}
+	for id, code := range map[string]string{
+		"dep_missing":          "route_deployment_missing",
+		bootstrap.DeploymentID: "route_provider_disabled",
+	} {
+		response := performAdminMutation(t, runtime, cookie, csrf, http.MethodPost, "/admin/api/v1/routes", "", map[string]any{
+			"public_model": "another-alias", "deployment_id": id, "priority": 10, "strategy": "ordered", "enabled": true,
+		})
+		if response.Code != http.StatusBadRequest || !bytes.Contains(response.Body.Bytes(), []byte(code)) {
+			t.Fatalf("want %s, got status=%d body=%s", code, response.Code, response.Body.String())
+		}
+	}
 }

@@ -1142,7 +1142,7 @@ func (r *Runtime) createAdminRoute(writer http.ResponseWriter, request *http.Req
 	r.adminTopologyMu.Lock()
 	defer r.adminTopologyMu.Unlock()
 	if err := r.validateAdminRoute(request, route, ""); err != nil {
-		adminBadRequest(writer, err.Error())
+		adminRouteValidationError(writer, err)
 		return
 	}
 	intent, intentErr := r.newAdminAuditIntent(request, "route.create", "route", route.ID)
@@ -1208,7 +1208,7 @@ func (r *Runtime) updateAdminRoute(writer http.ResponseWriter, request *http.Req
 		return
 	}
 	if err := r.validateAdminRoute(request, route, current.ID); err != nil {
-		adminBadRequest(writer, err.Error())
+		adminRouteValidationError(writer, err)
 		return
 	}
 	if err := r.validateAliasKeepsServingProjects(request, current, route.PublicModel); err != nil {
@@ -2118,14 +2118,41 @@ func (input routeInput) route(id string, createdAt, updatedAt time.Time) domain.
 	}
 }
 
+type routeTargetError struct {
+	code, message string
+}
+
+func (e routeTargetError) Error() string { return e.message }
+
+func adminRouteValidationError(writer http.ResponseWriter, err error) {
+	var target routeTargetError
+	if errors.As(err, &target) {
+		adminBadRequestCode(writer, target.code, target.message)
+		return
+	}
+	adminBadRequest(writer, err.Error())
+}
+
 func (r *Runtime) validateAdminRoute(request *http.Request, candidate domain.Route, replacingID string) error {
 	deployment, err := r.store.GetDeployment(request.Context(), candidate.DeploymentID)
-	if err != nil || deployment.DeletedAt != nil || (candidate.Enabled && !deployment.Enabled) {
-		return errors.New("route deployment is unavailable")
+	if err != nil && !errors.Is(err, boltstore.ErrNotFound) {
+		return routeTargetError{"route_deployment_unavailable", "route deployment is unavailable"}
+	}
+	if err != nil || deployment.DeletedAt != nil {
+		return routeTargetError{"route_deployment_missing", "route deployment no longer exists; select another deployment"}
+	}
+	if candidate.Enabled && !deployment.Enabled {
+		return routeTargetError{"route_deployment_disabled", "test and enable the deployment before enabling this route"}
 	}
 	instance, err := r.store.GetProvider(request.Context(), deployment.ProviderID)
-	if err != nil || instance.DeletedAt != nil || (candidate.Enabled && !instance.Enabled) {
-		return errors.New("route deployment provider is unavailable")
+	if err != nil && !errors.Is(err, boltstore.ErrNotFound) {
+		return routeTargetError{"route_provider_unavailable", "route deployment provider is unavailable"}
+	}
+	if err != nil || instance.DeletedAt != nil {
+		return routeTargetError{"route_provider_missing", "route provider no longer exists; select another deployment"}
+	}
+	if candidate.Enabled && !instance.Enabled {
+		return routeTargetError{"route_provider_disabled", "enable the provider connection before enabling this route"}
 	}
 	if err := bedrockprovider.ValidateProfileModel(instance.ProfileID, deployment.ProviderModel); err != nil {
 		return err

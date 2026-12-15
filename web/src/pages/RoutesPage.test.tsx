@@ -516,7 +516,7 @@ describe("RoutesPage", () => {
       items: [{ id: "deployment_gpt", name: "GPT", provider_id: "provider_openai", provider_model: "gpt-5.1", enabled: true } as Deployment],
       next_cursor: "",
     });
-    vi.spyOn(api, "providers").mockResolvedValue({ items: [{ id: "provider_openai", name: "OpenAI" } as Provider], next_cursor: "" });
+    vi.spyOn(api, "providers").mockResolvedValue({ items: [{ id: "provider_openai", name: "OpenAI", enabled: true } as Provider], next_cursor: "" });
     renderPage();
 
     const row = (await screen.findByText("route_chat")).closest("tr");
@@ -580,10 +580,109 @@ describe("RoutesPage", () => {
     expect(await screen.findByText("确认禁用模型路由“chat”？该别名还有 1 条路由继续承接请求。")).toBeVisible();
   });
 
-  it("offers a disabled route the way back on", async () => {
+  function mockDisabledRoute(deployments: Deployment[], providers = [activeProvider]) {
     vi.spyOn(api, "routes").mockResolvedValue({ items: [{ ...enabledRoute(), enabled: false }], next_cursor: "" });
-    vi.spyOn(api, "deployments").mockResolvedValue({ items: [], next_cursor: "" });
-    vi.spyOn(api, "providers").mockResolvedValue({ items: [], next_cursor: "" });
+    vi.spyOn(api, "deployments").mockResolvedValue({ items: deployments, next_cursor: "" });
+    vi.spyOn(api, "providers").mockResolvedValue({ items: providers, next_cursor: "" });
+  }
+  const activeProvider = { id: "p", name: "OpenAI", enabled: true } as Provider;
+  const activeTarget = { id: "deployment_gpt", name: "GPT", provider_id: "p", provider_model: "gpt-5.1", enabled: true } as Deployment;
+  const otherTarget = { ...activeTarget, id: "other", name: "Backup" };
+
+  it("guides the blocked row and editor to the exact deployment even when the alias still serves", async () => {
+    mockDisabledRoute([{ ...activeTarget, enabled: false }, otherTarget]);
+    vi.mocked(api.routes).mockResolvedValue({ items: [
+      { ...enabledRoute(), enabled: false },
+      { ...enabledRoute(), id: "sibling", deployment_id: "other" },
+    ], next_cursor: "" });
+    const update = vi.spyOn(api, "updateRoute");
+    renderPage();
+    const row = within((await screen.findByText("route_chat")).closest("tr")!);
+    const enable = row.getByRole("button", { name: "启用" });
+    expect(enable).toBeDisabled();
+    expect(enable).toHaveAccessibleDescription(/模型部署未启用.*价格.*测试/);
+    expect(row.getByRole("link", { name: /前往模型部署/ })).toHaveAttribute("href", "/admin/deployments?q=deployment_gpt");
+    fireEvent.click(enable);
+    expect(update).not.toHaveBeenCalled();
+    fireEvent.click(row.getByRole("button", { name: "编辑" }));
+    const dialog = within(screen.getByRole("dialog"));
+    const toggle = dialog.getByLabelText("启用模型路由");
+    expect(toggle).toBeDisabled();
+    expect(dialog.getByRole("link", { name: /前往模型部署/ })).toHaveAttribute("href", "/admin/deployments?q=deployment_gpt");
+    expect(dialog.getByRole("button", { name: "保存并应用" })).toBeEnabled();
+    fireEvent.change(dialog.getByLabelText("模型部署"), { target: { value: "other" } });
+    expect(toggle).toBeEnabled();
+    expect(dialog.queryByText(/模型部署未启用/)).toBeNull();
+    fireEvent.click(toggle);
+    fireEvent.change(dialog.getByLabelText("模型部署"), { target: { value: activeTarget.id } });
+    expect(dialog.getByRole("button", { name: "保存并应用" })).toBeDisabled();
+    fireEvent.submit(toggle.closest("form")!);
+    expect(update).not.toHaveBeenCalled();
+    fireEvent.click(toggle);
+    expect(dialog.getByRole("button", { name: "保存并应用" })).toBeEnabled();
+  });
+
+  it("points to the disabled provider instead of a deployment test", async () => {
+    mockDisabledRoute([activeTarget], [{ ...activeProvider, enabled: false }]);
+    renderPage();
+    const row = within((await screen.findByText("route_chat")).closest("tr")!);
+    expect(row.getByRole("button", { name: "启用" })).toBeDisabled();
+    expect(row.getByText(/服务商连接已停用/)).toBeVisible();
+    expect(row.getByRole("link", { name: /前往服务商配置/ })).toHaveAttribute("href", "/admin/providers#provider-p");
+  });
+
+  it("distinguishes a failed provider lookup from a deleted provider", async () => {
+    mockDisabledRoute([activeTarget]);
+    vi.mocked(api.providers).mockRejectedValue(new ApiError(503, "metadata unavailable"));
+    renderPage();
+    const row = within((await screen.findByText("route_chat")).closest("tr")!);
+    expect(row.getByText(/无法确认部署或服务商状态/)).toBeVisible();
+    expect(row.queryByText(/已删除/)).toBeNull();
+    expect(row.getByRole("button", { name: "启用" })).toBeDisabled();
+  });
+
+  it("requires a different target when the provider is gone", async () => {
+    mockDisabledRoute([activeTarget], []);
+    renderPage();
+    const row = within((await screen.findByText("route_chat")).closest("tr")!);
+    expect(row.getByText(/原服务商连接已删除/)).toBeVisible();
+    fireEvent.click(row.getByRole("button", { name: "编辑" }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByLabelText("启用模型路由")).toBeDisabled();
+    expect(dialog.getByRole("button", { name: "保存并应用" })).toBeDisabled();
+  });
+
+  it("requires an explicit replacement when the original deployment is missing", async () => {
+    mockDisabledRoute([otherTarget]);
+    renderPage();
+    const row = within((await screen.findByText("route_chat")).closest("tr")!);
+    expect(row.getByText(/原模型部署已删除/)).toBeVisible();
+    fireEvent.click(row.getByRole("button", { name: "编辑" }));
+    const dialog = within(screen.getByRole("dialog"));
+    const select = dialog.getByLabelText("模型部署");
+    expect(select).toHaveValue(activeTarget.id);
+    const save = dialog.getByRole("button", { name: "保存并应用" });
+    expect(save).toBeDisabled();
+    fireEvent.change(select, { target: { value: "other" } });
+    expect(save).toBeEnabled();
+    expect(dialog.getByLabelText("启用模型路由")).toBeEnabled();
+  });
+
+  it("refreshes stale dependencies after the API rejects activation and translates the reason", async () => {
+    mockDisabledRoute([activeTarget]);
+    vi.spyOn(api, "updateRoute").mockRejectedValue(new ApiError(400, "deployment is disabled", "route_deployment_disabled"));
+    renderPage();
+    const row = within((await screen.findByText("route_chat")).closest("tr")!);
+    vi.mocked(api.deployments).mockResolvedValue({ items: [{ ...activeTarget, enabled: false }], next_cursor: "" });
+    fireEvent.click(row.getByRole("button", { name: "启用" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/模型部署未启用/);
+    expect(screen.queryByText("deployment is disabled")).toBeNull();
+    expect(await row.findByRole("link", { name: /前往模型部署/ })).toBeVisible();
+    expect(row.getByRole("button", { name: "启用" })).toBeDisabled();
+  });
+
+  it("offers a disabled route the way back on", async () => {
+    mockDisabledRoute([activeTarget]);
     const update = vi.spyOn(api, "updateRoute").mockResolvedValue({ data: enabledRoute(), etag: "\"2\"" });
     renderPage();
 

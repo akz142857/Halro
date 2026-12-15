@@ -172,6 +172,7 @@ export function DeploymentsPage() {
       {editing && providers.isSuccess && (
         <DeploymentForm
           current={editing === "new" ? undefined : editing}
+          hasActiveRoutes={editing !== "new" && (activeRouteCounts.get(editing.id) ?? 0) > 0}
           template={editing === "new" ? replacement : undefined}
           providers={providers.data?.items ?? []}
           onClose={() => { setEditing(null); setReplacement(undefined); }}
@@ -1440,11 +1441,13 @@ function deploymentProviderLabel(
 
 function DeploymentForm({
   current,
+  hasActiveRoutes,
   template,
   providers,
   onClose,
 }: {
   current?: Deployment;
+  hasActiveRoutes: boolean;
   template?: Deployment;
   providers: Provider[];
   onClose: () => void;
@@ -1731,9 +1734,14 @@ function DeploymentForm({
     mutationFn: () => current
       ? api.updateDeployment(current.id, value(), current.revision)
       : api.createDeployment(value(), idempotencyKey.current),
-    onSuccess: () => {
+    onSuccess: ({ data }) => {
       queryClient.invalidateQueries({ queryKey: ["deployments"] });
-      notify({ tone: "success", title: t(current ? "deployments.notifyUpdated" : "deployments.notifyCreated"), description: name });
+      const disabled = data?.enabled === false;
+      notify({
+        tone: disabled ? "info" : "success",
+        title: t(current ? "deployments.notifyUpdated" : "deployments.notifyCreated"),
+        description: disabled ? t("deployments.savedDisabledNext", { name }) : name,
+      });
       onClose();
     },
     onError: (error) => {
@@ -2692,7 +2700,7 @@ function DeploymentForm({
               <div className="form-footer-summary">
                 <strong>{widening ? t("deployments.expansionNeedsRevalidation") : current ? t("deployments.updateLiveWarning") : t("deployments.savedDisabled")}</strong>
                 <small>{widening
-                  ? current?.enabled ? t("deployments.expansionWhileRouted") : t("deployments.expansionSavedDisabled")
+                  ? hasActiveRoutes ? t("deployments.expansionWhileRouted") : t("deployments.expansionSavedDisabled")
                   : current ? t("deployments.updateLiveDescription") : t("deployments.savedDisabledDescription")}</small>
               </div>
               {!!saveBlockers.length && <div className="form-footer-summary" role="status">

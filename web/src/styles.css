@@ -1334,6 +1334,18 @@ th[aria-sort="ascending"] .column-sort i, th[aria-sort="descending"] .column-sor
 .route-test-status { margin-block-start: var(--space-1); }
 .route-test-status .inline-test-result { overflow: visible; overflow-wrap: anywhere; white-space: normal; }
 .route-target { display: grid; gap: var(--space-1); min-width: 0; }
+.route-target-help {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  grid-column: 1 / -1;
+  color: var(--color-status-warning-text);
+  font-size: var(--font-size-xs);
+  line-height: var(--line-height-normal);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.route-target-link { color: var(--lime); text-decoration: underline; text-underline-offset: 3px; }
 .route-target-head { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
 .route-target-name { overflow: hidden; font-size: var(--font-size-sm); font-weight: var(--font-weight-medium); text-overflow: ellipsis; white-space: nowrap; }
 .route-target-meta { overflow: hidden; color: var(--color-text-tertiary); text-overflow: ellipsis; white-space: nowrap; }
@@ -2297,6 +2309,9 @@ textarea { resize: vertical; }
 .form-footer-state { display: flex; min-width: 0; align-items: center; gap: 1rem; margin-right: auto; }
 .form-footer-state > * + * { padding-left: 1rem; border-left: 1px solid var(--line); }
 .form-footer-enable { display: flex; flex: 0 0 auto; align-items: center; gap: var(--space-3); cursor: pointer; }
+.route-form .form-footer-enable { flex-shrink: 1; min-width: 0; }
+.route-form .form-footer-enable input { flex-shrink: 0; }
+.route-form .form-footer-enable:has(input:disabled) { cursor: not-allowed; }
 .form-footer-enable input { width: 1rem; min-height: 1rem; margin: 0; accent-color: var(--color-action-primary); }
 .form-footer-summary { min-width: 0; }
 /* A checkbox that sits inside a Field, where the label is the Field's own and

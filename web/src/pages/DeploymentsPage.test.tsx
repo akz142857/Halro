@@ -186,7 +186,7 @@ describe("deployment invocation target workflow", () => {
     };
     const limitedTarget = target("catalogued-model", [variant("catalogued-model", "b-chat", catalogued)], "resolved", "Catalogued Model");
     vi.mocked(api.invocationTargets).mockResolvedValue(catalog([limitedTarget]));
-    const create = vi.spyOn(api, "createDeployment").mockResolvedValue({} as never);
+    const create = vi.spyOn(api, "createDeployment").mockResolvedValue({ data: existingDeployment, etag: '"1"' });
 
     await openCreate();
     fireEvent.change(screen.getByLabelText("部署名称"), { target: { value: "Wide runtime guard" } });
@@ -202,6 +202,7 @@ describe("deployment invocation target workflow", () => {
     fireEvent.click(screen.getByRole("button", { name: "保存为停用" }));
 
     await waitFor(() => expect(create).toHaveBeenCalledOnce());
+    expect(await screen.findByText(/“Wide runtime guard”处于停用状态/)).toHaveTextContent("价格已生效");
     expect(create).toHaveBeenCalledWith(expect.objectContaining({
       capabilities: expect.objectContaining({ max_context_tokens: 1_500_000, max_output_tokens: 1_250_000 }),
     }), expect.any(String));
@@ -289,9 +290,9 @@ describe("deployment invocation target workflow", () => {
       } as Provider],
       next_cursor: "",
     });
-    vi.mocked(api.deployments).mockResolvedValue({ items: [existingDeployment], next_cursor: "" });
+    vi.mocked(api.deployments).mockResolvedValue({ items: [{ ...existingDeployment, enabled: true }], next_cursor: "" });
     vi.spyOn(api, "deploymentPrices").mockResolvedValue({ items: [], next_cursor: "" });
-    const update = vi.spyOn(api, "updateDeployment").mockResolvedValue({} as never);
+    const update = vi.spyOn(api, "updateDeployment").mockResolvedValue({ data: existingDeployment, etag: '"2"' });
     renderPage();
 
     fireEvent.click((await screen.findAllByRole("button", { name: /^编辑/ }))[0]);
@@ -307,6 +308,7 @@ describe("deployment invocation target workflow", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "声明并保存" }));
     await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    expect(await screen.findByText(/“Deployment dep_1”处于停用状态/)).toHaveTextContent("再启用部署，最后启用路由");
     expect(update).toHaveBeenCalledWith(existingDeployment.id, expect.objectContaining({
       mode: "operator_declared", capabilities: expect.objectContaining({ files: true }),
     }), expect.anything());
@@ -326,6 +328,10 @@ describe("deployment invocation target workflow", () => {
       next_cursor: "",
     });
     vi.mocked(api.deployments).mockResolvedValue({ items: [deployment("dep_1", { enabled: true })], next_cursor: "" });
+    vi.mocked(api.routes).mockResolvedValue({
+      items: [{ id: "route_1", public_model: "chat", deployment_id: "dep_1", priority: 1, strategy: "ordered", enabled: true, revision: 1, created_at: "", updated_at: "" }],
+      next_cursor: "",
+    });
     vi.spyOn(api, "deploymentPrices").mockResolvedValue({ items: [], next_cursor: "" });
     renderPage();
 
