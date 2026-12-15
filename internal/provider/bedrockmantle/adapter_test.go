@@ -176,6 +176,58 @@ func TestResponsesAdapterUsesMantleWireAndDisablesStorage(t *testing.T) {
 	}
 }
 
+func TestMantleOpenAIReasoningOutput(t *testing.T) {
+	const body = `{
+		"id":"resp_1","object":"response","created_at":7,"status":"completed",
+		"model":"openai.gpt-5.6-sol",
+		"output":[
+			{"type":"reasoning","id":"rs_1","summary":[]},
+			{"type":"message","id":"msg_1","role":"assistant","status":"completed",
+			 "content":[{"type":"output_text","text":"hello"}]}
+		],
+		"usage":{"input_tokens":2,"output_tokens":4,"output_tokens_details":{"reasoning_tokens":3},"total_tokens":6}
+	}`
+	for _, tc := range []struct {
+		name, prefix, payload string
+		wantMalformed         bool
+	}{
+		{"OpenAI route", "openai/v1", body, false},
+		{"default route stays strict", "", body, true},
+		{"invalid reasoning", "openai/v1", strings.Replace(body, `"summary":[]`, `"role":"user"`, 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter := testAdapter(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.payload))}, nil
+			}))
+			adapter.operationPathPrefix = tc.prefix
+			got, err := adapter.Chat(context.Background(), provider.ChatCall{
+				ProviderModel: "openai.gpt-5.6-sol",
+				Request:       openaiapi.ChatCompletionRequest{Model: "responses-sol", Messages: []openaiapi.Message{{Role: "user", Content: openaiapi.TextContent("hi")}}},
+			})
+			if tc.wantMalformed {
+				var classified *provider.Error
+				if !errors.As(err, &classified) || classified.Class != provider.ErrorMalformed {
+					t.Fatalf("expected malformed response, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Choices) != 1 || got.Choices[0].Message == nil {
+				t.Fatal("missing answer")
+			}
+			msg := got.Choices[0].Message
+			if string(msg.Content) != `"hello"` || msg.ReasoningContent != "" || msg.EncryptedContent == "" {
+				t.Fatal("expected separate answer and opaque reasoning state")
+			}
+			if got.Usage == nil || got.Usage.TotalTokens != 6 || got.Usage.ReasoningTokens() != 3 {
+				t.Fatalf("unexpected usage: %+v", got.Usage)
+			}
+		})
+	}
+}
+
 func TestResponsesAdapterValidatesStreamLifecycleAndUsage(t *testing.T) {
 	adapter := testAdapter(t, roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		if request.Header.Get("Accept") != "text/event-stream" {

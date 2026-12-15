@@ -225,7 +225,13 @@ func (adapter *ResponsesAdapter) Chat(ctx context.Context, call provider.ChatCal
 	if err := json.Unmarshal(body, &wire); err != nil {
 		return openaiapi.ChatCompletionResponse{}, malformed("decode Mantle Responses result", err, true)
 	}
-	result, err := openaiwire.DecodeProviderResponse(wire)
+	// GPT models on Mantle's OpenAI route can return a reasoning item
+	// even for a plain text request with no explicit reasoning settings.
+	decode := openaiwire.DecodeProviderResponse
+	if adapter.operationPathPrefix == "openai/v1" {
+		decode = openaiwire.DecodeOpenAIProviderResponse
+	}
+	result, err := decode(wire)
 	if err != nil {
 		return openaiapi.ChatCompletionResponse{}, malformed("normalize Mantle Responses result", err, true)
 	}

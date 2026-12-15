@@ -6,6 +6,12 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- Halro now accepts reasoning items in non-streaming Bedrock Mantle
+  `/openai/v1/responses` results. Previously a valid answer could return
+  HTTP 502 even when the caller requested only text.
+
 ## [0.21.0] - 2026-12-14
 
 ### Changed
