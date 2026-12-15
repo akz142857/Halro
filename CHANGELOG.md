@@ -6,11 +6,32 @@ semantic versioning.
 
 ## [Unreleased]
 
+## [0.21.1] - 2026-12-15
+
 ### Fixed
 
 - Halro now accepts reasoning items in non-streaming Bedrock Mantle
   `/openai/v1/responses` results. Previously a valid answer could return
   HTTP 502 even when the caller requested only text.
+- The route list and editor now explain when a deployment or provider is
+  disabled or missing. Follow the link to the affected resource or select a
+  replacement. A disabled route can still be edited while its target is off.
+  The Admin API returns a specific error code if target state changes.
+
+### Changed
+
+- After saving a disabled deployment, the console explains how to restore
+  traffic. Confirm an effective price and a passing test for the current
+  revision, then enable the deployment before enabling the route.
+- Offline usage reconciliation checks retained Parquet rows and counts Ledger
+  records in one pass over the attempt source. The integrity checks and
+  on-disk formats are unchanged.
+
+### Upgrading
+
+- No reinitialization or schema migration is required from v0.21.0. Verify an
+  encrypted backup before upgrading. To roll back, restore it into an empty
+  directory with v0.21.0, the original configuration and the matching Master Key.
 
 ## [0.21.0] - 2026-12-14
 

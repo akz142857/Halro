@@ -680,7 +680,7 @@ The 2026-12-14 Python compatibility update (#561) pins OpenAI to 3.66.0 with new
 
 ## Drift gate
 
-The v0.21.0 package and lockfile edits change only the console application version. The reviewed dependency graph and distribution scope are unchanged.
+The v0.21.0 and v0.21.1 package and lockfile edits change only the console application version. The reviewed dependency graph and distribution scope are unchanged.
 
 The 2026-11-09 console preview update adds only the `preview:console` script
 to `web/package.json`. Its dependency and devDependency sections and the npm
@@ -693,8 +693,8 @@ document is deliberately refreshed with the new inventory and hashes.
 
 - `go.mod`: `2021358bc0b4b2544b58409353ae6f2de3e7828c`
 - `go.sum`: `e34282c604e6e4e53aaf93232fe0346d5961f4fb`
-- `web/package.json`: `3686d3ebf8ff35a13224575d192c5a9bd9241565`
-- `web/package-lock.json`: `a0bfd53a9ddd3a1b9ab574ba989a8210724d6183`
+- `web/package.json`: `756d113edebb544644cf0af3e145ef38639ce5cc`
+- `web/package-lock.json`: `20d66f0e96389aad36d62b04d7b6143b918f6629`
 - `tests/compatibility/go/go.mod`: `51d1d0d85a5c183ee30a66defd23b372cc6ce24a`
 - `tests/compatibility/go/go.sum`: `123c52d1e2c7017311d9568e81f9e26480e180c5`
 - `tests/compatibility/node/package.json`: `efe6eb5b8a662ef0f306a9842f9ce375331f1bfc`
