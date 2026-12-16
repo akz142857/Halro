@@ -178,7 +178,7 @@ func renderProviderResponseToolChoice(choice *semantic.ToolChoice) (json.RawMess
 }
 
 func DecodeProviderResponse(response openaiapi.Response) (semantic.GenerateResult, error) {
-	return decodeProviderResponse(response, false, DecodeResponseUsage(response.Usage))
+	return decodeProviderResponse(response, rejectReasoning, DecodeResponseUsage(response.Usage))
 }
 
 func DecodeOpenAIProviderResponse(response openaiapi.Response) (semantic.GenerateResult, error) {
@@ -188,10 +188,24 @@ func DecodeOpenAIProviderResponse(response openaiapi.Response) (semantic.Generat
 // DecodeOpenAIProviderResponseWithUsage also accepts the usage a stream has
 // already normalized for settlement, even if the output fails validation.
 func DecodeOpenAIProviderResponseWithUsage(response openaiapi.Response, usage *semantic.Usage) (semantic.GenerateResult, error) {
-	return decodeProviderResponse(response, true, usage)
+	return decodeProviderResponse(response, replayReasoning, usage)
 }
 
-func decodeProviderResponse(response openaiapi.Response, reasoning bool, usage *semantic.Usage) (semantic.GenerateResult, error) {
+type reasoningMode uint8
+
+const (
+	rejectReasoning reasoningMode = iota
+	replayReasoning
+	summaryOnly
+)
+
+// DecodeStatelessOpenAIResponse validates reasoning items without building a
+// replay envelope. Mantle accepts no replay input, even for an empty summary.
+func DecodeStatelessOpenAIResponse(response openaiapi.Response) (semantic.GenerateResult, error) {
+	return decodeProviderResponse(response, summaryOnly, DecodeResponseUsage(response.Usage))
+}
+
+func decodeProviderResponse(response openaiapi.Response, reasoning reasoningMode, usage *semantic.Usage) (semantic.GenerateResult, error) {
 	if response.ID == "" || response.Model == "" || (response.Status != "completed" && response.Status != "incomplete") {
 		return semantic.GenerateResult{}, errors.New("provider Responses result identity is invalid")
 	}
@@ -203,10 +217,13 @@ func decodeProviderResponse(response openaiapi.Response, reasoning bool, usage *
 	for outputIndex, item := range response.Output {
 		switch item.Type {
 		case "reasoning":
-			if !reasoning {
+			if reasoning == rejectReasoning {
 				return semantic.GenerateResult{}, errors.New("provider Responses reasoning is unsupported")
 			}
 			reasoningItems = append(reasoningItems, item)
+			if reasoning == summaryOnly {
+				continue
+			}
 			before := ""
 			for _, later := range response.Output[outputIndex+1:] {
 				if later.Type == "function_call" {
@@ -264,7 +281,19 @@ func decodeProviderResponse(response openaiapi.Response, reasoning bool, usage *
 			return semantic.GenerateResult{}, errors.New("provider Responses output item is unsupported")
 		}
 	}
-	if len(reasoningItems) > 0 {
+	if reasoning == summaryOnly {
+		summary, err := responseReasoningSummary(reasoningItems)
+		if err != nil {
+			return semantic.GenerateResult{}, err
+		}
+		if summary != "" {
+			message.Content = append([]semantic.Content{{Kind: semantic.ContentReasoning, Text: summary}}, message.Content...)
+		}
+		// The model can exhaust its output budget before producing visible text.
+		if len(message.Content) == 0 && response.Status == "incomplete" {
+			message.Content = []semantic.Content{{Kind: semantic.ContentText}}
+		}
+	} else if len(reasoningItems) > 0 {
 		part, err := responseReasoningContent(responseReasoningState{Items: reasoningItems, BeforeCalls: beforeCalls})
 		if err != nil {
 			return semantic.GenerateResult{}, err

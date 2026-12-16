@@ -956,7 +956,10 @@ func bedrockMantleModels() []Entry {
 			capabilities := mantleChat(model.contextTokens, model.outputTokens)
 			entries = append(entries, builtinEntry(provider, chatProfile, model.model, capabilities))
 			if model.responses {
-				entries = append(entries, builtinEntry(provider, responsesProfile, model.model, capabilities))
+				entry := builtinEntry(provider, responsesProfile, model.model, capabilities)
+				// Observed on Mantle Sol even with a plain input and no effort control.
+				entry.ReasonsUnasked = responsesProfile == domain.ProfileBedrockMantleOpenAIResponses && model.model == "openai.gpt-5.6-sol"
+				entries = append(entries, entry)
 			}
 		}
 	}

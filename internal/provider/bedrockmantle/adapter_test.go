@@ -11,7 +11,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	openaiwire "github.com/akz142857/Halro/internal/compatibility/openai"
 	"github.com/akz142857/Halro/internal/domain"
 	"github.com/akz142857/Halro/internal/openaiapi"
 	"github.com/akz142857/Halro/internal/provider"
@@ -176,8 +178,7 @@ func TestResponsesAdapterUsesMantleWireAndDisablesStorage(t *testing.T) {
 	}
 }
 
-func TestMantleOpenAIReasoningOutput(t *testing.T) {
-	const body = `{
+const mantleReasoningBody = `{
 		"id":"resp_1","object":"response","created_at":7,"status":"completed",
 		"model":"openai.gpt-5.6-sol",
 		"output":[
@@ -187,13 +188,58 @@ func TestMantleOpenAIReasoningOutput(t *testing.T) {
 		],
 		"usage":{"input_tokens":2,"output_tokens":4,"output_tokens_details":{"reasoning_tokens":3},"total_tokens":6}
 	}`
+
+func TestMantleReasoningThroughGeneration(t *testing.T) {
+	adapter := testAdapter(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(mantleReasoningBody))}, nil
+	}))
+	adapter.operationPathPrefix = "openai/v1"
+	profile, ok := provider.BuiltinProfile(domain.ProfileBedrockMantleOpenAIResponses)
+	if !ok {
+		t.Fatal("missing Mantle OpenAI Responses profile")
+	}
+	bridge, err := provider.NewLegacyAdapterBridge(adapter, profile, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, ok := bridge.Operations().Resolve(provider.OperationChat)
+	if !ok {
+		t.Fatal("missing generation operation")
+	}
+	req := openaiapi.ResponseRequest{Model: "responses-sol", Input: json.RawMessage(`"hi"`)}
+	canonical, err := openaiwire.DecodeResponseGenerate(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := op.(provider.GenerationAdapter).Generate(context.Background(), provider.GenerateCall{
+		ProviderModel: "openai.gpt-5.6-sol", Request: canonical,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := openaiwire.RenderResponseResult(result, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != "completed" || len(got.Output) != 1 || got.Output[0].Type != "message" || len(got.Output[0].Content) != 1 || got.Output[0].Content[0].Text != "hello" {
+		t.Fatal("expected only the assistant answer for an empty reasoning summary")
+	}
+	if got.Usage == nil || got.Usage.TotalTokens != 6 || got.Usage.OutputTokensDetails.ReasoningTokens != 3 {
+		t.Fatal("missing reasoning usage")
+	}
+}
+
+func TestMantleOpenAIReasoningOutput(t *testing.T) {
+	const body = mantleReasoningBody
 	for _, tc := range []struct {
-		name, prefix, payload string
-		wantMalformed         bool
+		name, prefix, payload, summary string
+		wantMalformed                  bool
 	}{
-		{"OpenAI route", "openai/v1", body, false},
-		{"default route stays strict", "", body, true},
-		{"invalid reasoning", "openai/v1", strings.Replace(body, `"summary":[]`, `"role":"user"`, 1), true},
+		{"OpenAI route", "openai/v1", body, "", false},
+		{"summary and ciphertext", "openai/v1", strings.Replace(body, `"summary":[]`, `"summary":[{"type":"summary_text","text":"summary"}],"encrypted_content":"opaque"`, 1), "summary", false},
+		{"replay state only", "openai/v1", `{"id":"resp_1","object":"response","created_at":7,"status":"completed","model":"openai.gpt-5.6-sol","output":[{"type":"reasoning","id":"rs_1","summary":[]}]}`, "", true},
+		{"default route stays strict", "", body, "", true},
+		{"invalid reasoning", "openai/v1", strings.Replace(body, `"summary":[]`, `"role":"user"`, 1), "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			adapter := testAdapter(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -218,8 +264,8 @@ func TestMantleOpenAIReasoningOutput(t *testing.T) {
 				t.Fatal("missing answer")
 			}
 			msg := got.Choices[0].Message
-			if string(msg.Content) != `"hello"` || msg.ReasoningContent != "" || msg.EncryptedContent == "" {
-				t.Fatal("expected separate answer and opaque reasoning state")
+			if string(msg.Content) != `"hello"` || msg.ReasoningContent != tc.summary || msg.EncryptedContent != "" {
+				t.Fatal("expected a stateless answer without replay state")
 			}
 			if got.Usage == nil || got.Usage.TotalTokens != 6 || got.Usage.ReasoningTokens() != 3 {
 				t.Fatalf("unexpected usage: %+v", got.Usage)
@@ -671,5 +717,69 @@ func TestMantleRetryAfterUsesTheSharedParser(t *testing.T) {
 		if !errors.As(decodeHTTPError(response, false), &classified) || !check(classified.RetryAfter) {
 			t.Errorf("Retry-After %q = %#v", value, classified)
 		}
+	}
+}
+
+func TestMantleStatelessStreamRejectsInconsistentOutput(t *testing.T) {
+	for _, tc := range []struct{ name, delta, terminal string }{
+		{"text mismatch", `{"type":"response.output_text.delta","delta":"wrong"}`, mantleReasoningBody},
+		{"summary mismatch", `{"type":"response.reasoning_summary_text.delta","delta":"wrong"}`, mantleReasoningBody},
+		{"mixed refusal", `{"type":"response.refusal.delta","delta":"no"}`, mantleReasoningBody},
+		{"changed status", "", strings.Replace(mantleReasoningBody, "completed", "incomplete", 1)},
+		{"empty completion", "", `{"id":"resp_1","model":"openai.gpt-5.6-sol","status":"completed","output":[]}`},
+		{"replay only", "", `{"id":"resp_1","model":"openai.gpt-5.6-sol","status":"completed","output":[{"id":"rs_1","type":"reasoning","summary":[]}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := responseStreamState{started: true, id: "resp_1", model: "openai.gpt-5.6-sol", openAI: &statelessStream{}, emit: func(e semantic.Event) error { return e.Validate() }}
+			if tc.delta != "" {
+				var delta openaiapi.ResponseStreamEvent
+				if err := json.Unmarshal([]byte(tc.delta), &delta); err != nil {
+					t.Fatal(err)
+				}
+				if err := state.accept(delta); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var response openaiapi.Response
+			if err := json.Unmarshal([]byte(tc.terminal), &response); err != nil {
+				t.Fatal(err)
+			}
+			err := state.accept(openaiapi.ResponseStreamEvent{Type: "response.completed", Response: &response})
+			var failure *provider.Error
+			if !errors.As(err, &failure) || failure.Class != provider.ErrorMalformed || !failure.Ambiguous || state.terminal {
+				t.Fatalf("unexpected terminal result: %v", err)
+			}
+			if response.Usage != nil && (state.usage == nil || state.usage.TotalTokens != 6) {
+				t.Fatal("terminal validation lost reported usage")
+			}
+		})
+	}
+}
+
+func TestMantleStatelessStreamPreservesUTF8(t *testing.T) {
+	var text strings.Builder
+	state := responseStreamState{started: true, id: "resp_1", model: "m", openAI: &statelessStream{}, emit: func(e semantic.Event) error {
+		if err := e.Validate(); err != nil {
+			return err
+		}
+		for _, out := range e.Outputs {
+			for _, part := range out.Content {
+				if !utf8.ValidString(part.Text) {
+					t.Fatal("split codepoint")
+				}
+				text.WriteString(part.Text)
+			}
+		}
+		return nil
+	}}
+	want := strings.Repeat("你好", 12000)
+	if err := state.accept(openaiapi.ResponseStreamEvent{Type: "response.output_text.delta", Delta: want}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.accept(openaiapi.ResponseStreamEvent{Type: "response.completed", Response: &openaiapi.Response{ID: "resp_1", Model: "m"}}); err != nil {
+		t.Fatal(err)
+	}
+	if text.String() != want {
+		t.Fatal("lost or duplicated text")
 	}
 }
