@@ -3,7 +3,10 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("verify_website_docs", Path(__file__).with_name("verify_website_docs.py"))
 docs = importlib.util.module_from_spec(SPEC)
@@ -30,6 +33,36 @@ class WebsiteDocsTests(unittest.TestCase):
 
     def test_matching_release_and_bilingual_candidate(self):
         self.assertEqual(self.validate(self.files)["result"], "verified")
+
+    def test_candidate_uses_pinned_monorepo_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            docs.git(repo, "init", "-q")
+            for name, body in self.files.items():
+                path = repo / "projects/halro/website" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(body)
+            docs.git(repo, "add", "projects")
+            docs.git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                     "commit", "-qm", "website fixture")
+            sha = docs.git(repo, "rev-parse", "HEAD").decode().strip()
+            args = SimpleNamespace(version=self.version, commit=self.commit,
+                                   website_dir=repo, website_commit=sha)
+            original = docs.git
+
+            def read(root, *cmd):
+                if root == docs.ROOT:
+                    self.assertEqual(cmd, ("show", f"{self.commit}:docs/compatibility/endpoint-manifests.json"))
+                    return self.manifest
+                return original(root, *cmd)
+
+            with patch.object(docs, "git", read):
+                result = docs.candidate(args)
+                self.assertEqual(result["website_commit"], sha)
+                self.assertEqual(result["website_path"], "projects/halro/website")
+                args.website_commit = "b" * 40
+                with self.assertRaisesRegex(ValueError, "immutable commit"):
+                    docs.candidate(args)
 
     def test_identity_requires_immutable_commit_and_version(self):
         for version, commit in (("latest", self.commit), (self.version, "main"), ("v1.2.3;bad", self.commit)):

@@ -42,7 +42,7 @@ tagged. The required exact-commit ordinary CI run separately supplies the fuzz
 jobs; the release workflow does not rerun fuzz itself.
 
 Every dispatch also requires `website_docs_commit`, the full SHA of a prepared
-Halro-website companion. The workflow verifies and builds its bilingual docs
+`nodalos-mono` companion under `projects/halro/website`. The workflow verifies and builds its bilingual docs
 before signing and publishing, then checks the actual public pages after
 publication. Follow the [website docs release procedure](../verification/website-docs-release.md)
 for preparation, deployment order and recovery. A version badge or download-page
@@ -112,9 +112,10 @@ checksums and GitHub provenance attestation bind each blob to the exact commit.
 
 Create one GitHub App installed on `akz142857/Halro`,
 `halro-ai/homebrew-tap`, `halro-ai/apt-repository`, and
-`akz142857/Halro-website`. Grant repository Contents, Issues, and Pull requests
-read/write. Store its client ID as `HALRO_RELEASE_APP_CLIENT_ID` and private key
-as `HALRO_RELEASE_APP_PRIVATE_KEY` in every participating repository. The App
+`akz142857/nodalos-mono`. The docs job needs Contents read access to
+the monorepo. APT GitOps also needs Contents and Pull requests write access
+and Actions read access there. Store the App client ID and private key in
+the repositories that mint installation tokens. The App
 token is required: pull requests created by the default workflow token do not
 start the downstream validation workflows.
 
@@ -232,10 +233,9 @@ The same least-privilege GitHub App must be installed on all four repositories:
 - `akz142857/Halro`;
 - `halro-ai/homebrew-tap`;
 - `halro-ai/apt-repository`;
-- `akz142857/Halro-website`.
+- `akz142857/nodalos-mono`.
 
-It needs repository Contents, Issues, and Pull requests read/write. Each
-repository must expose `HALRO_RELEASE_APP_CLIENT_ID` as an Actions variable and
+The three repositories that mint App tokens must expose `HALRO_RELEASE_APP_CLIENT_ID` as an Actions variable and
 `HALRO_RELEASE_APP_PRIVATE_KEY` as an Actions secret. Listing secrets shows only
 their names, never their values:
 
@@ -243,8 +243,7 @@ their names, never their values:
 for repository in \
   akz142857/Halro \
   halro-ai/homebrew-tap \
-  halro-ai/apt-repository \
-  akz142857/Halro-website
+  halro-ai/apt-repository
 do
   printf '\n%s\n' "${repository}"
   gh variable list --repo "${repository}"
@@ -278,7 +277,7 @@ commit, validate it and wait for website CI. Keep its PR unmerged until the
 release assets exist. Record its full SHA as `WEBSITE_DOCS_COMMIT`; do not commit
 that SHA back into the Halro release source and thereby change the commit it
 targets. The rehearsal needs the existing release App's contents-read access to
-`akz142857/Halro-website`, even though downstream write checks are skipped.
+`akz142857/nodalos-mono`, even though downstream write checks are skipped.
 
 Start the only supported release workflow on `main` with `dry_run=true`:
 
@@ -354,8 +353,8 @@ gh run list --repo halro-ai/homebrew-tap \
   --workflow update.yml --limit 5
 gh run list --repo halro-ai/apt-repository \
   --workflow publish.yml --limit 5
-gh run list --repo akz142857/Halro-website \
-  --workflow package-release.yml --limit 5
+gh run list --repo akz142857/nodalos-mono \
+  --workflow halro-website.yml --limit 5
 ```
 
 The expected sequence is:
@@ -364,13 +363,12 @@ The expected sequence is:
 2. Homebrew verifies the released archives, opens `package/v0.8.0`, runs macOS
    and Linuxbrew Formula CI, and auto-merges the protected pull request.
 3. APT verifies the released Debian assets, signs and publishes an immutable
-   repository snapshot, and asks Halro-website to deploy its exact image digest.
-4. Halro-website auto-merges the protected deployment pull request.
+   repository snapshot, and proposes its immutable digest in `nodalos-mono`.
+4. The APT workflow waits for GitOps PR checks and merges the deployment.
 5. APT waits for that snapshot, runs clean-host Debian and Ubuntu acceptance on
    amd64 and arm64, and waits for the matching Homebrew Formula.
-6. Only after every acceptance cell passes does Halro-website advertise the new
-   version and package channels. Integrate the prepared docs companion into that
-   website update; an advertisement-only version bump fails the docs gate.
+6. After acceptance, APT updates its version in the website distribution
+   metadata. Preserve this update when merging the docs companion.
 7. Merge and deploy the final website PR, including the real GHCR digest. The
    release's `website-acceptance` job verifies six public bilingual docs pages.
 

@@ -13,6 +13,7 @@ import time
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
+WEBSITE_PATH = "projects/halro/website"
 ENTRY_POINTS = tuple(
     f"src/content/docs/{locale}/{page}"
     for locale in ("docs", "en/docs")
@@ -82,10 +83,11 @@ def candidate(args) -> dict:
         raise ValueError("website checkout contains uncommitted changes")
     paths = ("src/config/distribution.ts", "src/data/contracts.meta.json", "src/data/endpoint-manifests.json",
              "src/data/served-profile-state.json", *ENTRY_POINTS)
-    files = {path: git(repo, "show", f"{args.website_commit}:{path}") for path in paths}
+    files = {path: git(repo, "show", f"{args.website_commit}:{WEBSITE_PATH}/{path}") for path in paths}
     manifest = git(ROOT, "show", f"{args.commit}:docs/compatibility/endpoint-manifests.json")
     result = validate_candidate(files, manifest, args.version, args.commit)
     result["website_commit"] = args.website_commit
+    result["website_path"] = WEBSITE_PATH
     return result
 
 
@@ -151,7 +153,7 @@ def main() -> int:
         command.add_argument("--commit", required=True)
         command.add_argument("--output", type=Path)
         if mode == "candidate":
-            command.add_argument("--website-dir", required=True)
+            command.add_argument("--website-dir", required=True, help="Root of the nodalos-mono checkout")
             command.add_argument("--website-commit", required=True)
         else:
             command.add_argument("--wait-seconds", type=int, default=0)

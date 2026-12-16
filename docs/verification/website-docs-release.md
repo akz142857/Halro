@@ -9,7 +9,9 @@ Historical guides retain their original version and evidence.
 
 1. Complete the Halro release preparation PR, merge it, and wait for ordinary CI
    on the exact resulting main commit. Record that full SHA as `RELEASE_COMMIT`.
-2. Create a companion PR in `akz142857/Halro-website` from its latest main. Keep
+2. Create a companion PR in `akz142857/nodalos-mono` from its latest main.
+   Website paths and Bun commands below are relative to `projects/halro/website`.
+   Set `WEBSITE_DIR` to the monorepo root for the Git-based verifier. Keep
    unrelated local changes in their original checkout. Review the release delta
    for console behavior, Providers, configuration defaults, API compatibility,
    installation, upgrade and rollback instructions. Update both languages;
@@ -60,14 +62,14 @@ gh workflow run release.yml --repo akz142857/Halro --ref main \
   -f dry_run=false
 ```
 
-The `website-docs` job checks out that website SHA, verifies release identity,
+The `website-docs` job sparsely checks out the website project at that monorepo SHA, verifies release identity,
 byte-identical API contracts and bilingual entry points, and builds the website
 including its generated-content, translation, metadata, links and release-content
 checks. `provenance` depends on it, so failure blocks signing and publication.
 The read-only `verify-release` job downloads the signed assets and run evidence
 by artifact ID, then checks the GitHub attestations, Sigstore bundles, checksums,
 and evidence inventory. Both rehearsal and publication must pass this job.
-The existing release App supplies a website-scoped, contents-read token; this
+The existing release App supplies a contents-read token scoped to `nodalos-mono`; this
 read credential is required even for a rehearsal. No website merge or deployment
 occurs in a rehearsal.
 
@@ -78,10 +80,10 @@ actual published manifest. Advertise new Homebrew/APT versions only after their
 exact-version clean-host acceptance passes. Keep a delayed channel on its last
 accepted version; it must not hold up accurate docs for the published release.
 
-Coordinate with the package workflows' website PRs. An APT deployment-only PR
-can proceed independently. A package advertisement PR that bumps the release
-identity without the prepared docs will fail the website's docs gate: integrate
-the companion and the accepted channel metadata instead of bypassing the gate.
+The APT workflow updates the snapshot deployment independently, then updates
+the APT entry in the monorepo after acceptance. Preserve that entry when
+merging the companion. Track `halro-website.yml` on the merge commit and
+confirm that the site image digest reaches the GitOps manifests.
 Run website CI on the final combined diff, merge, and wait for deployment.
 Metadata changes after preflight must preserve the validated docs; any content
 changes require renewed review and website validation.
