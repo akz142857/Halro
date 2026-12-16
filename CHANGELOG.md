@@ -6,6 +6,26 @@ semantic versioning.
 
 ## [Unreleased]
 
+## [0.21.2] - 2026-12-16
+
+### Fixed
+
+- Valid Bedrock Mantle `/openai/v1/responses` answers could still return HTTP
+  502 through the gateway or Workbench when a model supplied reasoning on
+  its own. Both streaming and non-streaming requests now preserve readable
+  summaries without forwarding opaque replay state. This also covers answers
+  that reach the output limit before producing visible text.
+- Mantle OpenAI Responses streams now recover text and summaries supplied
+  only in the final event and report refusals correctly. Conflicting final
+  output and streamed text are rejected.
+
+### Upgrading
+
+- No reinitialization or schema migration is required from v0.21.1. Verify
+  an encrypted backup before upgrading. To roll back, restore that backup
+  into an empty directory with v0.21.1, the original configuration and the
+  matching Master Key.
+
 ## [0.21.1] - 2026-12-15
 
 ### Fixed
