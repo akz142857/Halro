@@ -24,21 +24,29 @@ func ResponseReasoningContent(items []openaiapi.ResponseOutputItem) (semantic.Co
 	return responseReasoningContent(responseReasoningState{Items: items})
 }
 
+func responseReasoningSummary(items []openaiapi.ResponseOutputItem) (string, error) {
+	var text strings.Builder
+	for _, item := range items {
+		if item.Type != "reasoning" || item.Role != "" || len(item.Content) != 0 || item.CallID != "" || item.Name != "" || item.Arguments != "" || item.Action != nil {
+			return "", errors.New("invalid Responses reasoning item")
+		}
+		for _, summary := range item.Summary {
+			if summary.Type != "summary_text" {
+				return "", errors.New("unsupported Responses reasoning summary")
+			}
+			text.WriteString(summary.Text)
+		}
+	}
+	return text.String(), nil
+}
+
 func responseReasoningContent(state responseReasoningState) (semantic.Content, error) {
 	if len(state.Items) == 0 || (len(state.BeforeCalls) != 0 && len(state.BeforeCalls) != len(state.Items)) {
 		return semantic.Content{}, errors.New("invalid Responses reasoning state")
 	}
-	var text strings.Builder
-	for _, item := range state.Items {
-		if item.Type != "reasoning" || item.Role != "" || len(item.Content) != 0 || item.CallID != "" || item.Name != "" || item.Arguments != "" || item.Action != nil {
-			return semantic.Content{}, errors.New("invalid Responses reasoning item")
-		}
-		for _, summary := range item.Summary {
-			if summary.Type != "summary_text" {
-				return semantic.Content{}, errors.New("unsupported Responses reasoning summary")
-			}
-			text.WriteString(summary.Text)
-		}
+	text, err := responseReasoningSummary(state.Items)
+	if err != nil {
+		return semantic.Content{}, err
 	}
 	// Readable summaries must stay in Content.Text, where the redactor sees
 	// them. Encoding a second plaintext copy in this opaque field would bypass
@@ -58,7 +66,7 @@ func responseReasoningContent(state responseReasoningState) (semantic.Content, e
 	if len(opaque) > 64<<10 {
 		return semantic.Content{}, errors.New("Responses reasoning state exceeds limit")
 	}
-	return semantic.Content{Kind: semantic.ContentReasoning, Text: text.String(), EncryptedContent: opaque}, nil
+	return semantic.Content{Kind: semantic.ContentReasoning, Text: text, EncryptedContent: opaque}, nil
 }
 
 func decodeResponseReasoningState(part semantic.Content) (responseReasoningState, error) {

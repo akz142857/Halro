@@ -229,7 +229,7 @@ func (adapter *ResponsesAdapter) Chat(ctx context.Context, call provider.ChatCal
 	// even for a plain text request with no explicit reasoning settings.
 	decode := openaiwire.DecodeProviderResponse
 	if adapter.operationPathPrefix == "openai/v1" {
-		decode = openaiwire.DecodeOpenAIProviderResponse
+		decode = openaiwire.DecodeStatelessOpenAIResponse
 	}
 	result, err := decode(wire)
 	if err != nil {
@@ -269,7 +269,12 @@ func (adapter *ResponsesAdapter) ChatStream(ctx context.Context, call provider.C
 		return nil, malformed("Mantle Responses did not return SSE", nil, true)
 	}
 	state := responseStreamState{emit: emit}
-	decoder := sse.NewDecoder(response.Body, semantic.MaxEncodedEventBytes)
+	limit := semantic.MaxEncodedEventBytes
+	if adapter.operationPathPrefix == "openai/v1" {
+		state.openAI = &statelessStream{}
+		limit = maxResponseBytes
+	}
+	decoder := sse.NewDecoder(response.Body, limit)
 	for {
 		event, nextErr := decoder.Next()
 		if errors.Is(nextErr, io.EOF) {
@@ -367,6 +372,7 @@ func (adapter *ResponsesAdapter) operationURL(operation string) string {
 }
 
 type responseStreamState struct {
+	openAI            *statelessStream
 	emit              func(semantic.Event) error
 	id, model         string
 	created           int64
@@ -377,6 +383,11 @@ type responseStreamState struct {
 func (state *responseStreamState) accept(event openaiapi.ResponseStreamEvent) error {
 	if state.terminal {
 		return malformed("Mantle Responses event followed terminal event", nil, true)
+	}
+	if state.openAI != nil && state.started {
+		if handled, err := state.openAI.consume(state, event); handled {
+			return err
+		}
 	}
 	switch event.Type {
 	case "response.created":
@@ -403,7 +414,15 @@ func (state *responseStreamState) accept(event openaiapi.ResponseStreamEvent) er
 		}
 		usage := openaiwire.DecodeResponseUsage(event.Response.Usage)
 		state.usage = openaiwire.RenderUsage(usage)
-		if err := state.emit(semantic.Event{Kind: semantic.EventDelta, ID: state.id, Created: state.created, Model: state.model, Outputs: []semantic.OutputDelta{{Index: 0, Termination: termination, NativeTermination: event.Type}}, Translation: semantic.TranslationNone, MappingRevision: openaiwire.MappingRevision}); err != nil {
+		var final []semantic.ContentDelta
+		if state.openAI != nil {
+			var err error
+			termination, final, err = state.openAI.finish(state, event, termination)
+			if err != nil {
+				return err
+			}
+		}
+		if err := state.emit(semantic.Event{Kind: semantic.EventDelta, ID: state.id, Created: state.created, Model: state.model, Outputs: []semantic.OutputDelta{{Index: 0, Content: final, Termination: termination, NativeTermination: event.Type}}, Translation: semantic.TranslationNone, MappingRevision: openaiwire.MappingRevision}); err != nil {
 			return err
 		}
 		if usage != nil {

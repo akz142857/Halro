@@ -34,10 +34,9 @@ import "github.com/akz142857/Halro/internal/domain"
 // comments in this repository said "drops" and the whole argument for serving
 // Kimi's Responses face rested on that wrong verb.
 var providerDecodeLosesReasoning = map[domain.ProviderProfileID]bool{
-	domain.ProfileBedrockMantleResponses:       true,
-	domain.ProfileBedrockMantleOpenAIResponses: true,
-	domain.ProfileMiniMaxResponses:             true,
-	domain.ProfileKimiResponses:                true,
+	domain.ProfileBedrockMantleResponses: true,
+	domain.ProfileMiniMaxResponses:       true,
+	domain.ProfileKimiResponses:          true,
 }
 
 // northboundCannotRenderReasoning names the API faces whose result renderer has
