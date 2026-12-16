@@ -30,6 +30,12 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         prepare = self.workflow.split("\n  website-docs:\n")[0]
         self.assertIn("website_docs_commit must pin", prepare)
         candidate = self.workflow.split("\n  website-docs:\n")[1].split("\n  quality:\n")[0]
+        self.assertIn("repositories: nodalos-mono", candidate)
+        self.assertIn("repository: akz142857/nodalos-mono", candidate)
+        self.assertIn("sparse-checkout: projects/halro/website", candidate)
+        self.assertIn("path: website-docs\n", candidate)
+        self.assertIn("--website-dir website-docs ", candidate)
+        self.assertIn("halro-website-docs:check website-docs/projects/halro/website\n", candidate)
         self.assertIn("permission-contents: read", candidate)
         self.assertIn("ref: ${{ inputs.website_docs_commit }}", candidate)
         self.assertIn("verify_website_docs.py candidate", candidate)

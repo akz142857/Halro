@@ -293,7 +293,7 @@ result.
 
 ## Website docs release companion
 
-TODO — review the release delta with the Halro-website docs owner: current Chinese
+TODO — review the release delta with the docs owner for projects/halro/website in nodalos-mono: current Chinese
 and English landing/install pages, affected guides, generated API contracts,
 configuration defaults, upgrade/rollback boundaries, console and Provider changes.
 Keep historical guides on their original evidence. Do not relabel unreviewed text.

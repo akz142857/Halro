@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       website_docs_commit:
-        description: "Full SHA of the reviewed Halro-website docs candidate for this exact release commit"
+        description: "Full nodalos-mono SHA of the reviewed projects/halro/website candidate"
         required: true
         type: string
       dry_run:
@@ -151,14 +151,15 @@ jobs:
           client-id: ${{ vars.HALRO_RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.HALRO_RELEASE_APP_PRIVATE_KEY }}
           owner: akz142857
-          repositories: Halro-website
+          repositories: nodalos-mono
           permission-contents: read
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: akz142857/Halro-website
+          repository: akz142857/nodalos-mono
           ref: ${{ inputs.website_docs_commit }}
           token: ${{ steps.website-token.outputs.token }}
           path: website-docs
+          sparse-checkout: projects/halro/website
           persist-credentials: false
       - name: Verify the docs candidate against the exact Halro source
         env:
@@ -172,7 +173,7 @@ jobs:
       - name: Build both documentation languages and verify release content
         run: |
           set -euo pipefail
-          docker build --target build -t halro-website-docs:check website-docs
+          docker build --target build -t halro-website-docs:check website-docs/projects/halro/website
           docker run --rm halro-website-docs:check bun run check:release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
