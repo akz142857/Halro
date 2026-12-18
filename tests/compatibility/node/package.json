@@ -4,7 +4,7 @@
   "type": "module",
   "dependencies": {
     "@anthropic-ai/sdk": "1.18.0",
-    "openai": "7.71.0"
+    "openai": "7.74.1"
   },
   "scripts": {
     "test": "node test-sdk.mjs"
