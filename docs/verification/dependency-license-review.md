@@ -260,7 +260,7 @@ Node lock, and `pip-audit` for the complete hashed Python lock.
 | Go | `github.com/openai/openai-go/v3` 3.111.0 | Apache-2.0 |
 | Node | `@anthropic-ai/sdk` 1.24.0 | Apache-2.0 |
 | Node | `openai` 7.80.0 | Apache-2.0 |
-| Python | `anthropic` 2.18.0 | Apache-2.0 |
+| Python | `anthropic` 2.24.0 | Apache-2.0 |
 | Python | `openai` 3.74.1 | Apache-2.0 |
 | Python tooling | `pip-audit` 2.10.1 | Apache-2.0 |
 
@@ -714,6 +714,12 @@ the lock. The updated Unicode notices in jsdom and bundled dependency
 notices in TypeScript and Vite apply to development tooling. The embedded
 console was rebuilt with Node 22 from the reviewed lock.
 
+The 2026-12-29 Python compatibility update (#584) moves Anthropic from
+2.18.0 to 2.24.0. Both distribution hashes match PyPI. The SDK remains
+Apache-2.0. On macOS and Windows the new client requires truststore
+0.10.5 or later. The lock now pins 0.10.5 with verified wheel and source
+hashes and the same MIT license text. The 43 packages remain test-only.
+
 ## Drift gate
 
 The v0.21.0, v0.21.1 and v0.21.2 package and lockfile edits change only the console application version. The reviewed dependency graph and distribution scope are unchanged.
@@ -735,8 +741,8 @@ document is deliberately refreshed with the new inventory and hashes.
 - `tests/compatibility/go/go.sum`: `123c52d1e2c7017311d9568e81f9e26480e180c5`
 - `tests/compatibility/node/package.json`: `cdd0acd57910bf8ab39cd56198e44a843b540f03`
 - `tests/compatibility/node/package-lock.json`: `798b10dc2e29633d994f29b6980286ffacc32776`
-- `tests/compatibility/python/requirements.in`: `deea4a92f20c9d812874106b4c83cee01fd9c4f2`
-- `tests/compatibility/python/requirements.txt`: `be46c8d76bcb64a3fc2129e0146786e917e84e19`
+- `tests/compatibility/python/requirements.in`: `7f88c1181ed4991b8d0d653f2a5725862ef7bdb9`
+- `tests/compatibility/python/requirements.txt`: `c19bb7aab3a8545fe6a5dfa93cfe2104e09df016`
 
 The Python lock hash records the 2026-11-15 OpenTelemetry patch above.
 All ten hashes moved for the 2026-10-23 refreshes recorded above, and
