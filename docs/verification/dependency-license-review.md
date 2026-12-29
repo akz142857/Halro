@@ -134,14 +134,14 @@ is linked into the Go runtime.
 
 | Package | Version | License |
 |---|---:|---|
-| `@hookform/resolvers` | 7.0.12 | MIT |
-| `@tanstack/react-query` | 5.108.6 | MIT |
-| `i18next` | 27.2.11 | MIT |
+| `@hookform/resolvers` | 7.0.24 | MIT |
+| `@tanstack/react-query` | 5.108.9 | MIT |
+| `i18next` | 27.2.16 | MIT |
 | `qrcode` | 1.5.4 | MIT |
 | `react` | 19.3.1 | MIT |
 | `react-dom` | 19.3.1 | MIT |
-| `react-hook-form` | 7.93.0 | MIT |
-| `react-i18next` | 18.0.3 | MIT |
+| `react-hook-form` | 7.94.0 | MIT |
+| `react-i18next` | 18.0.4 | MIT |
 | `uplot` | 1.6.32 | MIT |
 | `zod` | 4.6.7 | MIT |
 
@@ -697,6 +697,23 @@ The 2026-12-29 Python compatibility update (#582) moves OpenAI from
 3.66.0 to 3.74.1. The wheel and source hashes match PyPI, the license
 remains Apache-2.0 and the transitive test pins are unchanged.
 
+The 2026-12-29 Admin UI refresh (#583) updates five direct runtime packages.
+Both `@tanstack/react-query` and its dependency `@tanstack/query-core` move
+to 5.108.9.
+All six MIT license files are byte-identical across the upgrades, verified
+against the npm archives using the lockfile integrity values. The runtime
+inventory and distribution notices remain unchanged.
+
+Compared with the lock after #579, 58 package versions change. No existing
+entry changes license or distribution scope, and none is removed. The direct
+development updates are `@types/react` 19.3.4, `jsdom` 31.3.0, `typescript`
+7.1.2 and `vite` 8.4.5. The two additions are jsdom's `character-entities`
+2.0.2 (MIT) and the optional `@typescript/typescript-android-arm64` 7.1.2
+compiler (Apache-2.0). The latter's published license and integrity match
+the lock. The updated Unicode notices in jsdom and bundled dependency
+notices in TypeScript and Vite apply to development tooling. The embedded
+console was rebuilt with Node 22 from the reviewed lock.
+
 ## Drift gate
 
 The v0.21.0, v0.21.1 and v0.21.2 package and lockfile edits change only the console application version. The reviewed dependency graph and distribution scope are unchanged.
@@ -712,8 +729,8 @@ document is deliberately refreshed with the new inventory and hashes.
 
 - `go.mod`: `2021358bc0b4b2544b58409353ae6f2de3e7828c`
 - `go.sum`: `e34282c604e6e4e53aaf93232fe0346d5961f4fb`
-- `web/package.json`: `f93006886e1cdab3d053b2adf164b8a9992eef3a`
-- `web/package-lock.json`: `76ccc87879534c72da614193e9762d780c6ad92b`
+- `web/package.json`: `f3bd5243928a33c32887481cedc1e6e507714c8f`
+- `web/package-lock.json`: `c477b1135c67d8e78e38129c9bdeb0a0422d29cb`
 - `tests/compatibility/go/go.mod`: `51d1d0d85a5c183ee30a66defd23b372cc6ce24a`
 - `tests/compatibility/go/go.sum`: `123c52d1e2c7017311d9568e81f9e26480e180c5`
 - `tests/compatibility/node/package.json`: `cdd0acd57910bf8ab39cd56198e44a843b540f03`
