@@ -6,6 +6,41 @@ semantic versioning.
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-29
+
+### Changed
+
+- When callers omit an output limit, inference uses the Project's configured
+  limit on the upstream request. Chat applies the limit to each candidate and
+  reserves the combined output budget. Deferred requests recheck the Project
+  limit when they run.
+- Refresh Go and Admin Console dependencies, the official OpenAI and Anthropic
+  SDK compatibility tests, and the GitHub App token action.
+
+### Fixed
+
+- Treat an invalid or truncated stream after upstream acceptance as an
+  uncertain execution. Keep reported usage, estimate missing counts, and stop
+  retry and fallback when the upstream may already have billed the request.
+- Keep usage archive pruning aligned with Ledger sequence order, including
+  delayed settlements across dates. Retry interrupted file cleanup and read
+  request details and dashboard totals from consistent snapshots.
+- Bind Admin Project drafts to their original revision and respect Project IDs
+  in deep links. Bind deployment preflight results to the checked draft, scope
+  model refresh results to the selected connection, and stop polling completed
+  probes. Protect imported one-time Gateway Keys as soon as they are displayed.
+- Preserve YAML values and types during `halro config migrate`, including
+  flow-style maps. Validate the migrated document before replacing the file.
+
+### Upgrading
+
+- Upgrade from v0.21.2 in place using the existing configuration and data
+  directory. Verify an encrypted backup before upgrading. Restore that backup
+  into an empty directory with v0.21.2 to roll back.
+- Upgrading does not backfill gaps left by earlier archive pruning. For an
+  affected Standalone instance with an intact Ledger, follow the documented
+  [offline archive recovery](https://github.com/akz142857/Halro/blob/v0.22.0/docs/contracts/usage-storage.md#recover-an-archive-with-a-gap-after-pruning).
+
 ## [0.21.2] - 2026-12-16
 
 ### Fixed
@@ -3298,6 +3333,10 @@ to act on.
 - A file, batch or async creation interrupted before the provider was called can
   be retried after a restart, instead of holding its idempotency key for days.
 
+[0.22.0]: https://github.com/akz142857/Halro/compare/v0.21.2...v0.22.0
+[0.21.2]: https://github.com/akz142857/Halro/compare/v0.21.1...v0.21.2
+[0.21.1]: https://github.com/akz142857/Halro/compare/v0.21.0...v0.21.1
+[0.21.0]: https://github.com/akz142857/Halro/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/akz142857/Halro/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/akz142857/Halro/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/akz142857/Halro/compare/v0.17.0...v0.18.0
