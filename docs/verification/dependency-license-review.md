@@ -17,16 +17,16 @@ module and lock files.
 
 | Module | Version | License | Distribution scope |
 |---|---:|---|---|
-| `github.com/aws/aws-sdk-go-v2` | 1.49.1 | Apache-2.0 | runtime |
-| `github.com/aws/aws-sdk-go-v2/config` | 1.33.30 | Apache-2.0 | runtime |
-| `github.com/aws/aws-sdk-go-v2/credentials` | 1.21.11 | Apache-2.0 | runtime |
-| `github.com/aws/aws-sdk-go-v2/service/kms` | 1.64.1 | Apache-2.0 | runtime |
-| `github.com/aws/smithy-go` | 1.29.0 | Apache-2.0 | runtime |
+| `github.com/aws/aws-sdk-go-v2` | 1.51.1 | Apache-2.0 | runtime |
+| `github.com/aws/aws-sdk-go-v2/config` | 1.34.2 | Apache-2.0 | runtime |
+| `github.com/aws/aws-sdk-go-v2/credentials` | 1.22.2 | Apache-2.0 | runtime |
+| `github.com/aws/aws-sdk-go-v2/service/kms` | 1.65.2 | Apache-2.0 | runtime |
+| `github.com/aws/smithy-go` | 1.31.2 | Apache-2.0 | runtime |
 | `github.com/go-chi/chi/v5` | 5.5.0 | MIT | runtime |
 | `github.com/google/jsonschema-go` | 0.4.4 | MIT | test/release tooling |
-| `github.com/parquet-go/parquet-go` | 0.33.1 | Apache-2.0 | runtime |
+| `github.com/parquet-go/parquet-go` | 0.34.0 | Apache-2.0 | runtime |
 | `go.etcd.io/bbolt` | 1.5.1 | MIT | runtime |
-| `golang.org/x/crypto` | 0.61.0 | BSD-3-Clause | runtime |
+| `golang.org/x/crypto` | 0.62.0 | BSD-3-Clause | runtime |
 | `golang.org/x/sys` | 0.51.0 | BSD-3-Clause | runtime |
 | `gopkg.in/yaml.v3` | 3.0.1 | MIT and Apache-2.0 | runtime |
 
@@ -720,6 +720,16 @@ Apache-2.0. On macOS and Windows the new client requires truststore
 0.10.5 or later. The lock now pins 0.10.5 with verified wheel and source
 hashes and the same MIT license text. The 43 packages remain test-only.
 
+The 2026-12-29 Go runtime refresh (#585) upgrades seven direct modules
+(four AWS SDK modules, Smithy, Parquet and `golang.org/x/crypto`) and
+eleven indirect modules (ten AWS SDK modules and `klauspost/compress`,
+now 1.21.0). The module paths in `go.mod` and `go.sum` are unchanged.
+`go mod verify` passed and `go list -deps ./cmd/halro` confirmed all 18
+updated modules are runtime dependencies. The 37 LICENSE, NOTICE, AUTHORS
+and PATENTS files in those modules, including nested copies, were
+byte-identical across the upgrades. The existing distribution notices
+still match.
+
 ## Drift gate
 
 The v0.21.0, v0.21.1 and v0.21.2 package and lockfile edits change only the console application version. The reviewed dependency graph and distribution scope are unchanged.
@@ -733,8 +743,8 @@ CI runs `scripts/check-dependency-license-review.sh`. These are Git blob hashes
 of the reviewed dependency inputs; a dependency change cannot pass until this
 document is deliberately refreshed with the new inventory and hashes.
 
-- `go.mod`: `2021358bc0b4b2544b58409353ae6f2de3e7828c`
-- `go.sum`: `e34282c604e6e4e53aaf93232fe0346d5961f4fb`
+- `go.mod`: `c550b84a5a112e3780c462e448f9d3a232437a51`
+- `go.sum`: `c40a32c7bd070cdd758a122b7510d6d7d97ee3b5`
 - `web/package.json`: `f3bd5243928a33c32887481cedc1e6e507714c8f`
 - `web/package-lock.json`: `c477b1135c67d8e78e38129c9bdeb0a0422d29cb`
 - `tests/compatibility/go/go.mod`: `51d1d0d85a5c183ee30a66defd23b372cc6ce24a`
