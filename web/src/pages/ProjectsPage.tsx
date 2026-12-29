@@ -138,7 +138,8 @@ export function ProjectsPage() {
   const selected = params.get("project_id");
   const [creating, setCreating] = useState(() => !readOnly && hasOnboardingCreateIntent());
   // Keep the entire opening snapshot with the draft, including its If-Match
-  // revision. A refetch can replace the row or move it out of the active filter.
+  // revision. Each opening gets its own object, even for a cached row, so a
+  // late save or reload can only replace the draft it belongs to.
   const [editing, setEditing] = useState<Project>();
   // A list refetch must preserve the draft. An explicit navigation to a
   // different project closes it once the operator accepts leaving.
@@ -260,7 +261,7 @@ export function ProjectsPage() {
               )}
             </section>
           </div>
-          {selectedProject && <ProjectDetail key={selectedID} project={selectedProject} onEdit={() => setEditing(selectedProject)} />}
+          {selectedProject && <ProjectDetail key={selectedID} project={selectedProject} onEdit={() => setEditing({ ...selectedProject })} />}
         </div>
       )}
       {creating && <ProjectForm onClose={() => setCreating(false)} />}
@@ -269,7 +270,7 @@ export function ProjectsPage() {
         current={editing}
         latestRevision={items.find((item) => item.id === editing.id)?.revision}
         onReload={(project) => setEditing((draft) => draft === editing ? project : draft)}
-        onClose={() => setEditing(undefined)}
+        onClose={() => setEditing((draft) => draft === editing ? undefined : draft)}
       />}
     </>
   );

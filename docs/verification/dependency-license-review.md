@@ -1,6 +1,6 @@
 # Dependency and License Review
 
-Date: 2026-12-14
+Date: 2026-12-29
 
 Halro is distributed under Apache-2.0. The source tree includes the project
 license in `LICENSE`, required attribution in `NOTICE`, and the runtime
@@ -17,16 +17,16 @@ module and lock files.
 
 | Module | Version | License | Distribution scope |
 |---|---:|---|---|
-| `github.com/aws/aws-sdk-go-v2` | 1.49.1 | Apache-2.0 | runtime |
-| `github.com/aws/aws-sdk-go-v2/config` | 1.33.30 | Apache-2.0 | runtime |
-| `github.com/aws/aws-sdk-go-v2/credentials` | 1.21.11 | Apache-2.0 | runtime |
-| `github.com/aws/aws-sdk-go-v2/service/kms` | 1.64.1 | Apache-2.0 | runtime |
-| `github.com/aws/smithy-go` | 1.29.0 | Apache-2.0 | runtime |
+| `github.com/aws/aws-sdk-go-v2` | 1.51.1 | Apache-2.0 | runtime |
+| `github.com/aws/aws-sdk-go-v2/config` | 1.34.2 | Apache-2.0 | runtime |
+| `github.com/aws/aws-sdk-go-v2/credentials` | 1.22.2 | Apache-2.0 | runtime |
+| `github.com/aws/aws-sdk-go-v2/service/kms` | 1.65.2 | Apache-2.0 | runtime |
+| `github.com/aws/smithy-go` | 1.31.2 | Apache-2.0 | runtime |
 | `github.com/go-chi/chi/v5` | 5.5.0 | MIT | runtime |
 | `github.com/google/jsonschema-go` | 0.4.4 | MIT | test/release tooling |
-| `github.com/parquet-go/parquet-go` | 0.33.1 | Apache-2.0 | runtime |
+| `github.com/parquet-go/parquet-go` | 0.34.0 | Apache-2.0 | runtime |
 | `go.etcd.io/bbolt` | 1.5.1 | MIT | runtime |
-| `golang.org/x/crypto` | 0.61.0 | BSD-3-Clause | runtime |
+| `golang.org/x/crypto` | 0.62.0 | BSD-3-Clause | runtime |
 | `golang.org/x/sys` | 0.51.0 | BSD-3-Clause | runtime |
 | `gopkg.in/yaml.v3` | 3.0.1 | MIT and Apache-2.0 | runtime |
 
@@ -134,14 +134,14 @@ is linked into the Go runtime.
 
 | Package | Version | License |
 |---|---:|---|
-| `@hookform/resolvers` | 7.0.12 | MIT |
-| `@tanstack/react-query` | 5.108.6 | MIT |
-| `i18next` | 27.2.11 | MIT |
+| `@hookform/resolvers` | 7.0.24 | MIT |
+| `@tanstack/react-query` | 5.108.9 | MIT |
+| `i18next` | 27.2.16 | MIT |
 | `qrcode` | 1.5.4 | MIT |
 | `react` | 19.3.1 | MIT |
 | `react-dom` | 19.3.1 | MIT |
-| `react-hook-form` | 7.93.0 | MIT |
-| `react-i18next` | 18.0.3 | MIT |
+| `react-hook-form` | 7.94.0 | MIT |
+| `react-i18next` | 18.0.4 | MIT |
 | `uplot` | 1.6.32 | MIT |
 | `zod` | 4.6.7 | MIT |
 
@@ -258,10 +258,10 @@ Node lock, and `pip-audit` for the complete hashed Python lock.
 |---|---|---|
 | Go | `github.com/anthropics/anthropic-sdk-go` 1.84.0 | MIT |
 | Go | `github.com/openai/openai-go/v3` 3.111.0 | Apache-2.0 |
-| Node | `@anthropic-ai/sdk` 1.18.0 | Apache-2.0 |
-| Node | `openai` 3.66.0 | Apache-2.0 |
-| Python | `anthropic` 2.18.0 | Apache-2.0 |
-| Python | `openai` 3.39.0 | Apache-2.0 |
+| Node | `@anthropic-ai/sdk` 1.24.0 | Apache-2.0 |
+| Node | `openai` 7.80.0 | Apache-2.0 |
+| Python | `anthropic` 2.24.0 | Apache-2.0 |
+| Python | `openai` 3.74.1 | Apache-2.0 |
 | Python tooling | `pip-audit` 2.10.1 | Apache-2.0 |
 
 The resolved Go compatibility graph is MIT, BSD-3-Clause, Apache-2.0, or ISC — the last of these arrived on 2026-09-26 and is described below. The
@@ -678,6 +678,58 @@ The 2026-12-14 Python compatibility update (#560) pins the Anthropic SDK to 2.18
 
 The 2026-12-14 Python compatibility update (#561) pins OpenAI to 3.66.0 with new package hashes. It keeps Anthropic 2.18.0 and the existing transitive pins in the isolated SDK suite.
 
+The 2026-12-29 CI refresh (#579) moves the development-only jsdom
+dependency `parse5` from 8.1.0 to 8.1.1 for GHSA-wp8c-jm64-5g84. It retains
+the MIT license, its existing dependency range and its test-only scope.
+The release workflow also updates its pinned GitHub App token action to
+3.5.0. Neither dependency ships in the Halro runtime.
+
+The 2026-12-29 Node compatibility update (#580) moves OpenAI from
+7.71.0 to 7.80.0. The installed package retains its Apache-2.0 license
+and the tarball matches the lockfile integrity digest. The SDK table
+also corrects the old OpenAI entries against their respective locks.
+
+The 2026-12-29 Node compatibility update (#581) moves the Anthropic SDK
+from 1.18.0 to 1.24.0. The tarball matches the lockfile digest and retains
+Apache-2.0. Both Node updates preserve the nine-package test graph.
+
+The 2026-12-29 Python compatibility update (#582) moves OpenAI from
+3.66.0 to 3.74.1. The wheel and source hashes match PyPI, the license
+remains Apache-2.0 and the transitive test pins are unchanged.
+
+The 2026-12-29 Admin UI refresh (#583) updates five direct runtime packages.
+Both `@tanstack/react-query` and its dependency `@tanstack/query-core` move
+to 5.108.9.
+All six MIT license files are byte-identical across the upgrades, verified
+against the npm archives using the lockfile integrity values. The runtime
+inventory and distribution notices remain unchanged.
+
+Compared with the lock after #579, 58 package versions change. No existing
+entry changes license or distribution scope, and none is removed. The direct
+development updates are `@types/react` 19.3.4, `jsdom` 31.3.0, `typescript`
+7.1.2 and `vite` 8.4.5. The two additions are jsdom's `character-entities`
+2.0.2 (MIT) and the optional `@typescript/typescript-android-arm64` 7.1.2
+compiler (Apache-2.0). The latter's published license and integrity match
+the lock. The updated Unicode notices in jsdom and bundled dependency
+notices in TypeScript and Vite apply to development tooling. The embedded
+console was rebuilt with Node 22 from the reviewed lock.
+
+The 2026-12-29 Python compatibility update (#584) moves Anthropic from
+2.18.0 to 2.24.0. Both distribution hashes match PyPI. The SDK remains
+Apache-2.0. On macOS and Windows the new client requires truststore
+0.10.5 or later. The lock now pins 0.10.5 with verified wheel and source
+hashes and the same MIT license text. The 43 packages remain test-only.
+
+The 2026-12-29 Go runtime refresh (#585) upgrades seven direct modules
+(four AWS SDK modules, Smithy, Parquet and `golang.org/x/crypto`) and
+eleven indirect modules (ten AWS SDK modules and `klauspost/compress`,
+now 1.21.0). The module paths in `go.mod` and `go.sum` are unchanged.
+`go mod verify` passed and `go list -deps ./cmd/halro` confirmed all 18
+updated modules are runtime dependencies. The 37 LICENSE, NOTICE, AUTHORS
+and PATENTS files in those modules, including nested copies, were
+byte-identical across the upgrades. The existing distribution notices
+still match.
+
 ## Drift gate
 
 The v0.21.0, v0.21.1 and v0.21.2 package and lockfile edits change only the console application version. The reviewed dependency graph and distribution scope are unchanged.
@@ -691,16 +743,16 @@ CI runs `scripts/check-dependency-license-review.sh`. These are Git blob hashes
 of the reviewed dependency inputs; a dependency change cannot pass until this
 document is deliberately refreshed with the new inventory and hashes.
 
-- `go.mod`: `2021358bc0b4b2544b58409353ae6f2de3e7828c`
-- `go.sum`: `e34282c604e6e4e53aaf93232fe0346d5961f4fb`
-- `web/package.json`: `f93006886e1cdab3d053b2adf164b8a9992eef3a`
-- `web/package-lock.json`: `84fe1936c8de9a0591d7591ea1437c7b188d8c2d`
+- `go.mod`: `c550b84a5a112e3780c462e448f9d3a232437a51`
+- `go.sum`: `c40a32c7bd070cdd758a122b7510d6d7d97ee3b5`
+- `web/package.json`: `f3bd5243928a33c32887481cedc1e6e507714c8f`
+- `web/package-lock.json`: `c477b1135c67d8e78e38129c9bdeb0a0422d29cb`
 - `tests/compatibility/go/go.mod`: `51d1d0d85a5c183ee30a66defd23b372cc6ce24a`
 - `tests/compatibility/go/go.sum`: `123c52d1e2c7017311d9568e81f9e26480e180c5`
-- `tests/compatibility/node/package.json`: `efe6eb5b8a662ef0f306a9842f9ce375331f1bfc`
-- `tests/compatibility/node/package-lock.json`: `ac0dbaf9631998fa1c3d20e316e5bf0445d63f7b`
-- `tests/compatibility/python/requirements.in`: `8e57ddc3371e9c3310b3b628ebfd7b0937cdfd2c`
-- `tests/compatibility/python/requirements.txt`: `4f242ec0c1305a0ac5cc1d3896aff414e3ce3aa3`
+- `tests/compatibility/node/package.json`: `cdd0acd57910bf8ab39cd56198e44a843b540f03`
+- `tests/compatibility/node/package-lock.json`: `798b10dc2e29633d994f29b6980286ffacc32776`
+- `tests/compatibility/python/requirements.in`: `7f88c1181ed4991b8d0d653f2a5725862ef7bdb9`
+- `tests/compatibility/python/requirements.txt`: `c19bb7aab3a8545fe6a5dfa93cfe2104e09df016`
 
 The Python lock hash records the 2026-11-15 OpenTelemetry patch above.
 All ten hashes moved for the 2026-10-23 refreshes recorded above, and

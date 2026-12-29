@@ -991,6 +991,47 @@ describe("projects page", () => {
       expect(await screen.findByRole("heading", { name: /^Project 2[^0-9]/ })).toBeVisible();
       expect(screen.queryByRole("dialog")).toBeNull();
     });
+
+    it.each(["same", "other"])("preserves a new draft for the %s project when an earlier save finishes", async (target) => {
+      window.history.replaceState({}, "", "/admin/projects?project_id=prj_1");
+      const first = project({ name: "First" });
+      const second = project({ id: "prj_2", name: "Second" });
+      const saved = { ...second, name: "Saved", revision: 2 };
+      vi.mocked(api.projectsPage)
+        .mockResolvedValueOnce({ items: [first, second], next_cursor: "" })
+        .mockResolvedValue({ items: [first, saved], next_cursor: "" });
+      const pending = pendingProject();
+      const update = vi.spyOn(api, "updateProject").mockReturnValueOnce(pending.promise);
+      renderPage();
+      fireEvent.click(await screen.findByText("Second"));
+      fireEvent.click(screen.getByRole("button", { name: "编辑项目" }));
+      fireEvent.change(screen.getByLabelText("名称"), { target: { value: saved.name } });
+      fireEvent.click(screen.getByRole("button", { name: "保存并应用" }));
+      await waitFor(() => expect(update).toHaveBeenCalledWith(second.id, expect.objectContaining({ name: saved.name }), '"1"', expect.anything()));
+
+      const confirm = vi.fn();
+      window.addEventListener(navigationConfirmationEvent, confirm, { once: true });
+      window.history.back();
+      await waitFor(() => expect(confirm).toHaveBeenCalledOnce());
+      act(() => confirm.mock.calls[0][0].detail.onConfirm());
+      await screen.findByRole("heading", { name: /^First/ });
+      if (target === "same") fireEvent.click(screen.getByText("Second"));
+      fireEvent.click(screen.getByRole("button", { name: "编辑项目" }));
+      const name = screen.getByLabelText("名称");
+      expect(name).toHaveValue(target === "same" ? second.name : first.name);
+      fireEvent.change(name, { target: { value: "New draft" } });
+
+      await act(async () => pending.resolve({ data: saved, etag: '"2"' }));
+      await waitFor(() => expect(api.projectsPage).toHaveBeenCalledTimes(2));
+      expect(name).toBeVisible();
+      expect(name).toHaveValue("New draft");
+      if (target === "same") {
+        expect(await screen.findByText("项目已在别处更新")).toBeVisible();
+        expect(screen.getByRole("button", { name: "保存并应用" })).toBeDisabled();
+      } else {
+        expect(screen.getByRole("button", { name: "保存并应用" })).toBeEnabled();
+      }
+    });
   });
 
   it("pulls the remaining pages before filtering so a match cannot hide behind a cursor", async () => {
