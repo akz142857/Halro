@@ -1,6 +1,6 @@
 # Dependency and License Review
 
-Date: 2026-12-14
+Date: 2026-12-29
 
 Halro is distributed under Apache-2.0. The source tree includes the project
 license in `LICENSE`, required attribution in `NOTICE`, and the runtime
@@ -678,6 +678,12 @@ The 2026-12-14 Python compatibility update (#560) pins the Anthropic SDK to 2.18
 
 The 2026-12-14 Python compatibility update (#561) pins OpenAI to 3.66.0 with new package hashes. It keeps Anthropic 2.18.0 and the existing transitive pins in the isolated SDK suite.
 
+The 2026-12-29 CI refresh (#579) moves the development-only jsdom
+dependency `parse5` from 8.1.0 to 8.1.1 for GHSA-wp8c-jm64-5g84. It retains
+the MIT license, its existing dependency range and its test-only scope.
+The release workflow also updates its pinned GitHub App token action to
+3.5.0. Neither dependency ships in the Halro runtime.
+
 ## Drift gate
 
 The v0.21.0, v0.21.1 and v0.21.2 package and lockfile edits change only the console application version. The reviewed dependency graph and distribution scope are unchanged.
@@ -694,7 +700,7 @@ document is deliberately refreshed with the new inventory and hashes.
 - `go.mod`: `2021358bc0b4b2544b58409353ae6f2de3e7828c`
 - `go.sum`: `e34282c604e6e4e53aaf93232fe0346d5961f4fb`
 - `web/package.json`: `f93006886e1cdab3d053b2adf164b8a9992eef3a`
-- `web/package-lock.json`: `84fe1936c8de9a0591d7591ea1437c7b188d8c2d`
+- `web/package-lock.json`: `76ccc87879534c72da614193e9762d780c6ad92b`
 - `tests/compatibility/go/go.mod`: `51d1d0d85a5c183ee30a66defd23b372cc6ce24a`
 - `tests/compatibility/go/go.sum`: `123c52d1e2c7017311d9568e81f9e26480e180c5`
 - `tests/compatibility/node/package.json`: `efe6eb5b8a662ef0f306a9842f9ce375331f1bfc`
