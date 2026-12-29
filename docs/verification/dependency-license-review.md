@@ -259,9 +259,9 @@ Node lock, and `pip-audit` for the complete hashed Python lock.
 | Go | `github.com/anthropics/anthropic-sdk-go` 1.84.0 | MIT |
 | Go | `github.com/openai/openai-go/v3` 3.111.0 | Apache-2.0 |
 | Node | `@anthropic-ai/sdk` 1.18.0 | Apache-2.0 |
-| Node | `openai` 3.66.0 | Apache-2.0 |
+| Node | `openai` 7.80.0 | Apache-2.0 |
 | Python | `anthropic` 2.18.0 | Apache-2.0 |
-| Python | `openai` 3.39.0 | Apache-2.0 |
+| Python | `openai` 3.66.0 | Apache-2.0 |
 | Python tooling | `pip-audit` 2.10.1 | Apache-2.0 |
 
 The resolved Go compatibility graph is MIT, BSD-3-Clause, Apache-2.0, or ISC — the last of these arrived on 2026-09-26 and is described below. The
@@ -684,6 +684,11 @@ the MIT license, its existing dependency range and its test-only scope.
 The release workflow also updates its pinned GitHub App token action to
 3.5.0. Neither dependency ships in the Halro runtime.
 
+The 2026-12-29 Node compatibility update (#580) moves OpenAI from
+7.71.0 to 7.80.0. The installed package retains its Apache-2.0 license
+and the tarball matches the lockfile integrity digest. The SDK table
+also corrects the old OpenAI entries against their respective locks.
+
 ## Drift gate
 
 The v0.21.0, v0.21.1 and v0.21.2 package and lockfile edits change only the console application version. The reviewed dependency graph and distribution scope are unchanged.
@@ -703,8 +708,8 @@ document is deliberately refreshed with the new inventory and hashes.
 - `web/package-lock.json`: `76ccc87879534c72da614193e9762d780c6ad92b`
 - `tests/compatibility/go/go.mod`: `51d1d0d85a5c183ee30a66defd23b372cc6ce24a`
 - `tests/compatibility/go/go.sum`: `123c52d1e2c7017311d9568e81f9e26480e180c5`
-- `tests/compatibility/node/package.json`: `efe6eb5b8a662ef0f306a9842f9ce375331f1bfc`
-- `tests/compatibility/node/package-lock.json`: `ac0dbaf9631998fa1c3d20e316e5bf0445d63f7b`
+- `tests/compatibility/node/package.json`: `97728ab1581824a70f3d858a7dbed01fe3b71f14`
+- `tests/compatibility/node/package-lock.json`: `6277bf477fb5557eb23d2b34401743708348766b`
 - `tests/compatibility/python/requirements.in`: `8e57ddc3371e9c3310b3b628ebfd7b0937cdfd2c`
 - `tests/compatibility/python/requirements.txt`: `4f242ec0c1305a0ac5cc1d3896aff414e3ce3aa3`
 
