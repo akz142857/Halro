@@ -258,7 +258,7 @@ Node lock, and `pip-audit` for the complete hashed Python lock.
 |---|---|---|
 | Go | `github.com/anthropics/anthropic-sdk-go` 1.84.0 | MIT |
 | Go | `github.com/openai/openai-go/v3` 3.111.0 | Apache-2.0 |
-| Node | `@anthropic-ai/sdk` 1.18.0 | Apache-2.0 |
+| Node | `@anthropic-ai/sdk` 1.24.0 | Apache-2.0 |
 | Node | `openai` 7.80.0 | Apache-2.0 |
 | Python | `anthropic` 2.18.0 | Apache-2.0 |
 | Python | `openai` 3.66.0 | Apache-2.0 |
@@ -689,6 +689,10 @@ The 2026-12-29 Node compatibility update (#580) moves OpenAI from
 and the tarball matches the lockfile integrity digest. The SDK table
 also corrects the old OpenAI entries against their respective locks.
 
+The 2026-12-29 Node compatibility update (#581) moves the Anthropic SDK
+from 1.18.0 to 1.24.0. The tarball matches the lockfile digest and retains
+Apache-2.0. Both Node updates preserve the nine-package test graph.
+
 ## Drift gate
 
 The v0.21.0, v0.21.1 and v0.21.2 package and lockfile edits change only the console application version. The reviewed dependency graph and distribution scope are unchanged.
@@ -708,8 +712,8 @@ document is deliberately refreshed with the new inventory and hashes.
 - `web/package-lock.json`: `76ccc87879534c72da614193e9762d780c6ad92b`
 - `tests/compatibility/go/go.mod`: `51d1d0d85a5c183ee30a66defd23b372cc6ce24a`
 - `tests/compatibility/go/go.sum`: `123c52d1e2c7017311d9568e81f9e26480e180c5`
-- `tests/compatibility/node/package.json`: `97728ab1581824a70f3d858a7dbed01fe3b71f14`
-- `tests/compatibility/node/package-lock.json`: `6277bf477fb5557eb23d2b34401743708348766b`
+- `tests/compatibility/node/package.json`: `cdd0acd57910bf8ab39cd56198e44a843b540f03`
+- `tests/compatibility/node/package-lock.json`: `798b10dc2e29633d994f29b6980286ffacc32776`
 - `tests/compatibility/python/requirements.in`: `8e57ddc3371e9c3310b3b628ebfd7b0937cdfd2c`
 - `tests/compatibility/python/requirements.txt`: `4f242ec0c1305a0ac5cc1d3896aff414e3ce3aa3`
 
