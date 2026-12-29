@@ -26,7 +26,10 @@ Historical guides retain their original version and evidence.
 4. Set the website distribution's top-level version, release commit, release URL
    and planned date. Review both docs landing pages and quickstart-install pages;
    update their visible version, pinned install commands, `sourceRevision`,
-   `verifiedAgainst`, and English `translatedFromRevision`. Do not merely stamp
+   `verifiedAgainst`, and English `translatedFromRevision`. In each language,
+   include a fenced shell example assigning `VERSION` to the exact release.
+   Single or double quotes around the value are fine. Check every assignment
+   and Halro image tag in the quickstart, including YAML examples. Do not merely stamp
    new provenance onto unreviewed content. Keep individual channel versions and
    digests at their last verified values until their new acceptance succeeds.
 5. Run the website's build, release-content checks and CI. Commit the candidate

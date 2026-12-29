@@ -3,7 +3,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Controller, useForm } from "react-hook-form";
 import { z } from "zod";
-import { api } from "../api";
+import { ApiError, api } from "../api";
 import {
   ConfirmButton,
   DisclosureSection,
@@ -33,6 +33,7 @@ import { useNotify } from "../notifications";
 import { useIsReadOnly } from "../session";
 import type { TFunction } from "i18next";
 import { Link, setNavigationBlocked } from "../navigation";
+import { useListQuery } from "../ListControls";
 import { hasOnboardingCreateIntent, OnboardingContextBanner } from "../OnboardingContext";
 import { ProjectAIIntegration } from "./ProjectAIIntegration";
 
@@ -133,8 +134,16 @@ function projectUpdateBody(project: Project, enabled: boolean) {
 export function ProjectsPage() {
   const { t } = useTranslation();
   const readOnly = useIsReadOnly();
-  const [selected, setSelected] = useState<string>(() => new URLSearchParams(window.location.search).get("project_id") ?? "");
+  const { params, update } = useListQuery();
+  const selected = params.get("project_id");
   const [creating, setCreating] = useState(() => !readOnly && hasOnboardingCreateIntent());
+  // Keep the entire opening snapshot with the draft, including its If-Match
+  // revision. Each opening gets its own object, even for a cached row, so a
+  // late save or reload can only replace the draft it belongs to.
+  const [editing, setEditing] = useState<Project>();
+  // A list refetch must preserve the draft. An explicit navigation to a
+  // different project closes it once the operator accepts leaving.
+  useEffect(() => { setEditing(undefined); }, [selected]);
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState<ResourceStatusFilter>("all");
   // The server truncates an unpaged list at 50. A silently missing project is a project
@@ -145,10 +154,25 @@ export function ProjectsPage() {
     queryFn: ({ pageParam }) => api.projectsPage(pageQuery(pageParam)),
     getNextPageParam: (page) => page.next_cursor || undefined,
   });
-  const items = useMemo(
+  const listed = useMemo(
     () => projects.data?.pages.flatMap((page) => page.items) ?? [],
     [projects.data?.pages],
   );
+  // A linked project can be beyond the loaded pages. Resolve just that
+  // project before mounting any detail panel, including its key queries.
+  const needsLookup = selected !== null && !projects.isPending && !listed.some((item) => item.id === selected);
+  const linked = useQuery({
+    queryKey: ["projects", "linked", selected],
+    enabled: needsLookup,
+    queryFn: async () => {
+      if (!selected) throw new ApiError(404, "missing project ID");
+      const { data } = await api.project(selected);
+      if (data.id !== selected) throw new ApiError(404, "project mismatch");
+      return data;
+    },
+  });
+  const items = useMemo(() => needsLookup && linked.isSuccess ? [linked.data, ...listed] : listed,
+    [needsLookup, linked.isSuccess, linked.data, listed]);
   const filtering = Boolean(query.trim()) || status !== "all";
   // /projects accepts only cursor and limit — any other parameter is a 400 — so filtering
   // happens here. A filter over a partial list would hide matches, so pull the rest first.
@@ -162,7 +186,7 @@ export function ProjectsPage() {
       (!needle || project.name.toLowerCase().includes(needle) || project.id.toLowerCase().includes(needle)) &&
       (status === "all" || (status === "enabled") === project.enabled));
   }, [items, query, status]);
-  const selectedProject = visible.find((item) => item.id === selected) ?? visible[0];
+  const selectedProject = selected === null ? visible[0] : visible.find((item) => item.id === selected);
   const selectedID = selectedProject?.id ?? "";
   return (
     <>
@@ -178,7 +202,13 @@ export function ProjectsPage() {
       <OnboardingContextBanner />
       {projects.isPending && <Loading />}
       {projects.isError && <ErrorState error={projects.error} />}
-      {projects.isSuccess && items.length === 0 && (
+      {needsLookup && linked.isPending && <Loading />}
+      {needsLookup && linked.isError && (
+        linked.error instanceof ApiError && [403, 404].includes(linked.error.status)
+          ? <div className="notice warning" role="alert">{t(linked.error.status === 403 ? "projects.linkForbidden" : "projects.linkMissing")}</div>
+          : <ErrorState error={linked.error} action={<button className="button ghost" onClick={() => void linked.refetch()}>{t("common.retry")}</button>} />
+      )}
+      {projects.isSuccess && items.length === 0 && selected === null && (
         <EmptyState
           title={t("projects.emptyTitle")}
           action={<button className="button primary" disabled={readOnly} onClick={() => setCreating(true)}>{t("projects.first")}</button>}
@@ -205,7 +235,7 @@ export function ProjectsPage() {
                   key={project.id}
                   className={selectedID === project.id ? "selected" : ""}
                   aria-current={selectedID === project.id ? "true" : undefined}
-                  onClick={() => setSelected(project.id)}
+                  onClick={() => update({ project_id: project.id }, false)}
                 >
                   <span className="resource-title">
                     <StatusDot ok={project.enabled} label={project.enabled ? t("common.enabled") : t("common.disabled")} />
@@ -231,19 +261,25 @@ export function ProjectsPage() {
               )}
             </section>
           </div>
-          {selectedProject && <ProjectDetail key={selectedID} project={selectedProject} />}
+          {selectedProject && <ProjectDetail key={selectedID} project={selectedProject} onEdit={() => setEditing({ ...selectedProject })} />}
         </div>
       )}
       {creating && <ProjectForm onClose={() => setCreating(false)} />}
+      {editing && <ProjectForm
+        key={editing.revision}
+        current={editing}
+        latestRevision={items.find((item) => item.id === editing.id)?.revision}
+        onReload={(project) => setEditing((draft) => draft === editing ? project : draft)}
+        onClose={() => setEditing((draft) => draft === editing ? undefined : draft)}
+      />}
     </>
   );
 }
 
-function ProjectDetail({ project }: { project: Project }) {
+function ProjectDetail({ project, onEdit }: { project: Project; onEdit: () => void }) {
   const { t } = useTranslation();
   const readOnly = useIsReadOnly();
   const [keyDialog, setKeyDialog] = useState(false);
-  const [editing, setEditing] = useState(false);
   const [aiIntegration, setAIIntegration] = useState(false);
   const keys = useInfiniteQuery({
     queryKey: ["project-keys", project.id, "paged"],
@@ -326,7 +362,7 @@ function ProjectDetail({ project }: { project: Project }) {
           <code>{project.id}</code>
         </div>
         <div className="row-actions">
-          <button className="button secondary" disabled={readOnly} title={readOnly ? t("navigation.readOnlyAction") : undefined} onClick={() => setEditing(true)}>{t("projects.edit")}</button>
+          <button className="button secondary" disabled={readOnly} title={readOnly ? t("navigation.readOnlyAction") : undefined} onClick={onEdit}>{t("projects.edit")}</button>
           {!readOnly && <OverflowMenu label={t("projects.moreActions")}>
             {project.enabled && <ConfirmButton
               className="button ghost"
@@ -362,7 +398,7 @@ function ProjectDetail({ project }: { project: Project }) {
           </div>
         </div>
         {callState === "disabled" && <button className="button primary" disabled={readOnly || toggleStatus.isPending} onClick={() => enableProject(enableStepUp.values)}>{toggleStatus.isPending ? t("common.working") : t("projects.enableProject")}</button>}
-        {callState === "missingModels" && <button className="button primary" disabled={readOnly} onClick={() => setEditing(true)}>{t("projects.authorizeModels")}</button>}
+        {callState === "missingModels" && <button className="button primary" disabled={readOnly} onClick={onEdit}>{t("projects.authorizeModels")}</button>}
         {(callState === "missingRoutes" || callState === "missingTargets") && <Link className="button primary" href="/admin/routes">{t("projects.viewModelRoutes")}</Link>}
         {callState === "routesUnknown" && <button className="button secondary" disabled={routes.isFetching || deployments.isFetching} onClick={() => { void routes.refetch(); void deployments.refetch(); }}>{t("common.retry")}</button>}
         {callState === "keysUnknown" && <button className="button secondary" disabled={keys.isFetching} onClick={() => void keys.refetch()}>{t("common.retry")}</button>}
@@ -469,7 +505,6 @@ function ProjectDetail({ project }: { project: Project }) {
         </div>
       </details>
       {keyDialog && <CreateKey project={project} onClose={() => setKeyDialog(false)} />}
-      {editing && <ProjectForm current={project} onClose={() => setEditing(false)} />}
       {aiIntegration && <ProjectAIIntegration project={project} preferredModel={routableAliases?.values().next().value} onClose={() => setAIIntegration(false)} />}
     </section>
   );
@@ -577,7 +612,12 @@ function KeyRow({ project, value }: { project: Project; value: GatewayKey }) {
   );
 }
 
-function ProjectForm({ current, onClose }: { current?: Project; onClose: () => void }) {
+function ProjectForm({ current, latestRevision, onReload, onClose }: {
+  current?: Project;
+  latestRevision?: number;
+  onReload?: (project: Project) => void;
+  onClose: () => void;
+}) {
   const { t } = useTranslation();
   const schema = useMemo(() => projectSchema(t), [t]);
   const queryClient = useQueryClient();
@@ -782,13 +822,28 @@ function ProjectForm({ current, onClose }: { current?: Project; onClose: () => v
         : api.createProject(body, idempotencyKey.current);
     },
     onMutate: () => { if (current) stepUp.begin(); },
-    onError: (error) => { if (current) stepUp.absorb(error); },
+    onError: (error) => {
+      if (!current) return;
+      if (error instanceof ApiError && error.status === 412) {
+        stepUp.reset();
+        void queryClient.invalidateQueries({ queryKey: ["projects"] });
+      } else {
+        stepUp.absorb(error);
+      }
+    },
     onSuccess: (_result, value) => {
       queryClient.invalidateQueries({ queryKey: ["projects"] });
       notify({ tone: "success", title: t(current ? "projects.notifyUpdated" : "projects.notifyCreated"), description: value.name });
       onClose();
     },
   });
+  const conflict = current && ((latestRevision !== undefined && latestRevision > current.revision)
+    || (mutation.error instanceof ApiError && mutation.error.status === 412));
+  useEffect(() => {
+    if (!current || !isDirty) return;
+    setNavigationBlocked(true, t("common.discardChangesPrompt"));
+    return () => setNavigationBlocked(false);
+  }, [current, isDirty, t]);
   return (
     // Dismissing the dialog mid-flight would unmount the mutation before its success
     // handler refreshes the list, leaving the console showing stale server state.
@@ -797,7 +852,7 @@ function ProjectForm({ current, onClose }: { current?: Project; onClose: () => v
         className="project-form"
         onSubmit={handleSubmit((value) => {
           // Enter inside a field submits natively, bypassing the disabled button.
-          if (mutation.isPending || !reauthReady) return;
+          if (mutation.isPending || conflict || !reauthReady) return;
           mutation.mutate(value);
         })}
       >
@@ -914,8 +969,31 @@ function ProjectForm({ current, onClose }: { current?: Project; onClose: () => v
             <Field label={t("projects.allowedCIDR")} hint={t("projects.cidrHint")} error={errors.cidrs?.message}><textarea autoComplete="off" rows={3} placeholder={t("projects.cidrPlaceholder")} {...register("cidrs")} /></Field>
           </div>
         </DisclosureSection>
-        {mutation.isError && !stepUp.probing && <ErrorState error={mutation.error} />}
-        {current && stepUp.asked && <ReauthFields values={stepUp.values} onChange={stepUp.setValues} description={t("auth.stepUpSecurityControl")} />}
+        {conflict && current && onReload && (
+          <div className="notice warning has-action" role="alert">
+            <div className="notice-copy">
+              <strong>{t("projects.editConflict")}</strong>
+              <span>{t("projects.editConflictHelp")}</span>
+            </div>
+            <div className="notice-action">
+              <ConfirmButton
+                className="button secondary"
+                label={t("projects.reloadProject")}
+                confirmLabel={t("projects.reloadConfirm")}
+                disabled={mutation.isPending}
+                onConfirm={async () => {
+                  const { data } = await api.project(current.id);
+                  if (data.id !== current.id || data.revision <= current.revision || (latestRevision && data.revision < latestRevision)) {
+                    throw new ApiError(412, "resource revision conflict");
+                  }
+                  onReload(data);
+                }}
+              />
+            </div>
+          </div>
+        )}
+        {!conflict && mutation.isError && !stepUp.probing && <ErrorState error={mutation.error} />}
+        {!conflict && current && stepUp.asked && <ReauthFields values={stepUp.values} onChange={stepUp.setValues} description={t("auth.stepUpSecurityControl")} />}
         <div className="form-actions sticky-form-actions">
           <div className="form-footer-state">
             <label className="form-footer-enable">
@@ -924,7 +1002,7 @@ function ProjectForm({ current, onClose }: { current?: Project; onClose: () => v
             </label>
           </div>
           <button type="button" className="button ghost" disabled={mutation.isPending} data-modal-close>{t("common.cancel")}</button>
-          <button className="button primary" disabled={mutation.isPending || !reauthReady}>{mutation.isPending ? t("common.working") : current ? t("projects.saveApplied") : t("projects.createSubmit")}</button>
+          <button className="button primary" disabled={mutation.isPending || conflict || !reauthReady}>{mutation.isPending ? t("common.working") : current ? t("projects.saveApplied") : t("projects.createSubmit")}</button>
         </div>
       </form>
     </Modal>
@@ -989,7 +1067,7 @@ function CreateKey({ project, onClose }: { project: Project; onClose: () => void
     onClose();
   };
   useEffect(() => {
-    if (!created || acknowledged) {
+    if (!mutation.isPending && (!created || acknowledged)) {
       setNavigationBlocked(false);
       return;
     }
@@ -1003,7 +1081,7 @@ function CreateKey({ project, onClose }: { project: Project; onClose: () => void
       setNavigationBlocked(false);
       window.removeEventListener("beforeunload", beforeUnload);
     };
-  }, [created, acknowledged, t]);
+  }, [mutation.isPending, created, acknowledged, t]);
   if (created) {
     return (
       // Closing before the acknowledgement destroys the only copy of the plaintext, so

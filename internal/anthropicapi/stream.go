@@ -22,8 +22,9 @@ func (validator *StreamValidator) Accept(event RawStreamEvent) error {
 		return errors.New("invalid Anthropic SSE event")
 	}
 	var envelope struct {
-		Type         string `json:"type"`
-		Index        *int   `json:"index,omitempty"`
+		Type         string          `json:"type"`
+		Message      json.RawMessage `json:"message"`
+		Index        *int            `json:"index,omitempty"`
 		ContentBlock struct {
 			Type string `json:"type"`
 		} `json:"content_block,omitempty"`
@@ -41,6 +42,11 @@ func (validator *StreamValidator) Accept(event RawStreamEvent) error {
 	case "message_start":
 		if validator.started {
 			return errors.New("duplicate message_start")
+		}
+		// The native stream rewrites the message's model before delivery.
+		// JSON null decodes into a nil map without returning an error.
+		if len(envelope.Message) == 0 || envelope.Message[0] != '{' {
+			return errors.New("message_start requires a message object")
 		}
 		validator.started = true
 	case "ping":

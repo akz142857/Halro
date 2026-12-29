@@ -452,7 +452,7 @@ func (s *Service) SubmitDeferredResponse(
 	if principal.Project.MaxInputTokens > 0 && inputTokens > principal.Project.MaxInputTokens {
 		return openaiapi.Response{}, gatewayError("token_limit_exceeded", "estimated input tokens exceed the project limit", 400, nil)
 	}
-	outputTokens, err := requestedOutputTokens(canonical, principal.Project.MaxOutputTokens)
+	outputTokens, err := resolveOutputLimit(&canonical, principal.Project.MaxOutputTokens)
 	if err != nil {
 		return openaiapi.Response{}, err
 	}
@@ -463,7 +463,7 @@ func (s *Service) SubmitDeferredResponse(
 	if principal.Project.TPM > 0 && totalTokens > principal.Project.TPM {
 		return openaiapi.Response{}, gatewayError("token_limit_exceeded", "estimated request tokens exceed the project TPM ceiling", 400, nil)
 	}
-	target, err := s.pinDeferredTarget(targets, canonical, inputTokens, outputTokens)
+	target, err := s.pinDeferredTarget(targets, canonical, inputTokens, outputTokens/candidateCount(canonical))
 	if err != nil {
 		return openaiapi.Response{}, err
 	}

@@ -265,6 +265,8 @@ func (adapter *ResponsesAdapter) ChatStream(ctx context.Context, call provider.C
 		return nil, err
 	}
 	defer response.Body.Close()
+	// do has already received a 2xx. Even a failure before response.created
+	// can follow billable work. started only governs protocol ordering.
 	if !strings.HasPrefix(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream") {
 		return nil, malformed("Mantle Responses did not return SSE", nil, true)
 	}
@@ -281,27 +283,27 @@ func (adapter *ResponsesAdapter) ChatStream(ctx context.Context, call provider.C
 			break
 		}
 		if nextErr != nil {
-			return state.usage, malformed("decode Mantle Responses stream", nextErr, state.started)
+			return state.usage, malformed("decode Mantle Responses stream", nextErr, true)
 		}
 		if len(event.Data) == 0 || string(event.Data) == "[DONE]" {
 			continue
 		}
 		var wire openaiapi.ResponseStreamEvent
 		if err := json.Unmarshal(event.Data, &wire); err != nil {
-			return state.usage, malformed("decode Mantle Responses event", err, state.started)
+			return state.usage, malformed("decode Mantle Responses event", err, true)
 		}
 		if wire.Type == "" {
 			wire.Type = event.Event
 		}
 		if event.Event != "" && wire.Type != event.Event {
-			return state.usage, malformed("Mantle Responses event name and type differ", nil, state.started)
+			return state.usage, malformed("Mantle Responses event name and type differ", nil, true)
 		}
 		if err := state.accept(wire); err != nil {
 			return state.usage, err
 		}
 	}
 	if !state.terminal {
-		return state.usage, malformed("Mantle Responses stream ended before terminal event", nil, state.started)
+		return state.usage, malformed("Mantle Responses stream ended before terminal event", nil, true)
 	}
 	return state.usage, nil
 }
@@ -392,28 +394,44 @@ func (state *responseStreamState) accept(event openaiapi.ResponseStreamEvent) er
 	switch event.Type {
 	case "response.created":
 		if state.started || event.Response == nil || event.Response.ID == "" || event.Response.Model == "" {
-			return malformed("invalid Mantle response.created event", nil, state.started)
+			return malformed("invalid Mantle response.created event", nil, true)
 		}
 		state.started, state.id, state.model, state.created = true, event.Response.ID, event.Response.Model, event.Response.CreatedAt
 	case "response.in_progress", "response.output_item.added", "response.content_part.added", "response.output_text.done", "response.content_part.done", "response.output_item.done":
 		if !state.started {
-			return malformed("Mantle Responses lifecycle event arrived before response.created", nil, false)
+			return malformed("Mantle Responses lifecycle event arrived before response.created", nil, true)
 		}
 	case "response.output_text.delta":
 		if !state.started {
-			return malformed("Mantle Responses delta arrived before response.created", nil, false)
+			return malformed("Mantle Responses delta arrived before response.created", nil, true)
 		}
 		return state.emit(semantic.Event{Kind: semantic.EventDelta, ID: state.id, Created: state.created, Model: state.model, Outputs: []semantic.OutputDelta{{Index: 0, Role: semantic.RoleAssistant, Content: []semantic.ContentDelta{{Kind: semantic.ContentText, Text: event.Delta}}}}, Translation: semantic.TranslationNone, MappingRevision: openaiwire.MappingRevision})
-	case "response.completed", "response.incomplete":
-		if !state.started || event.Response == nil || event.Response.ID != state.id || event.Response.Model != state.model {
-			return malformed("invalid Mantle Responses terminal event", nil, state.started)
+	case "response.completed", "response.incomplete", "response.failed":
+		r := event.Response
+		if r == nil || r.ID == "" || r.Model == "" || state.started && (r.ID != state.id || r.Model != state.model) {
+			return malformed("invalid Mantle Responses terminal event", nil, true)
+		}
+		// A terminal snapshot can still establish usage when the opening
+		// frame was lost. Never credit a different response or emit its data.
+		// Check signed counters before normalization can raise them to zero.
+		if u := r.Usage; u != nil && (u.InputTokens < 0 || u.OutputTokens < 0 || u.TotalTokens < 0) {
+			return malformed("negative Mantle Responses token count", nil, true)
+		}
+		usage := openaiwire.DecodeResponseUsage(r.Usage)
+		if usage != nil && usage.Validate() != nil {
+			return malformed("invalid Mantle Responses terminal usage", nil, true)
+		}
+		state.usage = openaiwire.RenderUsage(usage)
+		if event.Type == "response.failed" {
+			return &provider.Error{Class: provider.ErrorProvider5xx, Ambiguous: true, Message: "Mantle Responses stream failed"}
+		}
+		if !state.started {
+			return malformed("Mantle Responses terminal event arrived before response.created", nil, true)
 		}
 		termination := "complete"
 		if event.Type == "response.incomplete" {
 			termination = "max_output"
 		}
-		usage := openaiwire.DecodeResponseUsage(event.Response.Usage)
-		state.usage = openaiwire.RenderUsage(usage)
 		var final []semantic.ContentDelta
 		if state.openAI != nil {
 			var err error
@@ -432,9 +450,9 @@ func (state *responseStreamState) accept(event openaiapi.ResponseStreamEvent) er
 		}
 		state.terminal = true
 	case "error":
-		return &provider.Error{Class: provider.ErrorProvider5xx, Ambiguous: state.started, ProviderCode: event.Code, Message: "Mantle Responses stream returned an error event"}
+		return &provider.Error{Class: provider.ErrorProvider5xx, Ambiguous: true, ProviderCode: event.Code, Message: "Mantle Responses stream returned an error event"}
 	default:
-		return malformed("unsupported Mantle Responses stream event", nil, state.started)
+		return malformed("unsupported Mantle Responses stream event", nil, true)
 	}
 	return nil
 }

@@ -128,6 +128,9 @@ type Manifest struct {
 	SchemaVersion int            `json:"schema_version"`
 	LastSequence  uint64         `json:"last_sequence"`
 	Files         []ManifestFile `json:"files"`
+	// Committed together with Files. These are no longer part of the
+	// retained archive, but their removal may still need to be retried.
+	PendingDeletes []ManifestFile `json:"pending_deletes,omitempty"`
 }
 
 type ManifestFile struct {
@@ -291,13 +294,17 @@ func (e *Exporter) Export(source AttemptSource) (Manifest, error) {
 		}
 		return manifest, nil
 	}
-	sort.Slice(manifest.Files, func(i, j int) bool {
-		return manifest.Files[i].MinSequence < manifest.Files[j].MinSequence
-	})
+	manifest.sortBySequence()
 	if err := e.commitManifest(manifest); err != nil {
 		return Manifest{}, err
 	}
 	return manifest, nil
+}
+
+func (m Manifest) sortBySequence() {
+	sort.Slice(m.Files, func(i, j int) bool {
+		return m.Files[i].MinSequence < m.Files[j].MinSequence
+	})
 }
 
 func (e *Exporter) LoadManifest() (Manifest, error) {
@@ -413,35 +420,66 @@ func (e *Exporter) PruneBefore(cutoff time.Time) (RetentionReport, error) {
 	if !supportedManifestSchema(manifest.SchemaVersion) {
 		return report, fmt.Errorf("usage manifest schema version %d is not supported", manifest.SchemaVersion)
 	}
-	kept := make([]ManifestFile, 0, len(manifest.Files))
-	removed := make([]ManifestFile, 0)
-	for _, entry := range manifest.Files {
-		if entry.Date < cutoffDate {
-			removed = append(removed, entry)
-			report.FilesRemoved++
-			if err := addInt64(&report.RowsRemoved, entry.Records); err != nil {
-				return report, err
-			}
-		} else {
-			kept = append(kept, entry)
+	// Recovery can append an older day after a newer one. Reconciliation
+	// needs every attempt from the first retained sequence to LastSequence,
+	// so only an expired prefix in ledger order can be dropped.
+	manifest.sortBySequence()
+	var high uint64
+	cut := 0
+	for i, entry := range manifest.Files {
+		if entry.Date >= cutoffDate {
+			break
+		}
+		// Older exports grouped a batch by date. Never cut between files
+		// whose sequence ranges overlap, even if the first file has expired.
+		high = max(high, entry.MaxSequence)
+		if i+1 == len(manifest.Files) || high < manifest.Files[i+1].MinSequence {
+			cut = i + 1
 		}
 	}
-	if len(removed) == 0 {
+	if cut == 0 && len(manifest.PendingDeletes) == 0 {
 		return report, nil
 	}
-	manifest.Files = kept
-	if err := e.commitManifest(manifest); err != nil {
-		return RetentionReport{}, fmt.Errorf("commit retained usage manifest: %w", err)
+	manifest.PendingDeletes = append(manifest.PendingDeletes, manifest.Files[:cut]...)
+	manifest.Files = manifest.Files[cut:]
+	// Only named partitions below the retained range can be removed. Files
+	// outside the manifest may be awaiting adoption by a later export.
+	var rows int64
+	for _, entry := range manifest.PendingDeletes {
+		if _, err := time.Parse("2006-01-02", entry.Date); err != nil ||
+			entry.Path != entry.partitionPath() || entry.MinSequence == 0 ||
+			entry.MinSequence > entry.MaxSequence || entry.MaxSequence > manifest.LastSequence ||
+			(len(manifest.Files) != 0 && entry.MaxSequence >= manifest.Files[0].MinSequence) {
+			return report, fmt.Errorf("invalid usage partition pending removal: %q", entry.Path)
+		}
+		if err := addInt64(&rows, entry.Records); err != nil {
+			return report, err
+		}
 	}
-	for _, entry := range removed {
+	if cut > 0 {
+		if err := e.commitManifest(manifest); err != nil {
+			return report, fmt.Errorf("commit retained usage manifest: %w", err)
+		}
+	}
+	for _, entry := range manifest.PendingDeletes {
 		path, err := e.safeManifestPath(entry.Path)
 		if err != nil {
 			return report, err
 		}
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return report, fmt.Errorf("remove expired usage parquet: %w", err)
-		}
 		partition := filepath.Dir(path)
+		info, err := os.Lstat(partition)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // A previous pass already removed this directory.
+		}
+		if err != nil {
+			return report, err
+		}
+		if !info.IsDir() {
+			return report, fmt.Errorf("invalid usage partition directory: %s", partition)
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return report, fmt.Errorf("remove expired usage partition: %w", err)
+		}
 		if err := durable.SyncDirectory(partition); err != nil {
 			return report, err
 		}
@@ -455,7 +493,18 @@ func (e *Exporter) PruneBefore(cutoff time.Time) (RetentionReport, error) {
 	if err := durable.SyncDirectory(e.root); err != nil {
 		return report, err
 	}
+	// Acknowledge and report the batch only after all unlinks are durable.
+	count := len(manifest.PendingDeletes)
+	manifest.PendingDeletes = nil
+	if err := e.commitManifest(manifest); err != nil {
+		return report, fmt.Errorf("commit completed usage removals: %w", err)
+	}
+	report.FilesRemoved, report.RowsRemoved = count, rows
 	return report, nil
+}
+
+func (f ManifestFile) partitionPath() string {
+	return fmt.Sprintf("date=%s/usage-%020d-%020d.%s", f.Date, f.MinSequence, f.MaxSequence, partitionExtension(f.format()))
 }
 
 func (e *Exporter) publishPartition(date string, attempts []AttemptEvent) (ManifestFile, error) {
@@ -482,10 +531,8 @@ func (e *Exporter) publishPartition(date string, attempts []AttemptEvent) (Manif
 			}
 		}
 	}
-	relative := filepath.Join("date="+date,
-		fmt.Sprintf("usage-%020d-%020d.%s", entry.MinSequence, entry.MaxSequence, partitionExtension(e.format)))
-	entry.Path = filepath.ToSlash(relative)
-	path := filepath.Join(e.root, relative)
+	entry.Path = entry.partitionPath()
+	path := filepath.Join(e.root, filepath.FromSlash(entry.Path))
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return ManifestFile{}, fmt.Errorf("create usage partition: %w", err)
 	}
@@ -506,7 +553,7 @@ func (e *Exporter) publishPartition(date string, attempts []AttemptEvent) (Manif
 		}
 		version, ok := matchingOrphanSchema(existing, rows)
 		if !ok {
-			return ManifestFile{}, fmt.Errorf("existing usage partition conflicts with export: %s", relative)
+			return ManifestFile{}, fmt.Errorf("existing usage partition conflicts with export: %s", entry.Path)
 		}
 		entry.SchemaVersion = version
 	}

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // releasesDir holds one snapshot of default.yaml per published release. It is
@@ -150,6 +153,103 @@ func TestMigrationCarriesTheOperatorsValue(t *testing.T) {
 	// written. Writing it would be a value this migrator invented.
 	if strings.Contains(string(result.Output), "max_suspend_for") {
 		t.Error("max_suspend_for was written; it has no predecessor and absent already means the default")
+	}
+}
+
+func TestMigrationKeepsFlowSiblingsAndMovesValues(t *testing.T) {
+	const sections = `
+gateway: {max_total_attempts: 1, stream_idle_timeout: 30s,
+  failure_capture: {enabled: false, max_records_per_day: 42}
+}
+circuit_breaker: {consecutive_failures: 9, open_duration: 45s}
+routing: {max_suspend_for: 15m, probe_requests: 3}
+providers: {bedrock: {region: ignored}}
+# unrelated section
+logging: {level: 'warn'}
+`
+	mixed := strings.Replace(string(defaultTemplate), fmt.Sprintf("version: %d", SchemaVersion), "version: 1", 1) + sections
+	// JSON is also a YAML flow mapping. Here the version, sections being
+	// removed, moved values and unrelated settings all share one line.
+	var settings map[string]any
+	if err := yaml.Unmarshal([]byte(mixed), &settings); err != nil {
+		t.Fatal(err)
+	}
+	flow, err := json.Marshal(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name   string
+		source []byte
+	}{
+		{"mixed", []byte(mixed)},
+		{"flow document", flow},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := Migrate(tt.source)
+			if err != nil || len(result.Refusals) != 0 {
+				t.Fatalf("err=%v refusals=%v", err, result.Refusals)
+			}
+			cfg, err := Load(writeTemp(t, result.Output), LoadOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Version != SchemaVersion || cfg.Gateway.MaxTotalAttempts != 1 || cfg.Gateway.FailureCapture.MaxRecordsPerDay != 42 ||
+				cfg.Routing.AvailabilityFailures != 9 || time.Duration(cfg.Routing.SuspendFor) != 45*time.Second ||
+				cfg.Routing.ProbeRequests != 3 || time.Duration(cfg.Routing.MaxSuspendFor) != 15*time.Minute || cfg.Logging.Level != "warn" {
+				t.Fatalf("settings changed during migration:\n%s", result.Output)
+			}
+			if tt.name == "mixed" && !strings.Contains(string(result.Output), "# unrelated section\nlogging: {level: 'warn'}\n") {
+				t.Fatalf("rewrote an unrelated block:\n%s", result.Output)
+			}
+			again, err := Migrate(result.Output)
+			if err != nil || len(again.Actions) != 0 || string(again.Output) != string(result.Output) {
+				t.Fatalf("second migration changed the result: err=%v actions=%v", err, again.Actions)
+			}
+		})
+	}
+}
+
+func TestMigrationRefusesAmbiguousFlowValues(t *testing.T) {
+	for _, suffix := range []string{
+		"circuit_breaker: {consecutive_failures: 2, consecutive_failures: 8}",
+		"circuit_breaker: {<<: {consecutive_failures: 8}}",
+		"circuit_breaker: {consecutive_failures: 2, unrecognized: 8}",
+		"---\n{version: 1, gateway: {max_total_attempts: 1}}",
+	} {
+		source := string(defaultTemplate) + "\n" + suffix + "\n"
+		if result, err := Migrate([]byte(source)); err == nil || len(result.Output) != 0 {
+			t.Fatalf("unsafe migration of %q: err=%v output=%d bytes", suffix, err, len(result.Output))
+		}
+	}
+}
+
+func TestMigrationRefusesToRebindAliases(t *testing.T) {
+	base := strings.Replace(string(defaultTemplate), "retention_days: 90", "retention_days: &n 4", 1)
+	for _, section := range []string{
+		"providers: {bedrock: {region: &n 2}}",
+		"circuit_breaker: {consecutive_failures: &n 2}",
+	} {
+		// Both expansions are valid integers. Dropping or moving the second
+		// anchor past the alias would change the attempt cap from 2 to 4.
+		source := base + "\n" + section + "\ngateway: {max_total_attempts: *n}\nrouting: {probe_requests: 1}\n"
+		result, err := Migrate([]byte(source))
+		if err == nil || !strings.Contains(err.Error(), "anchor") || len(result.Output) != 0 {
+			t.Fatalf("unsafe migration of %q: err=%v output=%d bytes", section, err, len(result.Output))
+		}
+	}
+}
+
+func TestMigrationCarriesAnnotationsAndLineEndings(t *testing.T) {
+	source := string(defaultTemplate) + "\ncircuit_breaker:\n  # chosen during failover drill\n  consecutive_failures: 8\n"
+	result, err := Migrate([]byte(strings.ReplaceAll(source, "\n", "\r\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := string(result.Output)
+	if strings.Contains(strings.ReplaceAll(output, "\r\n", ""), "\n") ||
+		!strings.Contains(output, "# chosen during failover drill\r\n  availability_failures: 8") {
+		t.Fatalf("lost annotation or CRLF line endings:\n%s", output)
 	}
 }
 

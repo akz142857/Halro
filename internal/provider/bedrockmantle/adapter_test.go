@@ -783,3 +783,50 @@ func TestMantleStatelessStreamPreservesUTF8(t *testing.T) {
 		t.Fatal("lost or duplicated text")
 	}
 }
+
+func TestResponsesStreamRejectsInvalidFirstFrameWithoutLosingTerminalUsage(t *testing.T) {
+	const (
+		created  = `data: {"type":"response.created","response":{"id":"resp_1","model":"m"}}` + "\n\n"
+		snapshot = `"response":{"id":"resp_1","model":"m","usage":{"input_tokens":12,"output_tokens":8,"total_tokens":20}}`
+		terminal = `data: {"type":"response.completed",` + snapshot + "}\n\n"
+	)
+	for _, tt := range []struct {
+		name, body string
+		wantUsage  bool
+	}{
+		{"EOF", "", false},
+		{"done only", "data: [DONE]\n\n", false},
+		{"invalid JSON", "data: {\n\n", false},
+		{"mismatched event", "event: response.created\n" + terminal, false},
+		{"missing identity", "data: {\"type\":\"response.created\"}\n\n", false},
+		{"early delta", `data: {"type":"response.output_text.delta","delta":"hi"}` + "\n\n", false},
+		{"early lifecycle", `data: {"type":"response.in_progress"}` + "\n\n", false},
+		{"unknown event", `data: {"type":"unsupported"}` + "\n\n", false},
+		{"error", `data: {"type":"error","code":"server_error"}` + "\n\n", false},
+		{"missing created", terminal, true},
+		{"incomplete", strings.Replace(terminal, "completed", "incomplete", 1), true},
+		{"failed", strings.Replace(terminal, "completed", "failed", 1), true},
+		{"changed response", created + strings.Replace(terminal, "resp_1", "resp_2", 1), false},
+		{"changed model", created + strings.Replace(terminal, `"model":"m"`, `"model":"other"`, 1), false},
+		{"negative input", strings.Replace(terminal, "12", "-1", 1), false},
+		{"negative output", strings.Replace(terminal, "8", "-1", 1), false},
+		{"negative total", strings.Replace(terminal, "20", "-1", 1), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			adapter := testAdapter(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(tt.body))}, nil
+			}))
+			usage, err := adapter.ChatStream(t.Context(), mantleChatCall(), func(semantic.Event) error {
+				t.Fatal("invalid stream reached the caller")
+				return nil
+			})
+			var failure *provider.Error
+			if !errors.As(err, &failure) || !failure.Ambiguous || failure.Retryable {
+				t.Fatalf("want ambiguous stream failure, got %+v", failure)
+			}
+			if (usage != nil) != tt.wantUsage || usage != nil && (usage.PromptTokens != 12 || usage.CompletionTokens != 8) {
+				t.Fatalf("usage=%+v", usage)
+			}
+		})
+	}
+}

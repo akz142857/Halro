@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 import hashlib
 from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import time
 from urllib.request import Request, urlopen
@@ -31,6 +33,71 @@ def identity(version: str, commit: str) -> None:
 def field(source: str, key: str) -> str | None:
     match = re.search(rf"^\s*{re.escape(key)}: ['\"]?([^'\"\s,]+)", source, re.M)
     return match[1] if match else None
+
+
+def fenced_code(markdown: str) -> Iterable[tuple[str, str]]:
+    """Yield language and contents of each code block, including nested lists."""
+    lines = []
+    fence = ""
+    markdown = re.sub(r"<!--.*?(?:-->|\Z)", "", markdown, flags=re.S)
+    for line in markdown.splitlines():
+        if not fence:
+            opening = re.match(r"^\s*(`{3,}|~{3,})\s*(\S*)", line)
+            if opening:
+                fence, language = opening.groups()
+        elif line.strip().startswith(fence) and not line.strip().strip(fence[0]):
+            yield language, "\n".join(lines)
+            lines.clear()
+            fence = ""
+        else:
+            lines.append(line)
+    if fence:
+        raise ValueError("unclosed installation code fence")
+
+
+def installation_words(line: str) -> Iterable[tuple[bool, str]]:
+    """Mark words where a shell assignment can occur, excluding e.g. echo arguments."""
+    # Keep quotes so only the value can be quoted. A # starts a comment
+    # at a word boundary, but VERSION=v1.2.3#old assigns the suffix too.
+    words = shlex.shlex(line, posix=False, punctuation_chars=";&|")
+    words.commenters = ""
+    words.whitespace_split = True
+    prefix = True
+    for word in words:
+        if word.startswith("#"):
+            break
+        if word in (";", "&&", "||", "|", "&"):
+            prefix = True
+            continue
+        yield prefix, word
+        if word not in ("export", "readonly", "declare", "typeset", "local", "env") and not re.match(
+            r"^(-\w+|[A-Za-z_]\w*=)", word
+        ):
+            prefix = False
+
+
+def verify_installation(blocks: Iterable[tuple[str, str]], version: str) -> None:
+    """Require a literal shell pin and check every assignment and tagged image."""
+    image = "ghcr.io/akz142857/halro:"
+    pins = {f"VERSION={version}", f'VERSION="{version}"', f"VERSION='{version}'"}
+    found = False
+    # Untagged code is also used by plain HTML renderers. Check image
+    # references in every language, including Compose and Kubernetes YAML.
+    shells = {"", "bash", "sh", "shell", "zsh", "shellscript", "console"}
+    for language, code in blocks:
+        shell = language.lower() in shells
+        for line in code.splitlines():
+            if "VERSION" not in line and image not in line:
+                continue
+            for prefix, word in installation_words(line):
+                if shell and prefix and word.lstrip("\"'").startswith(("VERSION=", "VERSION+=")):
+                    found = True
+                    if word not in pins:
+                        raise ValueError("stale installation version")
+                if image in word and word.strip("\"'").split(image, 1)[1].split("@", 1)[0] != version:
+                    raise ValueError("stale installation image")
+    if not found:
+        raise ValueError("missing installation VERSION assignment")
 
 
 def validate_candidate(files: dict[str, bytes], manifest: bytes, version: str, commit: str) -> dict:
@@ -60,11 +127,19 @@ def validate_candidate(files: dict[str, bytes], manifest: bytes, version: str, c
             raise ValueError(f"{path}: docs review is not pinned to the release")
         if "/en/" in path and field(front, "translatedFromRevision") != commit:
             raise ValueError(f"{path}: translation review is stale")
-        if version not in body:
+        if not re.search(rf"(?<![\w.-]){re.escape(version)}(?![\w.+-])", body):
             raise ValueError(f"{path}: current release is not visible")
-        pins = re.findall(r"(?:VERSION=|ghcr\.io/akz142857/halro:)(v\d+\.\d+\.\d+(?:-[\w.-]+)?)", body)
-        if any(pin != version for pin in pins):
-            raise ValueError(f"{path}: stale installation version")
+        if path.endswith("quickstart-install.md"):
+            try:
+                verify_installation(fenced_code(body), version)
+            except ValueError as error:
+                raise ValueError(f"{path}: {error}") from error
+        else:
+            # Landing pages can carry optional inline examples. They do not
+            # have to contain an installer, but must not advertise stale pins.
+            pins = re.findall(r"""(?:VERSION=["']?|ghcr\.io/akz142857/halro:)(v\d+\.\d+\.\d+(?:-[\w.-]+)?)""", body)
+            if any(pin != version for pin in pins):
+                raise ValueError(f"{path}: stale installation version")
     return {"version": version, "halro_commit": commit, "manifest_sha256": digest,
             "entry_points": list(ENTRY_POINTS), "result": "verified"}
 
@@ -96,18 +171,48 @@ class VisibleText(HTMLParser):
         super().__init__()
         self.parts = []
         self.hidden = 0
+        self.paragraph = False
+        self.code_depth = 0
+        self.blocks = []
+        self.code = []
 
     def handle_starttag(self, tag, attrs):
-        if tag in ("script", "style"):
+        if tag in ("script", "style", "template"):
             self.hidden += 1
+        if not self.hidden:
+            if tag == "p":
+                self.paragraph = True
+            if tag == "pre" or (tag == "code" and not self.paragraph):
+                if not self.code_depth:
+                    self.language = ""
+                    self.code.clear()
+                attributes = dict(attrs)
+                classes = (attributes.get("class") or "").split()
+                self.language = attributes.get("data-language") or next(
+                    (c.removeprefix("language-") for c in classes if c.startswith("language-")), self.language
+                )
+                self.code_depth += 1
+            # Astro renders syntax tokens as adjacent spans, and lines as
+            # divs. Break only at line boundaries so split pins stay intact.
+            line_span = tag == "span" and "line" in (dict(attrs).get("class") or "").split()
+            if self.code_depth and (tag in ("div", "br", "li", "pre", "code") or line_span):
+                self.code.append("\n")
 
     def handle_endtag(self, tag):
-        if tag in ("script", "style"):
+        if tag == "p":
+            self.paragraph = False
+        if not self.hidden and tag in ("pre", "code") and self.code_depth:
+            self.code_depth -= 1
+            if not self.code_depth:
+                self.blocks.append((self.language, "".join(self.code)))
+        if tag in ("script", "style", "template"):
             self.hidden = max(0, self.hidden - 1)
 
     def handle_data(self, value):
         if not self.hidden:
             self.parts.append(value)
+            if self.code_depth:
+                self.code.append(value)
 
 
 def public_expectations(version: str, commit: str) -> dict[str, list[str]]:
@@ -136,8 +241,13 @@ def check_public(version: str, commit: str, fetch_page=fetch) -> list[str]:
         try:
             parser = VisibleText()
             parser.feed(fetch_page(path))
-            text = "".join(parser.parts)
-            if any(term not in text for term in expected):
+            parser.close()
+            if path.endswith("/quickstart-install/"):
+                try:
+                    verify_installation(parser.blocks, version)
+                except ValueError as error:
+                    problems.append(f"{path}: {error}")
+            elif any(term not in "".join(parser.parts) for term in expected):
                 problems.append(f"{path}: release content has not arrived")
         except Exception as error:
             problems.append(f"{path}: {type(error).__name__}")

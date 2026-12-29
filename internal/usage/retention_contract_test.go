@@ -127,6 +127,101 @@ func TestReconcileComparesOnlyWhatParquetStillHolds(t *testing.T) {
 	}
 }
 
+// Recovery can settle an older attempt after a newer one. Its UTC partition
+// must stay until every earlier settlement has also expired.
+func TestPruneKeepsALedgerSuffixAcrossRecovery(t *testing.T) {
+	cutoff := time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC)
+	for _, format := range []string{FormatParquet, FormatNDJSON} {
+		for _, tc := range []struct {
+			name string
+			days []int
+			drop int
+		}{
+			{"chronological", []int{-1, 0, 1}, 1},
+			{"late_tail", []int{0, -1}, 0},
+			{"late_middle", []int{0, -1, 1}, 0},
+			{"expired_prefix_then_late_middle", []int{-2, 0, -1, 1}, 1},
+		} {
+			t.Run(format+"/"+tc.name, func(t *testing.T) {
+				exporter, err := NewExporterWithOptions(t.TempDir(), Options{Format: format})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var attempts attemptSlice
+				for i, day := range tc.days {
+					at := cutoff.AddDate(0, 0, day)
+					attempts = append(attempts, AttemptEvent{
+						EventID: fmt.Sprintf("evt_%d", i), Sequence: uint64(7 + 3*i),
+						StartedAt: at, CompletedAt: at, Status: "success",
+					})
+				}
+				before, err := exporter.Export(attempts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				prune := func(date time.Time, drop, keep int) {
+					t.Helper()
+					report, err := exporter.PruneBefore(date)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if report.FilesRemoved != drop || report.RowsRemoved != int64(drop) {
+						t.Fatalf("prune = %+v, want %d files and rows removed", report, drop)
+					}
+					check, err := exporter.Reconcile(attempts)
+					if err != nil || check.LedgerRecords != int64(keep) || check.ParquetRecords != int64(keep) {
+						t.Fatalf("reconcile = %+v, %v, want %d attempts", check, err, keep)
+					}
+					again, err := exporter.Export(attempts)
+					if err != nil || again.LastSequence != before.LastSequence || len(again.Files) != keep {
+						t.Fatalf("re-export = %+v, %v", again, err)
+					}
+				}
+				remaining := len(attempts) - tc.drop
+				prune(cutoff, tc.drop, remaining)
+				prune(cutoff, 0, remaining)
+				prune(cutoff.AddDate(0, 0, 2), remaining, 0)
+			})
+		}
+	}
+}
+
+func TestPrunePreservesOverlappingLegacyPartitions(t *testing.T) {
+	exporter, err := NewExporter(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cutoff := time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC)
+	old := cutoff.Add(-time.Second)
+	attempts := attemptSlice{
+		{EventID: "old", Sequence: 2, StartedAt: old, CompletedAt: old},
+		{EventID: "current", Sequence: 5, StartedAt: cutoff, CompletedAt: cutoff},
+		{EventID: "recovered", Sequence: 8, StartedAt: old, CompletedAt: old},
+	}
+	// Older exporters grouped the entire batch by day, so the first file
+	// can straddle the first retained sequence.
+	older, err := exporter.publishPartition("2026-09-01", []AttemptEvent{attempts[0], attempts[2]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := exporter.publishPartition("2026-09-02", attempts[1:2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := exporter.commitManifest(Manifest{
+		SchemaVersion: parquetSchemaVersion, LastSequence: 8, Files: []ManifestFile{older, current},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	report, err := exporter.PruneBefore(cutoff)
+	if err != nil || report.FilesRemoved != 0 {
+		t.Fatalf("prune split an overlapping range: %+v, %v", report, err)
+	}
+	if err := exporter.Verify(attempts); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // The dashboard's hourly series spans exactly seven days.
 func TestTheDashboardNeedsSevenDaysOfHistory(t *testing.T) {
 	now := time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC)

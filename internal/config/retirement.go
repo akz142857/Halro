@@ -3,7 +3,8 @@ package config
 import (
 	"bytes"
 	"fmt"
-	"sort"
+	"io"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -230,11 +231,17 @@ type MigrationResult struct {
 // wrote always passes `halro config check`.
 func Migrate(source []byte) (MigrationResult, error) {
 	var root yaml.Node
-	if err := yaml.Unmarshal(source, &root); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(source))
+	if err := decoder.Decode(&root); err != nil {
 		return MigrationResult{}, fmt.Errorf("parse config: %w", err)
 	}
+	// A flow document may need rewriting as a whole. Re-encoding only its
+	// first node must never discard a second document or a broken suffix.
+	if err := decoder.Decode(&yaml.Node{}); err != io.EOF {
+		return MigrationResult{}, fmt.Errorf("migration requires a single YAML document")
+	}
 	found := findRetired(&root)
-	declared, versionLine, err := declaredVersion(&root)
+	declared, err := declaredVersion(&root)
 	if err != nil {
 		return MigrationResult{}, err
 	}
@@ -261,34 +268,46 @@ func Migrate(source []byte) (MigrationResult, error) {
 		return result, nil
 	}
 
+	newline := "\n"
+	if bytes.Contains(source, []byte("\r\n")) && bytes.Count(source, []byte("\r\n")) == bytes.Count(source, []byte("\n")) {
+		newline = "\r\n"
+		source = bytes.ReplaceAll(source, []byte("\r\n"), []byte("\n"))
+	}
 	lines := splitLines(source)
-	edits, err := planEdits(&root, lines, found)
+	edits, err := planEdits(&root, lines, found, declared)
 	if err != nil {
 		return MigrationResult{}, err
 	}
-	if declared != SchemaVersion {
-		edits = append(edits, edit{
-			start:       versionLine,
-			end:         versionLine,
-			replacement: []string{fmt.Sprintf("version: %d", SchemaVersion)},
-			description: fmt.Sprintf("advance the schema version from %d to %d", declared, SchemaVersion),
-		})
-	}
 	// Descending, so an earlier edit's line numbers stay valid.
-	sort.Slice(edits, func(a, b int) bool { return edits[a].start > edits[b].start })
+	slices.Reverse(edits)
 	for _, edit := range edits {
+		// The CLI preview should only show the changed part of the section.
+		removed, added := lines[edit.start-1:edit.end], edit.replacement
+		for len(removed) > 0 && len(added) > 0 && removed[0] == added[0] {
+			removed, added = removed[1:], added[1:]
+		}
+		for len(removed) > 0 && len(added) > 0 && removed[len(removed)-1] == added[len(added)-1] {
+			removed, added = removed[:len(removed)-1], added[:len(added)-1]
+		}
 		result.Actions = append(result.Actions, MigrationAction{
 			Description: edit.description,
-			Removed:     append([]string(nil), lines[edit.start-1:edit.end]...),
-			Added:       append([]string(nil), edit.replacement...),
+			Removed:     slices.Clone(removed),
+			Added:       slices.Clone(added),
 		})
 		rest := append(append([]string(nil), edit.replacement...), lines[edit.end:]...)
 		lines = append(lines[:edit.start-1], rest...)
 	}
 
-	output := []byte(strings.Join(lines, "\n"))
+	output := []byte(strings.Join(lines, newline))
 	if len(source) > 0 && source[len(source)-1] == '\n' {
-		output = append(output, '\n')
+		output = append(output, newline...)
+	}
+	// Loading alone cannot distinguish a dropped setting from an omission
+	// that intentionally selects the default. Compare against the edited
+	// tree as well, before the CLI receives anything it could write.
+	var written yaml.Node
+	if err := yaml.Unmarshal(output, &written); err != nil || !sameYAMLValues(&root, &written) {
+		return MigrationResult{}, fmt.Errorf("cannot safely preserve the YAML settings during migration. Expand the affected mappings and retry")
 	}
 	if err := loadsAfterMigration(output); err != nil {
 		return MigrationResult{}, fmt.Errorf("the migrated configuration would not load, so none of it was written: %w", err)
@@ -301,21 +320,21 @@ func Migrate(source []byte) (MigrationResult, error) {
 // configuration it is. A file that declares none is not a shape any release
 // shipped, and inventing one would be guessing at what the rest of the file
 // means — so it is refused rather than repaired.
-func declaredVersion(root *yaml.Node) (version, line int, err error) {
+func declaredVersion(root *yaml.Node) (int, error) {
 	key, value := lookupPath(root, "version")
 	if key == nil {
-		return 0, 0, fmt.Errorf("the configuration declares no `version`, so there is no shape to "+
+		return 0, fmt.Errorf("the configuration declares no `version`, so there is no shape to "+
 			"migrate from: add `version: %d` if it came from a release older than this one, or "+
 			"`version: %d` if it is current", SchemaVersion-1, SchemaVersion)
 	}
 	if value.Kind != yaml.ScalarNode || value.Tag != "!!int" {
-		return 0, 0, fmt.Errorf("the configuration's `version` is %q, which is not a schema version", value.Value)
+		return 0, fmt.Errorf("the configuration's `version` is %q, which is not a schema version", value.Value)
 	}
 	version, parseErr := strconv.Atoi(value.Value)
 	if parseErr != nil || version <= 0 {
-		return 0, 0, fmt.Errorf("the configuration's `version` is %q, which is not a schema version", value.Value)
+		return 0, fmt.Errorf("the configuration's `version` is %q, which is not a schema version", value.Value)
 	}
-	return version, key.Line, nil
+	return version, nil
 }
 
 // loadsAfterMigration is the guarantee that a file this wrote passes
@@ -341,15 +360,9 @@ func loadsAfterMigration(output []byte) error {
 // lands where the old one was, keeping the annotated file's grouping and the
 // diff local.
 type edit struct {
-	start, end  int // inclusive, 1-indexed; end < start means insert before start
+	start, end  int // inclusive, 1-indexed
 	replacement []string
 	description string
-}
-
-// movedValue is one retired key's value on its way to the path that replaced it.
-type movedValue struct {
-	to    string
-	value string
 }
 
 // conflictingMoves names every retired key whose destination the operator has
@@ -375,110 +388,188 @@ func conflictingMoves(root *yaml.Node, found []Retirement) []string {
 	return conflicts
 }
 
-func planEdits(root *yaml.Node, lines []string, found []Retirement) ([]edit, error) {
-	var cuts []edit
-	// anchors records, per destination section, the cut it should be written
-	// into when the file has no such section yet.
-	anchors := make(map[string]int)
-	moves := make(map[string][]movedValue)
-	var order []string
+// An inherited setting can already occupy a destination that lookupPath
+// cannot see. Editing an anchored mapping can change a second setting via
+// an alias. Only require explicit keys on the mappings we need to edit.
+func checkMigrationMapping(node *yaml.Node) error {
+	if node.Kind != yaml.MappingNode || node.Anchor != "" {
+		return fmt.Errorf("cannot safely migrate line %d. Expand the mapping without YAML anchors", node.Line)
+	}
+	seen := make(map[string]bool)
+	for i := 0; i < len(node.Content); i += 2 {
+		key := node.Content[i]
+		if key.Kind != yaml.ScalarNode || key.ShortTag() == "!!merge" || seen[key.Value] {
+			return fmt.Errorf("cannot safely migrate line %d. Use explicit, unique YAML keys", key.Line)
+		}
+		seen[key.Value] = true
+	}
+	return nil
+}
+
+// Removing a nested anchor can silently rebind a later alias to an earlier
+// anchor with the same name. Follow the syntax tree, never alias pointers.
+func containsYAMLAnchor(node *yaml.Node) bool {
+	return node.Anchor != "" || slices.ContainsFunc(node.Content, containsYAMLAnchor)
+}
+
+// planEdits applies changes to key/value pairs, tracking the top-level sections that
+// need rendering. A flow mapping can put every key on the same line.
+func planEdits(root *yaml.Node, lines []string, found []Retirement, declared int) ([]edit, error) {
+	mapping := root.Content[0]
+	if err := checkMigrationMapping(mapping); err != nil {
+		return nil, err
+	}
+	before := slices.Clone(mapping.Content)
+	changed := make(map[*yaml.Node]string)
+
+	// Collect the values before removing their containing sections. Keep
+	// scalars as YAML nodes so quoting and types survive the move.
+	moves := make(map[string][]*yaml.Node)
+	for _, retirement := range found {
+		if retirement.ReplacedBy == "" {
+			continue
+		}
+		key, value := lookupPath(root, retirement.Path)
+		parent, leaf := splitPath(retirement.ReplacedBy)
+		if parent == "" && value.Kind == yaml.MappingNode {
+			if err := checkMigrationMapping(value); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if parent == "" || value.Kind != yaml.ScalarNode {
+			return nil, fmt.Errorf("cannot safely move %s to %s. Use explicit scalar values", retirement.Path, retirement.ReplacedBy)
+		}
+		renamed := *key
+		renamed.Value = leaf
+		moves[parent] = append(moves[parent], &renamed, value)
+	}
 
 	for _, retirement := range found {
 		key, value := lookupPath(root, retirement.Path)
 		if key == nil {
-			continue
+			continue // Its enclosing section was already removed.
 		}
-		parent, leaf := splitPath(retirement.ReplacedBy)
-		if retirement.ReplacedBy != "" && value.Kind == yaml.ScalarNode {
-			if parent == "" {
-				return nil, fmt.Errorf("%s is replaced by a top-level scalar, which this migrator does not write", retirement.Path)
-			}
-			if _, seen := moves[parent]; !seen {
-				order = append(order, parent)
-			}
-			moves[parent] = append(moves[parent], movedValue{to: leaf, value: value.Value})
-		}
-		if coveredByACut(cuts, key.Line) {
-			continue
-		}
-		cut := blockExtent(lines, key.Line, key.Column-1)
-		cuts = append(cuts, edit{
-			start:       cut[0],
-			end:         cut[1],
-			description: fmt.Sprintf("remove %s", retirement.Path),
-		})
-		if retirement.ReplacedBy != "" {
-			section, _ := splitPath(retirement.ReplacedBy)
-			if section == "" {
-				section = retirement.ReplacedBy
-			}
-			if _, seen := anchors[section]; !seen {
-				anchors[section] = len(cuts) - 1
+		parent, _ := splitPath(retirement.Path)
+		section, container := key, mapping
+		if parent != "" {
+			section, container = lookupPath(root, parent)
+			if err := checkMigrationMapping(container); err != nil {
+				return nil, err
 			}
 		}
+		if key.Anchor != "" || containsYAMLAnchor(value) {
+			return nil, fmt.Errorf("cannot safely remove %s. Expand its YAML anchors and retry", retirement.Path)
+		}
+		target := retirement.ReplacedBy
+		if target != "" && value.Kind == yaml.MappingNode && len(moves[target]) != len(value.Content) {
+			return nil, fmt.Errorf("cannot safely move every setting in %s. Review its keys before retrying", retirement.Path)
+		}
+		if len(moves[target]) > 0 {
+			if existing, _ := lookupPath(root, target); existing == nil {
+				// Reuse the old section's position for the new one.
+				changed[key] = fmt.Sprintf("replace %s with %s, carrying its values", retirement.Path, target)
+				key.Value = target
+				*value = yaml.Node{Kind: yaml.MappingNode, Tag: "!!map", Content: moves[target]}
+				delete(moves, target)
+				continue
+			}
+		}
+		i := slices.Index(container.Content, key)
+		container.Content = slices.Delete(container.Content, i, i+2)
+		changed[section] = "remove " + retirement.Path
 	}
 
-	for _, parent := range order {
-		entries := moves[parent]
-		if key, _ := lookupPath(root, parent); key != nil {
-			indent := strings.Repeat(" ", key.Column-1+2)
-			added := make([]string, 0, len(entries))
-			for _, entry := range entries {
-				added = append(added, fmt.Sprintf("%s%s: %s", indent, entry.to, entry.value))
-			}
-			cuts = append(cuts, edit{
-				start:       key.Line + 1,
-				end:         key.Line,
-				replacement: added,
-				description: fmt.Sprintf("write %d value(s) into the existing %s", len(added), parent),
-			})
-			continue
+	for parent, entries := range moves {
+		key, destination := lookupPath(root, parent)
+		if destination == nil {
+			return nil, fmt.Errorf("cannot find a section for %s", parent)
 		}
-		index, anchored := anchors[parent]
-		if !anchored {
-			return nil, fmt.Errorf("nothing to anchor the new %s section to", parent)
+		if err := checkMigrationMapping(destination); err != nil {
+			return nil, err
 		}
-		block := []string{
-			fmt.Sprintf("# Written by `halro config migrate` from %s.", retiredSourceOf(found, parent)),
-			parent + ":",
+		destination.Content = append(destination.Content, entries...)
+		changed[key] = fmt.Sprintf("write %d value(s) into the existing %s", len(entries)/2, parent)
+	}
+	if declared != SchemaVersion {
+		key, value := lookupPath(root, "version")
+		if value.Anchor != "" {
+			return nil, fmt.Errorf("cannot safely advance version. Expand its YAML anchor and retry")
 		}
-		for _, entry := range entries {
-			block = append(block, fmt.Sprintf("  %s: %s", entry.to, entry.value))
+		value.Value = strconv.Itoa(SchemaVersion)
+		changed[key] = fmt.Sprintf("advance the schema version from %d to %d", declared, SchemaVersion)
+	}
+	if mapping.Style&yaml.FlowStyle != 0 {
+		rendered, err := renderSection(root)
+		if err != nil {
+			return nil, err
 		}
-		cuts[index].replacement = block
-		cuts[index].description = fmt.Sprintf("replace %s with %s, carrying its values",
-			retiredSourceOf(found, parent), parent)
+		return []edit{{start: 1, end: len(lines), replacement: rendered, description: "migrate the flow-style configuration"}}, nil
 	}
 
-	// A pure deletion between two blank lines would otherwise leave a double
-	// blank where the section was.
-	for index, cut := range cuts {
-		if len(cut.replacement) > 0 || cut.end < cut.start {
+	// Leave unrelated blocks and comments byte-for-byte alone. The next
+	// top-level key bounds a section even if a closing brace is unindented.
+	var edits []edit
+	for i := 0; i < len(before); i += 2 {
+		key := before[i]
+		description, touched := changed[key]
+		if !touched {
 			continue
 		}
-		if cut.start > 1 && strings.TrimSpace(lines[cut.start-2]) == "" &&
-			cut.end < len(lines) && strings.TrimSpace(lines[cut.end]) == "" {
-			cuts[index].end++
+		end := len(lines)
+		if i+2 < len(before) {
+			end = before[i+2].Line - 1
 		}
+		if key.Line > end || end > len(lines) || key.Column != 1 {
+			return nil, fmt.Errorf("cannot safely edit line %d. Expand the top-level mapping and retry", key.Line)
+		}
+		for end > key.Line {
+			line := strings.TrimSpace(lines[end-1])
+			if line != "" && !strings.HasPrefix(line, "#") && line != "..." {
+				break
+			}
+			end--
+		}
+		change := edit{start: key.Line, end: end, description: description}
+		if slices.Contains(mapping.Content, key) {
+			localKey := *key
+			localKey.HeadComment, localKey.FootComment = "", ""
+			section := yaml.Node{Kind: yaml.MappingNode, Content: []*yaml.Node{&localKey, before[i+1]}}
+			rendered, err := renderSection(&section)
+			if err != nil {
+				return nil, err
+			}
+			change.replacement = rendered
+		}
+		edits = append(edits, change)
 	}
-	return cuts, nil
+	return edits, nil
 }
 
-// retiredSourceOf names the retired section whose values a destination is
-// receiving, for the provenance comment the migration writes.
-func retiredSourceOf(found []Retirement, destination string) string {
-	for _, retirement := range found {
-		if retirement.ReplacedBy == destination {
-			return retirement.Path
-		}
-		if parent, _ := splitPath(retirement.ReplacedBy); parent == destination {
-			if section, _ := splitPath(retirement.Path); section != "" {
-				return section
-			}
-			return retirement.Path
+func renderSection(node *yaml.Node) ([]string, error) {
+	var buf bytes.Buffer
+	encoder := yaml.NewEncoder(&buf)
+	encoder.SetIndent(2)
+	if err := encoder.Encode(node); err != nil {
+		return nil, fmt.Errorf("render migrated YAML: %w", err)
+	}
+	if err := encoder.Close(); err != nil {
+		return nil, fmt.Errorf("finish migrated YAML: %w", err)
+	}
+	return splitLines(buf.Bytes()), nil
+}
+
+// Ignore presentation changes. Retain tags, values, aliases and ordering.
+func sameYAMLValues(a, b *yaml.Node) bool {
+	if a.Kind != b.Kind || a.ShortTag() != b.ShortTag() || a.Value != b.Value || a.Anchor != b.Anchor || len(a.Content) != len(b.Content) {
+		return false
+	}
+	for i := range a.Content {
+		if !sameYAMLValues(a.Content[i], b.Content[i]) {
+			return false
 		}
 	}
-	return "a retired key"
+	return true
 }
 
 func splitPath(path string) (parent, leaf string) {
@@ -487,45 +578,6 @@ func splitPath(path string) (parent, leaf string) {
 		return "", path
 	}
 	return path[:index], path[index+1:]
-}
-
-func coveredByACut(cuts []edit, line int) bool {
-	for _, cut := range cuts {
-		if line >= cut.start && line <= cut.end {
-			return true
-		}
-	}
-	return false
-}
-
-// blockExtent returns the inclusive 1-indexed line range a key owns: the
-// contiguous comment block above it, the key itself, and everything indented
-// under it. Comments below the block belong to the key that follows and stay.
-func blockExtent(lines []string, keyLine, keyIndent int) [2]int {
-	start := keyLine
-	for start > 1 && isComment(lines[start-2]) {
-		start--
-	}
-	end := keyLine
-	for line := keyLine + 1; line <= len(lines); line++ {
-		text := lines[line-1]
-		if strings.TrimSpace(text) == "" || isComment(text) {
-			continue
-		}
-		if indentOf(text) <= keyIndent {
-			break
-		}
-		end = line
-	}
-	return [2]int{start, end}
-}
-
-func isComment(line string) bool {
-	return strings.HasPrefix(strings.TrimSpace(line), "#")
-}
-
-func indentOf(line string) int {
-	return len(line) - len(strings.TrimLeft(line, " "))
 }
 
 func splitLines(source []byte) []string {

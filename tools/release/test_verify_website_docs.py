@@ -26,7 +26,10 @@ class WebsiteDocsTests(unittest.TestCase):
             "src/data/served-profile-state.json": json.dumps(dict(source_commit=self.commit)).encode(),
         }
         for path in docs.ENTRY_POINTS:
-            self.files[path] = f"---\nsourceRevision: {self.commit}\ntranslatedFromRevision: {self.commit}\nverifiedAgainst: {{ release: {self.version}, commit: {self.commit} }}\n---\nCurrent {self.version}\nVERSION={self.version}\n".encode()
+            source = f"---\nsourceRevision: {self.commit}\ntranslatedFromRevision: {self.commit}\nverifiedAgainst: {{ release: {self.version}, commit: {self.commit} }}\n---\nCurrent {self.version}\n"
+            if path.endswith("quickstart-install.md"):
+                source += f"```bash\nVERSION={self.version}\n```\n"
+            self.files[path] = source.encode()
 
     def validate(self, files):
         return docs.validate_candidate(files, self.manifest, self.version, self.commit)
@@ -105,14 +108,81 @@ class WebsiteDocsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "stale installation"):
                 self.validate(files)
 
+    def test_landing_pages_still_reject_stale_examples_and_longer_versions(self):
+        for path in docs.ENTRY_POINTS[::2]:
+            for body in (b"Current v1.2.3\n`VERSION=v1.2.2`", b"Current v1.2.30",
+                         b"Current v1.2.3\nghcr.io/akz142857/halro:v1.2.2"):
+                with self.subTest(path=path, body=body):
+                    source = self.files[path].replace(b"Current v1.2.3", body)
+                    with self.assertRaises(ValueError):
+                        self.validate({**self.files, path: source})
+
     def test_english_review_cannot_lag_source(self):
         path = docs.ENTRY_POINTS[2]
         files = {**self.files, path: self.files[path].replace(b"translatedFromRevision: a", b"translatedFromRevision: b")}
         with self.assertRaisesRegex(ValueError, "translation"):
             self.validate(files)
 
+    def test_candidate_checks_every_install_command_in_both_languages(self):
+        for path in docs.ENTRY_POINTS[1::2]:
+            for bad in ('VERSION="v1.2.2"', "export VERSION='v1.2.2'", "VERSION=latest",
+                        "VERSION=$TAG", "VERSION=v1.2.30", 'VERSION="v1.2.3"extra', "VERSION=v1.2.3#old",
+                        "VERSION=v1.2.3; export VERSION='v1.2.2'", "VERSION=latest && echo done",
+                        "declare -x VERSION=v1.2.2", "VERSION+=-old", '"VERSION=v1.2.3"',
+                        "image: ghcr.io/akz142857/halro:v1.2.3-rc.1"):
+                with self.subTest(path=path, command=bad):
+                    source = self.files[path] + f"~~~sh\n{bad}\n~~~\n".encode()
+                    with self.assertRaisesRegex(ValueError, "installation"):
+                        self.validate({**self.files, path: source})
+            for decoy in ("VERSION=v1.2.3", "```sh\n# VERSION=v1.2.3\n```", "```sh\necho 'VERSION=v1.2.3'\n```",
+                          "<!--\n```sh\nVERSION=v1.2.3\n```\n-->", "```text\nVERSION=v1.2.3\n```"):
+                with self.subTest(path=path, decoy=decoy):
+                    source = self.files[path].split(b"```", 1)[0] + decoy.encode()
+                    with self.assertRaisesRegex(ValueError, "installation"):
+                        self.validate({**self.files, path: source})
+
+    def test_nested_shell_and_yaml_examples_are_checked(self):
+        for path in docs.ENTRY_POINTS[1::2]:
+            for opening, line in (("bash", "VERSION=v1.2.2"), ("yaml", "image: ghcr.io/akz142857/halro:latest")):
+                with self.subTest(path=path, opening=opening):
+                    source = self.files[path] + f"1. Install\n\n    ```{opening}\n    {line}\n    ```\n".encode()
+                    with self.assertRaisesRegex(ValueError, "stale installation"):
+                        self.validate({**self.files, path: source})
+
     def pages(self):
-        return {path: "<p>" + " ".join(terms) + "</p>" for path, terms in docs.public_expectations(self.version, self.commit).items()}
+        return {path: f"<pre><code>{terms[0]}</code></pre>" if "quickstart-install" in path else f"<p>{terms[0]}</p>"
+                for path, terms in docs.public_expectations(self.version, self.commit).items()}
+
+    def test_public_requires_exact_pins_even_beside_a_valid_command(self):
+        for path in ("/docs/guides/quickstart-install/", "/en/docs/guides/quickstart-install/"):
+            for bad in ('VERSION=&quot;v1.2.2&quot;', "VERSION=latest", "VERSION=v1.2.30",
+                        "VERSION=v1.2.3-rc.1", "image: ghcr.io/akz142857/halro:latest"):
+                with self.subTest(path=path, command=bad):
+                    pages = self.pages()
+                    pages[path] += f"<pre><code><span>{bad}</span></code></pre>"
+                    self.assertEqual(len(docs.check_public(self.version, self.commit, pages.__getitem__)), 1)
+            for decoy in ("<p>VERSION=v1.2.3</p>", "<pre>VERSION=v1.2.30</pre>", "<script>VERSION=v1.2.3</script>",
+                          "<p>Use <code>VERSION=v1.2.3</code></p><pre>echo hi</pre>",
+                          '<pre data-language="text"><code>VERSION=v1.2.3</code></pre>',
+                          '<pre><code class="language-ini">VERSION=v1.2.3</code></pre>'):
+                pages = self.pages()
+                pages[path] = decoy
+                self.assertEqual(len(docs.check_public(self.version, self.commit, pages.__getitem__)), 1)
+
+    def test_quoted_prerelease_pins_and_split_highlighting(self):
+        self.version = "v1.2.3-rc.1"
+        files = {path: body.replace(b"v1.2.3", self.version.encode()) for path, body in self.files.items()}
+        pages = self.pages()
+        for path, quote in zip(docs.ENTRY_POINTS[1::2], ("'", '"')):
+            files[path] = files[path].replace(b"VERSION=v1.2.3-rc.1", f"export VERSION={quote}{self.version}{quote}".encode())
+            files[path] += b"\nPrevious release v1.2.2\n"
+        self.validate(files)
+        for path in pages:
+            if "quickstart-install" in path:
+                pages[path] = ('<pre><code><div class="ec-line"><span>VERSION</span><span>=</span>'
+                               '<span>&quot;v1.2.</span><span>3-rc.1&quot;</span></div>'
+                               '<div class="ec-line">ARTIFACT=halro.tar.gz</div></code></pre>')
+        self.assertEqual(docs.check_public(self.version, self.commit, pages.__getitem__), [])
 
     def test_public_current_content_is_accepted(self):
         pages = self.pages()

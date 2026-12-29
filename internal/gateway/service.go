@@ -1469,7 +1469,6 @@ func (s *Service) executeGenerate(
 	idempotencyAdmitted := false
 	candidates := targets
 	fingerprintRequest := canonical
-	var err error
 	if admission == admitFullRequest {
 		// The key is reserved only once the route gate has had its say, but a
 		// repeat must still be answered as one: a completed key retried while
@@ -1483,6 +1482,10 @@ func (s *Service) executeGenerate(
 				}
 			}
 		}()
+	}
+	outputTokens, err := resolveOutputLimit(&canonical, principal.Project.MaxOutputTokens)
+	if err != nil {
+		return semantic.GenerateResult{}, err
 	}
 	targets = filterSemanticCapabilities(targets, canonical.Requirements)
 	targets = filterGenerateProfileCompatibility(targets, canonical)
@@ -1504,10 +1507,6 @@ func (s *Service) executeGenerate(
 	inputTokens := estimateGenerateInputTokens(canonical.EstimatedInputBytes(), canonical)
 	if principal.Project.MaxInputTokens > 0 && inputTokens > principal.Project.MaxInputTokens {
 		return semantic.GenerateResult{}, gatewayError("token_limit_exceeded", "estimated input tokens exceed the project limit", 400, nil)
-	}
-	outputTokens, err := requestedOutputTokens(canonical, principal.Project.MaxOutputTokens)
-	if err != nil {
-		return semantic.GenerateResult{}, err
 	}
 	totalTokens, err := addTokens(inputTokens, outputTokens)
 	if err != nil {
@@ -2195,13 +2194,16 @@ func (s *Service) MessagesNativeStream(ctx context.Context, plaintextKey, versio
 	usage, providerErr := adapter.MessagesNativeStream(ctx, provider.NativeMessageCall{RequestID: run.requestID, ProviderModel: target.ProviderModel, Version: version, Betas: betas, Payload: payload}, func(event anthropicapi.RawStreamEvent) error {
 		eventEnvelope, envelopeErr := compatibility.NewNativeEventEnvelope(registry, target.ProfileID, 1, http.Header{}, event.Data, identity)
 		if envelopeErr != nil {
-			return envelopeErr
+			return malformedProviderStream("validate native Anthropic event", envelopeErr)
 		}
-		safePayload, _ := eventEnvelope.PayloadFor(target.ProfileID, 1, compatibility.NativeEvent)
+		safePayload, envelopeErr := eventEnvelope.PayloadFor(target.ProfileID, 1, compatibility.NativeEvent)
+		if envelopeErr != nil {
+			return malformedProviderStream("read native Anthropic event", envelopeErr)
+		}
 		if event.Type == "message_start" {
 			safePayload, envelopeErr = rewriteAnthropicStreamModel(safePayload, request.Model)
 			if envelopeErr != nil {
-				return envelopeErr
+				return malformedProviderStream("rewrite native Anthropic message_start", envelopeErr)
 			}
 		}
 		providerErrorEvent = providerErrorEvent || event.Type == "error"
@@ -2256,6 +2258,12 @@ func (s *Service) MessagesNativeStream(ctx context.Context, plaintextKey, versio
 	return nil
 }
 
+// A protocol error while consuming an accepted stream cannot establish
+// that the provider did no work, even before the first downstream byte.
+func malformedProviderStream(message string, cause error) error {
+	return &provider.Error{Class: provider.ErrorMalformed, Ambiguous: true, Message: message, Cause: cause}
+}
+
 func rewriteAnthropicStreamModel(payload json.RawMessage, publicModel string) (json.RawMessage, error) {
 	var event map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &event); err != nil {
@@ -2264,6 +2272,9 @@ func rewriteAnthropicStreamModel(payload json.RawMessage, publicModel string) (j
 	var message map[string]json.RawMessage
 	if err := json.Unmarshal(event["message"], &message); err != nil {
 		return nil, err
+	}
+	if message == nil {
+		return nil, errors.New("Anthropic message_start requires a message object")
 	}
 	encodedModel, _ := json.Marshal(publicModel)
 	message["model"] = encodedModel
@@ -2733,6 +2744,10 @@ func (s *Service) generateStream(
 			}
 		}
 	}()
+	outputTokens, err := resolveOutputLimit(&canonical, principal.Project.MaxOutputTokens)
+	if err != nil {
+		return err
+	}
 	candidates := targets
 	targets = filterSemanticCapabilities(targets, canonical.Requirements)
 	targets = filterGenerateProfileCompatibility(targets, canonical)
@@ -2761,10 +2776,6 @@ func (s *Service) generateStream(
 	inputTokens := estimateGenerateInputTokens(canonical.EstimatedInputBytes(), canonical)
 	if principal.Project.MaxInputTokens > 0 && inputTokens > principal.Project.MaxInputTokens {
 		return gatewayError("token_limit_exceeded", "estimated input tokens exceed the project limit", 400, nil)
-	}
-	outputTokens, err := requestedOutputTokens(canonical, principal.Project.MaxOutputTokens)
-	if err != nil {
-		return err
 	}
 	totalTokens, err := addTokens(inputTokens, outputTokens)
 	if err != nil {
@@ -2871,11 +2882,11 @@ func (s *Service) generateStream(
 				RequestID: requestID, ProviderModel: target.ProviderModel, CanonicalModelRef: target.CanonicalModelRef, Request: canonical,
 			}, func(event semantic.Event) error {
 				if validationErr := semanticStream.Accept(event); validationErr != nil {
-					return validationErr
+					return malformedProviderStream("validate provider stream event", validationErr)
 				}
 				chunk, conversionErr := openaiwire.RenderEvent(event)
 				if conversionErr != nil {
-					return conversionErr
+					return malformedProviderStream("render provider stream event", conversionErr)
 				}
 				attemptObservedOutputBytes += deliveredChunkBytes(chunk)
 				chunks, redactionErr := streamRedactor.Process(chunk)
@@ -2894,7 +2905,11 @@ func (s *Service) generateStream(
 				return nil
 			})
 			if providerErr == nil {
-				providerErr = semanticStream.Finalize(canonical.IncludeUsage)
+				// A wire terminator alone (e.g. [DONE]) can satisfy the adapter
+				// without proving the accepted request produced a valid result.
+				if err := semanticStream.Finalize(canonical.IncludeUsage); err != nil {
+					providerErr = malformedProviderStream("validate completed provider stream", err)
+				}
 			}
 			if providerErr == nil {
 				var chunks []openaiapi.ChatCompletionResponse
@@ -4012,33 +4027,28 @@ func validSemanticUsage(usage *semantic.Usage) bool {
 	return true
 }
 
-// requestedOutputTokens is what the reservation is made against: what the caller
-// asked to be allowed to generate, or the Project ceiling when they asked for
-// nothing.
-//
-// The two limits are the semantic pair rather than the Chat wire's: a caller
-// that named the visible output alone and one that named the whole completion
-// have both said the same thing to a budget, and the second wins where both are
-// present, which is how the Chat wire's own pair resolved.
-func requestedOutputTokens(request semantic.GenerateRequest, projectLimit int64) (int64, error) {
+// resolveOutputLimit binds the Project's per-candidate ceiling to the dispatch
+// copy before profile selection. The idempotency fingerprint keeps the original
+// request. Profiles unable to bound the whole completion (including reasoning)
+// can then be excluded by their existing field rules.
+// With no caller or Project limit, 1024 remains a reservation estimate only.
+func resolveOutputLimit(request *semantic.GenerateRequest, projectLimit int64) (int64, error) {
 	requested := defaultMaximumOutputTokens
-	if request.VisibleOutputTokenLimit != nil {
-		requested = *request.VisibleOutputTokenLimit
-	}
-	if request.CompletionTokenLimit != nil {
+	switch {
+	case request.CompletionTokenLimit != nil:
 		requested = *request.CompletionTokenLimit
+	case request.VisibleOutputTokenLimit != nil:
+		requested = *request.VisibleOutputTokenLimit
+	case projectLimit > 0:
+		requested = projectLimit
+		request.CompletionTokenLimit = new(projectLimit)
 	}
-	if projectLimit > 0 {
-		if requested > projectLimit {
-			return 0, gatewayError("token_limit_exceeded", "requested output tokens exceed the project limit", 400, nil)
-		}
-		if request.VisibleOutputTokenLimit == nil && request.CompletionTokenLimit == nil {
-			requested = projectLimit
-		}
+	if projectLimit > 0 && requested > projectLimit {
+		return 0, gatewayError("token_limit_exceeded", "requested output tokens exceed the project limit", 400, nil)
 	}
 	// Context and output limits are per candidate. Spend, TPM and the
 	// fallback estimate cover all generated candidates.
-	count := candidateCount(request)
+	count := candidateCount(*request)
 	if requested <= 0 || count <= 0 || requested > maxAccountableTokens/count {
 		return 0, gatewayError("token_limit_exceeded", "requested token count is too large", 400, nil)
 	}

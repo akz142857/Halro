@@ -443,3 +443,40 @@ func TestPortableSignedThinkingIsRefusedBeforeProviderIO(t *testing.T) {
 		}
 	}
 }
+
+func TestMessagesNativeStreamAcceptedFailureIsAmbiguous(t *testing.T) {
+	const start = "event: message_start\n" + `data: {"type":"message_start","message":{"id":"msg_1","model":"claude","usage":{"input_tokens":12,"output_tokens":0}}}` + "\n\n"
+	for _, tt := range []struct {
+		name, body string
+		wantEvents int
+	}{
+		{"EOF", "", 0},
+		{"invalid JSON", "event: message_start\ndata: {\n\n", 0},
+		{"missing message", "event: message_start\n" + `data: {"type":"message_start"}` + "\n\n", 0},
+		{"null message", "event: message_start\n" + `data: {"type":"message_start","message":null}` + "\n\n", 0},
+		{"early stop", "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n", 0},
+		{"truncated", start, 1},
+		{"malformed after start", start + "event: message_delta\ndata: {\n\n", 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			adapter := newTestAdapter(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(tt.body))
+			})
+			call := provider.NativeMessageCall{RequestID: "req", ProviderModel: "claude", Version: anthropicapi.SupportedVersion,
+				Payload: []byte(`{"model":"public","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)}
+			events := 0
+			usage, err := adapter.MessagesNativeStream(t.Context(), call, func(anthropicapi.RawStreamEvent) error {
+				events++
+				return nil
+			})
+			var failure *provider.Error
+			if !errors.As(err, &failure) || !failure.Ambiguous || failure.Retryable || events != tt.wantEvents {
+				t.Fatalf("events=%d failure=%+v", events, failure)
+			}
+			if events == 0 && usage != nil || events != 0 && (usage == nil || usage.InputTokens != 12 || !usage.OutputIncomplete) {
+				t.Fatalf("usage=%+v", usage)
+			}
+		})
+	}
+}

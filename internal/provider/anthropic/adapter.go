@@ -611,33 +611,33 @@ func (adapter *Adapter) MessagesNativeStream(ctx context.Context, call provider.
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, adapter.decodeHTTPError(response)
 	}
+	// The upstream accepted the request. A stream can fail before it sends
+	// the first message_start, including after billable work has begun.
 	validator := anthropicapi.NewStreamValidator()
 	decoder := sse.NewDecoder(response.Body, semantic.MaxEncodedEventBytes)
 	var usage *anthropicapi.Usage
-	emitted := false
 	for {
 		event, nextErr := decoder.Next()
 		if errors.Is(nextErr, io.EOF) {
 			break
 		}
 		if nextErr != nil {
-			return usage, &provider.Error{Class: provider.ErrorMalformed, Ambiguous: emitted, Message: "read Anthropic stream", Cause: nextErr}
+			return usage, malformed("read Anthropic stream", nextErr)
 		}
 		raw := anthropicapi.RawStreamEvent{Type: event.Event, Data: append(json.RawMessage(nil), event.Data...)}
 		if err := validator.Accept(raw); err != nil {
-			return usage, &provider.Error{Class: provider.ErrorMalformed, Ambiguous: emitted, Message: "validate Anthropic stream event " + raw.Type, Cause: err}
+			return usage, malformed("validate Anthropic stream event "+raw.Type, err)
 		}
 		usage = updateUsage(usage, raw)
 		if err := emit(raw); err != nil {
 			return usage, err
 		}
-		emitted = true
 		if raw.Type == "error" {
 			return usage, &provider.Error{Class: provider.ErrorProvider5xx, Retryable: false, Ambiguous: true, ProviderCode: "stream_error_event", Message: "Anthropic stream returned an error event"}
 		}
 	}
 	if err := validator.Finalize(); err != nil {
-		return usage, &provider.Error{Class: provider.ErrorMalformed, Ambiguous: emitted, Message: "Anthropic stream ended early", Cause: err}
+		return usage, malformed("Anthropic stream ended early", err)
 	}
 	return usage, nil
 }
@@ -999,7 +999,7 @@ func (bridge *portableStreamBridge) Accept(event anthropicapi.RawStreamEvent) er
 			Message anthropicapi.Message `json:"message"`
 		}
 		if err := json.Unmarshal(event.Data, &value); err != nil {
-			return err
+			return malformed("decode Anthropic message_start", err)
 		}
 		bridge.id, bridge.model = value.Message.ID, value.Message.Model
 	case "content_block_start":
@@ -1008,10 +1008,10 @@ func (bridge *portableStreamBridge) Accept(event anthropicapi.RawStreamEvent) er
 			ContentBlock anthropicapi.ContentBlock `json:"content_block"`
 		}
 		if err := json.Unmarshal(event.Data, &value); err != nil {
-			return err
+			return malformed("decode Anthropic content_block_start", err)
 		}
 		if value.ContentBlock.Type == "thinking" || value.ContentBlock.Type == "redacted_thinking" {
-			return errors.New("signed thinking requires native mode")
+			return malformed("signed thinking requires native mode", nil)
 		}
 		block := portableBlock{kind: value.ContentBlock.Type, callID: value.ContentBlock.ID, name: value.ContentBlock.Name, toolIndex: value.Index}
 		bridge.blocks[value.Index] = block
@@ -1029,7 +1029,7 @@ func (bridge *portableStreamBridge) Accept(event anthropicapi.RawStreamEvent) er
 			} `json:"delta"`
 		}
 		if err := json.Unmarshal(event.Data, &value); err != nil {
-			return err
+			return malformed("decode Anthropic content_block_delta", err)
 		}
 		block := bridge.blocks[value.Index]
 		if value.Delta.Type == "text_delta" {
@@ -1046,7 +1046,7 @@ func (bridge *portableStreamBridge) Accept(event anthropicapi.RawStreamEvent) er
 			} `json:"delta"`
 		}
 		if err := json.Unmarshal(event.Data, &value); err != nil {
-			return err
+			return malformed("decode Anthropic message_delta", err)
 		}
 		bridge.terminated = true
 		if err := bridge.emitEvent(semantic.OutputDelta{Index: 0, Termination: anthropicwire.DecodeStopReason(&value.Delta.StopReason), NativeTermination: value.Delta.StopReason}); err != nil {
@@ -1065,7 +1065,7 @@ func (bridge *portableStreamBridge) emitEvent(output semantic.OutputDelta) error
 }
 func (bridge *portableStreamBridge) Finalize() error {
 	if bridge.id == "" || !bridge.terminated {
-		return errors.New("Anthropic portable stream did not terminate")
+		return malformed("Anthropic portable stream did not terminate", nil)
 	}
 	return nil
 }

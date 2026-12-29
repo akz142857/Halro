@@ -29,3 +29,16 @@ func TestStreamValidatorRejectsMismatchedEventName(t *testing.T) {
 		t.Fatal("expected mismatch rejection")
 	}
 }
+
+func TestStreamValidatorRequiresMessageObjectAtStart(t *testing.T) {
+	for _, data := range []string{
+		`{"type":"message_start"}`,
+		`{"type":"message_start","message":null}`,
+		`{"type":"message_start","message":"invalid"}`,
+		`{"type":"message_start","message":[]}`,
+	} {
+		if err := NewStreamValidator().Accept(RawStreamEvent{"message_start", []byte(data)}); err == nil {
+			t.Errorf("accepted invalid message_start: %s", data)
+		}
+	}
+}

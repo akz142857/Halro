@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { Profiler } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ApiError, api } from "../api";
 import type { ConfigurationImportPreview } from "../types";
@@ -78,7 +79,23 @@ it("requires a fresh preview after binding edits and offers newly issued keys on
   window.history.replaceState(null, "", "/admin/settings/transfer");
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   client.setQueryData(["session"], { username: "admin", role: "administrator" });
-  render(<QueryClientProvider client={client}><SettingsPage /></QueryClientProvider>);
+  function leavePrevented() {
+    const leave = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(leave);
+    return leave.defaultPrevented;
+  }
+  // Observe the first commit that exposes the one-time keys, before passive
+  // effects run. Waiting for a later render would miss a gap in protection.
+  let guardedAtFirstDisplay: boolean | undefined;
+  render(<QueryClientProvider client={client}>
+    <Profiler id="import" onRender={() => {
+      if (guardedAtFirstDisplay === undefined && screen.queryByText("下载新密钥")) {
+        guardedAtFirstDisplay = leavePrevented();
+      }
+    }}>
+      <SettingsPage />
+    </Profiler>
+  </QueryClientProvider>);
   const source = '{"version":2}';
   const file = new File([source], "halro-configuration.json");
   Object.defineProperty(file, "text", { value: () => Promise.resolve(source) });
@@ -113,10 +130,10 @@ it("requires a fresh preview after binding edits and offers newly issued keys on
   expect(screen.getByRole("button", { name: "下载新密钥" })).toBeVisible();
   const dismiss = screen.getByRole("button", { name: "关闭密钥下载" });
   expect(dismiss).toBeDisabled();
-  const leave = new Event("beforeunload", { cancelable: true });
-  window.dispatchEvent(leave);
-  expect(leave.defaultPrevented).toBe(true);
+  expect(guardedAtFirstDisplay).toBe(true);
+  expect(leavePrevented()).toBe(true);
   fireEvent.click(screen.getByRole("checkbox", { name: "我已安全保存新密钥。" }));
+  expect(leavePrevented()).toBe(false);
   fireEvent.click(dismiss);
   expect(screen.queryByRole("button", { name: "下载新密钥" })).not.toBeInTheDocument();
 });

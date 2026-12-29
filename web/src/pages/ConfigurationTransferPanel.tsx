@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ApiError, api, type Reauth } from "../api";
 import { ConfirmButton, ErrorState } from "../components";
@@ -49,7 +49,8 @@ export function ConfigurationTransferPanel() {
   const [keysSaved, setKeysSaved] = useState(false);
   const unsavedKeys = result?.status === "imported" && result.gateway_keys.length > 0 && !keysSaved;
 
-  useEffect(() => {
+  // Protect the one-time download in the same commit that exposes it.
+  useLayoutEffect(() => {
     if (!unsavedKeys) return;
     setNavigationBlocked(true, t("configurationTransfer.keysLeaveWarning"));
     const beforeUnload = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };

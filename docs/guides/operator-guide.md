@@ -944,8 +944,10 @@ attempt between partitions whenever the setting changed.
 
 `usage.retention_days` is therefore a floor rather than an exact age. Partitions
 are dated in UTC while the promise is read in the operator's own day, so pruning
-keeps one extra day; an instance at UTC+8 never loses a local day it was told it
-still had.
+keeps one extra day. A request settled during recovery may also keep an older
+partition on disk until every earlier settlement has expired. This keeps the
+retained Ledger range verifiable. See [archive pruning and recovery](../contracts/usage-storage.md#recover-an-archive-with-a-gap-after-pruning)
+if an older prune left a gap that blocks verification or backup.
 
 For the same reason, do not reconcile the Usage summary against the Parquet
 files by counting them. A partition is a UTC day; the summary — like the daily
@@ -1528,7 +1530,10 @@ cannot be adopted.
    again with `--write` to apply it: it deletes the retired key and writes your
    value under its replacement, keeps the original as `<config>.before-migrate`,
    and refuses as a whole rather than writing a file `config check` would
-   reject. It changes no value you set, and fills in nothing that is merely
+   reject. The preview may reformat edited sections or a whole inline YAML
+   document. If the tool cannot safely preserve settings, expand the affected
+   mappings into explicit, unique keys and review the preview again.
+   It changes no value you set, and fills in nothing that is merely
    absent — an omitted key already takes its built-in default. Where a key's
    meaning changed rather than its name, it refuses and says so, because
    inheriting the old value would be a decision made on your behalf. Nothing

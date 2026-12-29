@@ -492,12 +492,17 @@ func TestSlowReceiverDoesNotBlockProbeTick(t *testing.T) {
 	receiver.TLS = &tls.Config{Certificates: []tls.Certificate{pki.serverCertificate}, MinVersion: tls.VersionTLS12}
 	receiver.StartTLS()
 	defer receiver.Close()
-	// Registered after receiver.Close so LIFO unblocks the handler first: Close
-	// waits for outstanding requests, and a bare t.Fatal below would deadlock.
+	// Even on failure unblock the handler before joining the workers and
+	// closing the server. The workers must finish before temp-file cleanup.
+	var workers sync.WaitGroup
+	defer workers.Wait()
 	var releaseOnce sync.Once
 	releaseReceiver := func() { releaseOnce.Do(func() { close(release) }) }
 	defer releaseReceiver()
 	cfg := validConfig(t.TempDir(), receiver.URL, pki.caFile, tokenPath)
+	// The client must not time out and free the delivery lock before the
+	// test has observed whether the tick can finish on its own.
+	cfg.Notification.Timeout = Duration(30 * time.Second)
 	engine, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
@@ -510,23 +515,44 @@ func TestSlowReceiverDoesNotBlockProbeTick(t *testing.T) {
 	// backwards clock step between the two would make drainOne return without
 	// sending, and the test would then wait on a receiver that never runs.
 	engine.state.Outbox[0].NextAttempt = time.Now().UTC().Add(-time.Minute)
-	done := make(chan struct{})
-	go func() { engine.drainOne(context.Background()); close(done) }()
+	delivered := make(chan error, 1)
+	workers.Go(func() {
+		progressed, err := engine.drainOne(context.Background())
+		if !progressed && err == nil {
+			err = errors.New("delivery did not acknowledge the pending event")
+		}
+		delivered <- err
+	})
 	select {
 	case <-entered:
+	case err := <-delivered:
+		t.Fatalf("delivery finished before reaching receiver: %v", err)
 	case <-time.After(10 * time.Second):
-		releaseReceiver()
 		t.Fatal("delivery never reached the receiver")
 	}
-	started := time.Now()
-	if err := engine.Tick(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if elapsed := time.Since(started); elapsed > 250*time.Millisecond {
-		t.Fatalf("slow receiver blocked probe tick for %s", elapsed)
+	// Tick persists state and audit records. Check ordering against the
+	// blocked delivery, independent of disk latency.
+	ticked := make(chan error, 1)
+	workers.Go(func() { ticked <- engine.Tick(context.Background()) })
+	select {
+	case err := <-ticked:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case err := <-delivered:
+		t.Fatalf("delivery finished while receiver was blocked: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("probe tick did not finish while the receiver was blocked")
 	}
 	releaseReceiver()
-	<-done
+	select {
+	case err := <-delivered:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("delivery did not finish after releasing the receiver")
+	}
 }
 
 func validConfig(directory, notificationURL, caFile, tokenFile string) Config {
