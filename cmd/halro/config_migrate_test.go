@@ -50,6 +50,51 @@ func TestMigrateKeepsTheOriginalBesideTheMigratedFile(t *testing.T) {
 	}
 }
 
+func TestMigratePreservesSettingsBesideRetiredKey(t *testing.T) {
+	base := strings.Replace(string(config.FirstRunTemplate()), fmt.Sprintf("version: %d", config.SchemaVersion), "version: 1", 1)
+	for _, tt := range []struct{ name, gateway string }{
+		{"inline", "gateway: {stream_idle_timeout: 30s, max_total_attempts: 1}"},
+		{"multiline flow", "gateway: {max_total_attempts: 1,\n  stream_idle_timeout: 30s}"},
+		{"block", "gateway:\n  stream_idle_timeout: 30s\n  max_total_attempts: 1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			original := base + "\n" + tt.gateway + "\n"
+			path := writeConfig(t, original)
+			if err := migrateConfigCommand(path, true); err != nil {
+				t.Fatal(err)
+			}
+			backup, err := os.ReadFile(path + ".before-migrate")
+			if err != nil || string(backup) != original {
+				t.Fatalf("backup differs from original, err=%v", err)
+			}
+			cfg, err := config.Load(path, config.LoadOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Version != config.SchemaVersion || cfg.Gateway.MaxTotalAttempts != 1 {
+				t.Fatalf("version=%d max_total_attempts=%d", cfg.Version, cfg.Gateway.MaxTotalAttempts)
+			}
+		})
+	}
+}
+
+func TestMigrateRefusesToChangeAnAliasedSetting(t *testing.T) {
+	// Advancing the version would also raise max_total_attempts to 2.
+	original := strings.Replace(string(config.FirstRunTemplate()), fmt.Sprintf("version: %d", config.SchemaVersion), "version: &v 1", 1) +
+		"\ngateway: {stream_idle_timeout: 30s, max_total_attempts: *v}\n"
+	path := writeConfig(t, original)
+	err := migrateConfigCommand(path, true)
+	if err == nil || !strings.Contains(err.Error(), "anchor") {
+		t.Fatalf("expected an explanation about the shared anchor, got %v", err)
+	}
+	if contents, err := os.ReadFile(path); err != nil || string(contents) != original {
+		t.Fatalf("original changed, err=%v", err)
+	}
+	if _, err := os.Stat(path + ".before-migrate"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected backup after refusal: %v", err)
+	}
+}
+
 // TestMigrateWillNotOverwriteAnEarlierRunsCopy stops a second run from
 // destroying the only copy of the pre-migration file — which is exactly what an
 // operator re-running the command after an unrelated failure would do.

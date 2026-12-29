@@ -303,6 +303,37 @@ func TestNativeMessagesStreamPreservesRawSignatureEvent(t *testing.T) {
 	}
 }
 
+func TestNativeMessagesStreamEstimatesInvalidFirstEvent(t *testing.T) {
+	for _, tt := range []struct{ name, data string }{
+		{"invalid envelope", `{"type":"message_start","message":{"id":"msg_1","api_key":"fixture"}}`},
+		{"wrong message type", `{"type":"message_start","message":"invalid"}`},
+		{"null message", `{"type":"message_start","message":null}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			service, fake, key, closeFixture := newNativeMessagesFixtureWithPrice(t, 1_000_000, 0)
+			defer closeFixture()
+			fake.streamEvents = []anthropicapi.RawStreamEvent{{Type: "message_start", Data: json.RawMessage(tt.data)}}
+			request, err := anthropicapi.DecodeMessageRequest(strings.NewReader(`{"model":"claude","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = service.MessagesNativeStream(t.Context(), key, anthropicapi.SupportedVersion, nil, request, func(anthropicapi.RawStreamEvent) error {
+				t.Fatal("invalid first event reached the caller")
+				return nil
+			})
+			events := settlementsInLog(t, fake.ledgerLog)
+			if err == nil || len(events) != 1 || fake.ledgerState.PendingReservations() != 0 {
+				t.Fatalf("err=%v settlements=%d pending=%d", err, len(events), fake.ledgerState.PendingReservations())
+			}
+			e := events[0]
+			if !e.Ambiguous || !e.TokenEstimated || !e.CostEstimated || e.ProviderInputTokens <= 0 ||
+				e.ProviderOutputTokens != request.MaxTokens || *e.CommittedMicrosUSD != e.ProviderInputTokens+request.MaxTokens {
+				t.Fatalf("unexpected settlement: %+v", e)
+			}
+		})
+	}
+}
+
 // A secret in metadata is precisely the case the portable projection could not
 // see: it assigned projection.Metadata = nil before inspecting, so the field
 // reached the provider unread. This is the regression test for that hole, and

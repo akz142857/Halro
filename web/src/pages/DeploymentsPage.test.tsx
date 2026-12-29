@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, api } from "../api";
 import i18n from "../i18n";
 import { NotificationProvider } from "../notifications";
-import type { AdminRole, Deployment, DeploymentPriceVersion, DeploymentVariant, InvocationTargetCatalog, Provider, ProviderCapabilities, ResolvedInvocationTarget, Session } from "../types";
+import type { AdminRole, CapabilityPreflight, Deployment, DeploymentPriceVersion, DeploymentVariant, InvocationTargetCatalog, Provider, ProviderCapabilities, ResolvedInvocationTarget, Session } from "../types";
 import { DeploymentsPage, OVERDUE_SCHEDULED_PRICE_REFRESH_MS, PRICE_FETCH_BATCH_SIZE, clockToMinute, minuteToClock, priceFetchDelay, scheduleDraftProblem, scheduledPriceRefreshInterval } from "./DeploymentsPage";
 import { DEFAULT_TIME_ZONE, isoToZonedInput } from "../timezone";
 
@@ -89,6 +89,32 @@ function catalog(items: ResolvedInvocationTarget[], overrides: Partial<Invocatio
 
 const unknown = target("gpt-future", [], "unknown", "GPT Future", "system-owner");
 const chatTarget = target("gpt-chat", [variant("gpt-chat", "b-chat", chatCapabilities)], "resolved", "GPT Chat");
+
+const toolsImpact: CapabilityPreflight = {
+  removed_capabilities: ["tools"], added_capabilities: [], blocking: false,
+  affected_routes: [{ route_id: "route_1", public_model: "chat", capability: "tools", sole_candidate: false }],
+};
+const noImpact = { ...toolsImpact, affected_routes: [] };
+
+function pendingResult<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function startNarrowing() {
+  const first = pendingResult<CapabilityPreflight>();
+  const preflight = vi.spyOn(api, "preflightDeploymentCapabilities").mockReturnValueOnce(first.promise);
+  const update = vi.spyOn(api, "updateDeployment").mockResolvedValue({ data: existingDeployment, etag: '"2"' });
+  vi.mocked(api.deployments).mockResolvedValue({ items: [existingDeployment], next_cursor: "" });
+  vi.spyOn(api, "deploymentPrices").mockResolvedValue({ items: [], next_cursor: "" });
+  const view = renderPage();
+  fireEvent.click(await screen.findByRole("button", { name: /^编辑/ }));
+  fireEvent.click(await screen.findByLabelText("工具调用"));
+  fireEvent.click(screen.getByRole("button", { name: "检查路由影响" }));
+  await waitFor(() => expect(preflight).toHaveBeenCalledWith(existingDeployment.id, { ...chatCapabilities, tools: false }));
+  return { first, preflight, update, ...view };
+}
 
 describe("deployment invocation target workflow", () => {
   beforeEach(() => {
@@ -239,6 +265,76 @@ describe("deployment invocation target workflow", () => {
     fireEvent.click((await screen.findAllByRole("button", { name: /^编辑/ }))[0]);
     expect(await screen.findByText("保存后立即热加载")).toBeVisible();
     expect(screen.getByText(/保存会立即热加载这个部署的配置/)).toBeVisible();
+  });
+
+  it.each([toolsImpact, noImpact])("discards an obsolete route check including automatic saves ($affected_routes.length routes)", async (result) => {
+    const { first, preflight, update } = await startNarrowing();
+    fireEvent.click(screen.getByLabelText("流式"));
+    await act(async () => first.resolve(result));
+    expect(update).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "仍然保存并热加载" })).not.toBeInTheDocument();
+    preflight.mockResolvedValueOnce({
+      ...toolsImpact, blocking: true, removed_capabilities: ["tools", "streaming"],
+      affected_routes: [...toolsImpact.affected_routes, { route_id: "route_1", public_model: "chat", capability: "streaming", sole_candidate: true }],
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "检查路由影响" }));
+    expect(await screen.findByText("部分路由将失去唯一候选")).toBeVisible();
+    expect(preflight).toHaveBeenCalledTimes(2);
+    const checked = preflight.mock.calls[1][1];
+    expect(checked).toMatchObject({ tools: false, streaming: false });
+    expect(update).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "仍然保存并热加载" }));
+    await waitFor(() => expect(update).toHaveBeenCalledWith(existingDeployment.id, expect.objectContaining({ capabilities: checked }), existingDeployment.revision));
+  });
+
+  it("checks token edits again and auto-saves exactly the latest unopposed change", async () => {
+    const { first, preflight, update } = await startNarrowing();
+    await act(async () => first.resolve(toolsImpact));
+    expect(await screen.findByRole("button", { name: "仍然保存并热加载" })).toBeEnabled();
+    fireEvent.change(screen.getByLabelText(/^最大输出词元/), { target: { value: "256" } });
+    preflight.mockResolvedValueOnce(noImpact);
+    fireEvent.click(await screen.findByRole("button", { name: "检查路由影响" }));
+    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    const checked = { ...chatCapabilities, tools: false, max_output_tokens: 256 };
+    expect(preflight).toHaveBeenLastCalledWith(existingDeployment.id, checked);
+    expect(update).toHaveBeenCalledWith(existingDeployment.id, expect.objectContaining({ capabilities: checked }), existingDeployment.revision);
+  });
+
+  it("ignores a late empty check when the editor has closed", async () => {
+    const { first, update, unmount } = await startNarrowing();
+    unmount();
+    await act(async () => first.resolve(noImpact));
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("keeps a newer confirmation when an older empty check finishes last", async () => {
+    const { first, preflight, update } = await startNarrowing();
+    fireEvent.change(screen.getByLabelText("部署名称"), { target: { value: "Revised deployment" } });
+    preflight.mockResolvedValueOnce(toolsImpact);
+    fireEvent.click(await screen.findByRole("button", { name: "检查路由影响" }));
+    const confirm = await screen.findByRole("button", { name: "仍然保存并热加载" });
+    await act(async () => first.resolve(noImpact));
+    expect(update).not.toHaveBeenCalled();
+    fireEvent.click(confirm);
+    await waitFor(() => expect(update).toHaveBeenCalledWith(existingDeployment.id,
+      expect.objectContaining({ name: "Revised deployment" }), existingDeployment.revision));
+  });
+
+  it("invalidates a pending check after changing the provider credential", async () => {
+    const { first, update, queryClient } = await startNarrowing();
+    queryClient.setQueryData(["providers"], { items: [{ ...provider, credential_id: "replacement", revision: 2 }], next_cursor: "" });
+    expect(await screen.findByRole("button", { name: "检查路由影响" })).toBeEnabled();
+    await act(async () => first.resolve(noImpact));
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("does not auto-save over a newer deployment revision received while checking", async () => {
+    const { first, update, queryClient } = await startNarrowing();
+    queryClient.setQueryData(["deployments"], { items: [{ ...existingDeployment, revision: 2 }], next_cursor: "" });
+    expect(await screen.findByText("数据已被其他操作修改，请刷新后重试。")).toBeVisible();
+    await act(async () => first.resolve(noImpact));
+    expect(update).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "检查路由影响" })).toBeDisabled();
   });
 
   // An edit locks the invocation identity: detection cannot run and no variant
@@ -669,9 +765,18 @@ describe("deployment invocation target workflow", () => {
     const detect = vi.spyOn(api, "createModelCapabilityDetection").mockImplementation(async (_id, body) => ({
       ...ambiguous, selection_revision: (body as { selection_revision: string }).selection_revision,
     }));
+    const read = vi.spyOn(api, "modelCapabilityDetection").mockResolvedValue(ambiguous);
     await openCreate();
     await choose("GPT Future");
-    await startDetection();
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await startDetection();
+      await screen.findByLabelText(/^调用接口/);
+      await act(async () => { await vi.advanceTimersByTimeAsync(2250); });
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
 
     const picker = await screen.findByLabelText(/^调用接口/);
     expect(within(picker as HTMLSelectElement).getAllByRole("option").map((option) => (option as HTMLOptionElement).value))
@@ -688,6 +793,33 @@ describe("deployment invocation target workflow", () => {
     await startDetection("用这个接口继续识别");
     await waitFor(() => expect(detect).toHaveBeenCalledTimes(2));
     expect(detect.mock.calls[1][1]).toMatchObject({ binding_id: "b-embed" });
+  });
+
+  it.each(["completed", "failed", "canceled", "interrupted", "ambiguous"] as const)("polls active detections only until %s", async (status) => {
+    // Reused jobs keep the original client's selection on every status GET.
+    const queued = {
+      id: "detection", status: "queued" as const, source: "verified_probe" as const,
+      provider_id: provider.id, provider_model: unknown.target_id, binding_candidates: [],
+      provider_calls: 0, max_provider_calls: 10, capabilities: {}, recommended_capabilities: emptyCapabilities,
+      selection_revision: "previous-client", revision: 1,
+    };
+    vi.spyOn(api, "createModelCapabilityDetection").mockResolvedValue(queued);
+    const read = vi.spyOn(api, "modelCapabilityDetection")
+      .mockResolvedValueOnce({ ...queued, status: "running", revision: 2 })
+      .mockResolvedValue({ ...queued, status, revision: 3 });
+    await openCreate();
+    await choose("GPT Future");
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await startDetection();
+      await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+      await act(async () => { await vi.advanceTimersByTimeAsync(800); });
+      expect(read).toHaveBeenCalledTimes(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(2250); });
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not ask which interface to use when the provider enables exactly one", async () => {
@@ -1006,6 +1138,96 @@ describe("deployment invocation target workflow", () => {
     expect(popup.querySelector(".deployment-model-options-meta")).toHaveTextContent("可用 2 个模型");
     fireEvent.click(refresh);
     await waitFor(() => expect(api.refreshInvocationTargets).toHaveBeenCalledWith(provider.id));
+  });
+
+  it("never replaces another provider's existing model list with a late refresh", async () => {
+    const other = { ...provider, id: "provider_other", name: "Other" };
+    vi.mocked(api.providers).mockResolvedValue({ items: [provider, other], next_cursor: "" });
+    vi.mocked(api.invocationTargets).mockResolvedValue(catalog([unknown]));
+    const slow = pendingResult<InvocationTargetCatalog>();
+    vi.mocked(api.refreshInvocationTargets).mockReturnValueOnce(slow.promise);
+    const { queryClient } = await openCreate();
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(api.refreshInvocationTargets).toHaveBeenCalledWith(provider.id));
+    fireEvent.change(screen.getByLabelText(/^服务商/), { target: { value: other.id } });
+    fireEvent.focus(screen.getByLabelText(/^模型 ID/));
+    expect(await screen.findByRole("option", { name: "GPT Future" })).toBeVisible();
+    await act(async () => slow.resolve(catalog([chatTarget])));
+    const entries = queryClient.getQueriesData<InvocationTargetCatalog>({ queryKey: ["provider-invocation-targets", other.id] });
+    expect(entries.map(([, data]) => data?.items)).toEqual([[unknown]]);
+    expect(screen.getByRole("option", { name: "GPT Future" })).toBeVisible();
+  });
+
+  it("keeps a late refresh in its own provider cache while the other provider stays usable", async () => {
+    const other = { ...provider, id: "provider_other", name: "Other" };
+    vi.mocked(api.providers).mockResolvedValue({ items: [provider, other], next_cursor: "" });
+    vi.mocked(api.invocationTargets).mockResolvedValue(catalog([]));
+    const slow = pendingResult<InvocationTargetCatalog>();
+    vi.mocked(api.refreshInvocationTargets).mockReturnValueOnce(slow.promise).mockResolvedValueOnce(catalog([unknown]));
+    const { queryClient } = await openCreate();
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(api.refreshInvocationTargets).toHaveBeenCalledWith(provider.id));
+    const picker = screen.getByLabelText(/^服务商/);
+    fireEvent.change(picker, { target: { value: other.id } });
+    fireEvent.click(await screen.findByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(api.refreshInvocationTargets).toHaveBeenCalledWith(other.id));
+    fireEvent.focus(screen.getByLabelText(/^模型 ID/));
+    expect(await screen.findByRole("option", { name: "GPT Future" })).toBeVisible();
+    await act(async () => slow.resolve(catalog([chatTarget])));
+    for (const [id, item] of [[provider.id, chatTarget], [other.id, unknown]] as const) {
+      const entries = queryClient.getQueriesData<InvocationTargetCatalog>({ queryKey: ["provider-invocation-targets", id] });
+      expect(entries.map(([, data]) => data?.items)).toEqual([[item]]);
+    }
+    expect(picker).toHaveValue(other.id);
+    expect(screen.queryByRole("option", { name: "GPT Chat" })).not.toBeInTheDocument();
+    fireEvent.change(picker, { target: { value: provider.id } });
+    fireEvent.focus(screen.getByLabelText(/^模型 ID/));
+    expect(await screen.findByRole("option", { name: "GPT Chat" })).toBeVisible();
+    expect(screen.queryByRole("option", { name: "GPT Future" })).not.toBeInTheDocument();
+  });
+
+  it("ignores an older refresh after the same provider has been refreshed again", async () => {
+    const other = { ...provider, id: "provider_other", name: "Other" };
+    vi.mocked(api.providers).mockResolvedValue({ items: [provider, other], next_cursor: "" });
+    vi.mocked(api.invocationTargets).mockResolvedValue(catalog([]));
+    const slow = pendingResult<InvocationTargetCatalog>();
+    vi.mocked(api.refreshInvocationTargets).mockReturnValueOnce(slow.promise).mockResolvedValueOnce(catalog([unknown]));
+    const { queryClient } = await openCreate();
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(api.refreshInvocationTargets).toHaveBeenCalledWith(provider.id));
+    const picker = screen.getByLabelText(/^服务商/);
+    fireEvent.change(picker, { target: { value: other.id } });
+    fireEvent.change(picker, { target: { value: provider.id } });
+    fireEvent.click(await screen.findByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(api.refreshInvocationTargets).toHaveBeenCalledTimes(2));
+    fireEvent.focus(screen.getByLabelText(/^模型 ID/));
+    expect(await screen.findByRole("option", { name: "GPT Future" })).toBeVisible();
+    await act(async () => slow.resolve(catalog([chatTarget])));
+    const entries = queryClient.getQueriesData<InvocationTargetCatalog>({ queryKey: ["provider-invocation-targets", provider.id] });
+    expect(entries.map(([, data]) => data?.items)).toEqual([[unknown]]);
+    expect(screen.getByRole("option", { name: "GPT Future" })).toBeVisible();
+  });
+
+  it.each(["connection", "credential"])("isolates a pending refresh from a newer %s revision", async (kind) => {
+    const credentials = vi.spyOn(api, "credentials").mockResolvedValue({ items: [], next_cursor: "" });
+    vi.mocked(api.invocationTargets).mockResolvedValueOnce(catalog([]))
+      .mockResolvedValueOnce(catalog([unknown], { provider_revision: kind === "connection" ? 2 : 1 }));
+    const slow = pendingResult<InvocationTargetCatalog>();
+    vi.mocked(api.refreshInvocationTargets).mockReturnValueOnce(slow.promise);
+    const { queryClient } = await openCreate();
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(api.refreshInvocationTargets).toHaveBeenCalledWith(provider.id));
+    if (kind === "connection") {
+      queryClient.setQueryData(["providers"], { items: [{ ...provider, revision: 2 }], next_cursor: "" });
+    } else {
+      queryClient.setQueryData(["credentials"], { items: [{ id: provider.credential_id, revision: 2 }], next_cursor: "" });
+    }
+    fireEvent.focus(screen.getByLabelText(/^模型 ID/));
+    expect(await screen.findByRole("option", { name: "GPT Future" })).toBeVisible();
+    await act(async () => slow.resolve(catalog([chatTarget])));
+    expect(screen.getByRole("option", { name: "GPT Future" })).toBeVisible();
+    expect(screen.queryByRole("option", { name: "GPT Chat" })).not.toBeInTheDocument();
+    expect(credentials).not.toHaveBeenCalled();
   });
 
   // The catalogue GET resolves every binding and returns a state per target, and
@@ -2296,9 +2518,10 @@ function scheduledPriceVersion(): DeploymentPriceVersion {
 }
 
 async function openCreate() {
-  renderPage();
+  const view = renderPage();
   fireEvent.click(await screen.findByRole("button", { name: "＋ 新建模型部署" }));
   await screen.findByRole("button", { name: "刷新" });
+  return view;
 }
 
 async function choose(name: string) {
@@ -2319,11 +2542,12 @@ function renderPage(role: AdminRole = "administrator") {
   // went unrendered and unasserted — which is how a card kept an inline copy of
   // an error the notification channel was already reporting, with no test able
   // to see the duplicate.
-  return render(
+  const view = render(
     <QueryClientProvider client={queryClient}>
       <NotificationProvider><DeploymentsPage /></NotificationProvider>
     </QueryClientProvider>,
   );
+  return { ...view, queryClient };
 }
 
 // Detection spends the operator's Provider credential, so the console states

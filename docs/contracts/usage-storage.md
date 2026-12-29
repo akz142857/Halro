@@ -58,8 +58,12 @@ gap between the reported total and the observed components is allocated
 once and priced as an estimate. A reported reasoning count is a lower
 bound on output. Conflicting counts make the charge an estimate.
 
-Chat limits apply per candidate. Reservation and the fallback upper bound
-multiply output by the number of candidates, counting the prompt once.
+Chat limits apply per candidate. When a Chat or Responses request omits
+the output limit, a positive Project ceiling is sent to the provider on
+each attempt. A profile that cannot express that completion limit is
+ineligible. With neither limit set, 1,024 tokens is a local estimate only.
+Reservation and the fallback upper bound multiply output by the number
+of candidates, counting the prompt once.
 For synchronous and batch generation, only the unreported portion of
 input is assigned to the most expensive applicable input tier. Reported
 cache reads and writes retain their own rates.
@@ -73,7 +77,11 @@ retry and excludes undispatched items.
 If no usable total is available, local estimates fill only missing counts.
 Streams use observed output to limit that estimate when available. Batch
 items use their own prepared counts. Definitively rejected work gets no
-additional estimate. Text length is a proxy for token count, so the estimate
+additional estimate. After a successful HTTP status, a broken stream can
+represent billable work even before the first output arrives. Halro stops
+automatic retries and fallback, uses any trustworthy counters, and estimates
+missing usage from the reservation when no output was delivered.
+Text length is a proxy for token count, so the estimate
 can differ from a provider tokenizer, especially for code and non-ASCII text.
 
 For a fully estimated attempt, `token_usage_source=gateway_estimated`
@@ -119,6 +127,12 @@ trimmed segment stay untouched until it can be deleted whole.
 Both derivatives are cleared together whenever either is unusable; the Ledger
 rebuilds them.
 
+After flushing, each request detail query reads the pending or finished
+summary and the request's attempts in one bbolt read transaction. Each
+dashboard query likewise reads the watermark, active request count and
+rollups from one committed snapshot. A later settlement may first appear
+on the next read.
+
 ## Operations
 
 Run these while the server is stopped. The commands acquire the same exclusive
@@ -138,11 +152,54 @@ IDs, row counts, sequence bounds, cost, and tokens. It prints a JSON
 Ledger-to-Parquet reconciliation report; successful output has `missing`,
 `duplicates`, and `extra` equal to zero. Any mismatch fails the command.
 
-`prune` is deliberately explicit. Without `--before`, it uses
-`usage.retention_days` (default 90). It commits a manifest excluding expired
-partitions before unlinking those files. It does not delete the Ledger WAL;
-WAL segment deletion remains disabled until segment rotation, backup pins, and
-full cross-layer retention proofs are implemented.
+Without `--before`, `prune` uses the same cutoff as automatic maintenance,
+based on `usage.retention_days` (default 90) plus one UTC day. Both paths
+remove only consecutive expired partitions from the start of the Ledger
+sequence. Recovery can settle an older request after a newer one. Such a
+partition stays until the earlier settlements expire too. Overlapping
+sequence ranges in older archives are kept together. This rule also applies
+to an explicit cutoff and to NDJSON. The export watermark remains unchanged.
+Halro records expired files in the manifest's `pending_deletes` list when
+it commits the retained set. It clears the list and reports the batch only
+after removing the files and syncing the directories. If cleanup fails,
+the next maintenance sweep or offline `usage prune` retries that list even
+when no new files expire. The Ledger WAL is preserved. Files missing from
+older manifests cannot be identified for automatic cleanup. An unlisted
+file may still belong to an interrupted export.
+
+### Recover an archive with a gap after pruning
+
+An older prune could leave a missing event inside the retained sequence or
+a last sequence beyond the final file. Incremental compaction skips rows at
+or below the manifest watermark. For a **standalone** instance with a
+complete authenticated Ledger, rebuild the archive in isolation.
+
+1. Stop the instance and keep it stopped. Preserve the original data and
+   configuration. Make a private, independent copy of the entire data
+   directory on the same filesystem. Point a separate configuration at the
+   copy via `storage.data_dir` and retain access to the same master key.
+   Allow space for a full export, scratch history, and a test backup.
+2. Move only the copy's `usage/` directory aside. Run the fixed binary
+   against that copy. If a previous manual prune applied a stricter
+   cutoff, add `--before YYYY-MM-DD` to the prune command with the
+   applicable cutoff. Otherwise a full export can reintroduce older rows.
+   Stop on any failure, including a Ledger error.
+
+   ```sh
+   halro usage compact --config ./staged.yaml
+   halro usage prune --config ./staged.yaml
+   halro usage verify --config ./staged.yaml
+   halro backup create --config ./staged.yaml --output ./staged.hmbk --key-file ./backup.key
+   halro backup verify --file ./staged.hmbk --key-file ./backup.key
+   ```
+
+3. Check the retained range and counts. Only after all checks pass, rename
+   the original `usage/` aside and move the rebuilt `usage/` into its place.
+   Leave the original Ledger, metadata and history index untouched. Run
+   `usage verify`, create a fresh backup with the original configuration and
+   verify that backup before restarting. If the swap or checks fail, keep
+   the service stopped and restore the original directory name. Protect the
+   copies and backups as production data.
 
 ## DuckDB examples
 

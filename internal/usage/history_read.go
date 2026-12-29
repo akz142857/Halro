@@ -165,6 +165,24 @@ func (s *HistoryStore) summaryByID(tx *bbolt.Tx, id string) (RequestSummary, boo
 	return summary, true, nil
 }
 
+// A finalization removes the pending row and publishes the finished summary
+// in the same commit. Read both possible locations in the attempts' snapshot.
+func (s *HistoryStore) requestByID(tx *bbolt.Tx, id string) (RequestSummary, bool, error) {
+	key := []byte(id)
+	raw := tx.Bucket(historyPendingRequests).Get(key)
+	if raw == nil {
+		return s.summaryByID(tx, id)
+	}
+	var pending pendingRequest
+	if err := s.getSealed(historyPendingRequests, key, raw, &pending); err != nil {
+		return RequestSummary{}, false, err
+	}
+	if pending.Summary.RequestID != id {
+		return RequestSummary{}, false, s.tampered()
+	}
+	return pending.Summary, true, nil
+}
+
 // requestAttempts is every attempt of one request, oldest first.
 func (s *HistoryStore) requestAttempts(tx *bbolt.Tx, requestID string) ([]AttemptEvent, error) {
 	var attempts []AttemptEvent
@@ -202,6 +220,22 @@ func (s *HistoryStore) dayRollups(tx *bbolt.Tx, periodID string, timezoneVersion
 	return nil
 }
 
+// Read only the position from the authenticated state. A report does not
+// need the full list of event IDs used for deduplication on restart.
+func (s *HistoryStore) watermark(tx *bbolt.Tx) (ledger.Watermark, error) {
+	raw := tx.Bucket(historyMeta).Get(historyKeyState)
+	if raw == nil {
+		return ledger.Watermark{}, nil
+	}
+	var state struct {
+		Watermark ledger.Watermark `json:"watermark"`
+	}
+	if err := s.getSealed(historyMeta, historyKeyState, raw, &state); err != nil {
+		return ledger.Watermark{}, err
+	}
+	return state.Watermark, nil
+}
+
 // RollupRange walks the stored daily rows whose accounting date falls in
 // [startPeriodID, endPeriodID], in key order. An empty bound is open on that
 // side. Period ids are fixed-width local dates, so key order is chronological
@@ -211,12 +245,10 @@ func (s *HistoryStore) dayRollups(tx *bbolt.Tx, periodID string, timezoneVersion
 func (s *HistoryStore) RollupRange(startPeriodID, endPeriodID string, visit func(domain.RollupKey, domain.DailyRollup) error) (ledger.Watermark, error) {
 	var watermark ledger.Watermark
 	err := s.db.View(func(tx *bbolt.Tx) error {
-		if raw := tx.Bucket(historyMeta).Get(historyKeyState); raw != nil {
-			var state HistoryState
-			if err := s.getSealed(historyMeta, historyKeyState, raw, &state); err != nil {
-				return err
-			}
-			watermark = state.Watermark
+		var err error
+		watermark, err = s.watermark(tx)
+		if err != nil {
+			return err
 		}
 		cursor := tx.Bucket(historyRollups).Cursor()
 		for key, value := cursor.Seek([]byte(startPeriodID)); key != nil; key, value = cursor.Next() {

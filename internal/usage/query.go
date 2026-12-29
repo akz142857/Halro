@@ -188,27 +188,21 @@ func attemptMatches(attempt AttemptEvent, query AttemptQuery) bool {
 		!query.End.IsZero() && !attempt.CompletedAt.Before(query.End))
 }
 
-// RequestDetail is one request and its attempts. A request still in flight is
-// answered from memory, with the attempts that have already settled.
+// RequestDetail returns one request and its settled attempts as of the same
+// commit. Live application can advance past that commit even during Flush.
 func (a *Aggregate) RequestDetail(requestID string) (RequestDetail, bool, error) {
 	if err := a.Flush(); err != nil {
 		return RequestDetail{}, false, err
 	}
 	var result RequestDetail
 	found := false
-	if summary, ok := a.activeRequest(requestID); ok {
-		result.Summary, found = summary, true
-	}
 	err := a.history.db.View(func(tx *bbolt.Tx) error {
-		if !found {
-			var err error
-			result.Summary, found, err = a.history.summaryByID(tx, requestID)
-			if err != nil || !found {
-				return err
-			}
+		var err error
+		result.Summary, found, err = a.history.requestByID(tx, requestID)
+		if err != nil || !found {
+			return err
 		}
-		attempts, err := a.history.requestAttempts(tx, requestID)
-		result.Attempts = attempts
+		result.Attempts, err = a.history.requestAttempts(tx, requestID)
 		return err
 	})
 	if err != nil {
@@ -260,7 +254,6 @@ func (a *Aggregate) Dashboard(now time.Time, period Period) (Dashboard, error) {
 	}
 	since := now.Add(-7 * 24 * time.Hour).UTC().Truncate(time.Hour)
 	result := Dashboard{
-		Active: a.activeCount(), Watermark: a.Watermark().Sequence,
 		Hourly:          make([]Bucket, 0, 7*24),
 		RecentAnomalies: make([]Anomaly, 0, 5),
 		Breakdowns: map[string]map[string][]Breakdown{
@@ -271,6 +264,14 @@ func (a *Aggregate) Dashboard(now time.Time, period Period) (Dashboard, error) {
 		"project": {}, "provider": {}, "offering": {}, "requested_model": {}, "provider_model": {},
 	}
 	err := a.history.db.View(func(tx *bbolt.Tx) error {
+		watermark, err := a.history.watermark(tx)
+		if err != nil {
+			return err
+		}
+		result.Watermark = watermark.Sequence
+		// This bucket holds exactly one row per request in flight at this
+		// watermark. The live map can already contain the next batch.
+		result.Active = uint64(tx.Bucket(historyPendingRequests).Stats().KeyN)
 		if err := a.history.dayRollups(tx, period.ID, period.TimezoneVersion, func(key domain.RollupKey, row domain.DailyRollup) error {
 			if key.Dimension == domain.RollupDimensionTotal {
 				result.Today = rollupBucket(row)

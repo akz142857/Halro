@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, api } from "../api";
@@ -909,6 +909,90 @@ describe("projects page", () => {
 
     expect(await screen.findByText(/已于.*过期/)).toBeVisible();
   });
+  describe("project links", () => {
+    const linked = project({ id: "prj_51", name: "Linked project" });
+    function pendingProject() {
+      type Result = Awaited<ReturnType<typeof api.project>>;
+      let resolve!: (value: Result) => void;
+      const promise = new Promise<Result>((done) => { resolve = done; });
+      return { promise, resolve };
+    }
+    beforeEach(() => {
+      window.history.replaceState({}, "", "/admin/projects?project_id=prj_51");
+      const items = Array.from({ length: 50 }, (_, i) => project({ id: "prj_" + (i + 1), name: "Project " + (i + 1) }));
+      vi.mocked(api.projectsPage).mockResolvedValue({ items, next_cursor: "prj_50" });
+    });
+    afterEach(() => window.history.replaceState({}, "", "/admin/projects"));
+
+    it("waits for the requested project beyond the first page without reading another project's keys", async () => {
+      const pending = pendingProject();
+      const get = vi.spyOn(api, "project").mockReturnValue(pending.promise);
+      renderPage();
+      expect(within(await screen.findByRole("region", { name: "项目列表" })).getByText("Project 1")).toBeVisible();
+      expect(api.keysPage).not.toHaveBeenCalled();
+      await waitFor(() => expect(get).toHaveBeenCalledWith(linked.id));
+      await act(async () => pending.resolve({ data: linked, etag: '"1"' }));
+      expect(await screen.findByRole("heading", { name: /Linked project/ })).toBeVisible();
+      expect(screen.getByRole("button", { name: /Linked project/ })).toHaveAttribute("aria-current", "true");
+      expect(vi.mocked(api.keysPage).mock.calls.map(([id]) => id)).toEqual([linked.id]);
+      expect(api.projectsPage).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      [404, "链接指向的项目不存在或已删除。"],
+      [403, "当前账号无权查看链接指向的项目。"],
+    ] as const)("does not select the first project on a %i", async (code, message) => {
+      vi.spyOn(api, "project").mockRejectedValue(new ApiError(code, "unavailable"));
+      renderPage();
+      expect(await screen.findByText(message)).toBeVisible();
+      expect(api.keysPage).not.toHaveBeenCalled();
+      expect(screen.queryByRole("button", { name: "编辑项目" })).toBeNull();
+      fireEvent.click(screen.getByText("Project 2"));
+      expect(await screen.findByRole("heading", { name: /^Project 2[^0-9]/ })).toBeVisible();
+      expect(vi.mocked(api.keysPage).mock.calls.map(([id]) => id)).toEqual(["prj_2"]);
+    });
+
+    it("follows history and ignores a late response for the previous URL", async () => {
+      const pending = pendingProject();
+      const get = vi.spyOn(api, "project").mockReturnValueOnce(pending.promise).mockResolvedValue({ data: linked, etag: '"1"' });
+      renderPage();
+      await waitFor(() => expect(get).toHaveBeenCalledWith(linked.id));
+      act(() => navigate("/admin/projects?project_id=prj_2"));
+      expect(await screen.findByRole("heading", { name: /^Project 2[^0-9]/ })).toBeVisible();
+      await act(async () => pending.resolve({ data: linked, etag: '"1"' }));
+      expect(vi.mocked(api.keysPage).mock.calls.map(([id]) => id)).toEqual(["prj_2"]);
+      window.history.back();
+      expect(await screen.findByRole("heading", { name: /Linked project/ })).toBeVisible();
+      window.history.forward();
+      expect(await screen.findByRole("heading", { name: /^Project 2[^0-9]/ })).toBeVisible();
+      expect(vi.mocked(api.keysPage).mock.calls.map(([id]) => id)).toEqual(["prj_2", linked.id, "prj_2"]);
+    });
+
+    it("does not offer actions for a linked project excluded by the filter", async () => {
+      vi.spyOn(api, "project").mockResolvedValue({ data: linked, etag: '"1"' });
+      renderPage();
+      await screen.findByRole("heading", { name: /Linked project/ });
+      fireEvent.change(screen.getByRole("searchbox", { name: /搜索/ }), { target: { value: "Project 2" } });
+      expect(screen.queryByRole("button", { name: "编辑项目" })).toBeNull();
+      expect(vi.mocked(api.keysPage).mock.calls.map(([id]) => id)).toEqual([linked.id]);
+    });
+
+    it("keeps a dirty draft on its target until navigation is confirmed", async () => {
+      vi.spyOn(api, "project").mockResolvedValue({ data: linked, etag: '"1"' });
+      renderPage();
+      fireEvent.click(await screen.findByRole("button", { name: "编辑项目" }));
+      fireEvent.change(screen.getByLabelText("名称"), { target: { value: "Draft" } });
+      const confirm = vi.fn();
+      window.addEventListener(navigationConfirmationEvent, confirm, { once: true });
+      act(() => navigate("/admin/projects?project_id=prj_2"));
+      expect(confirm).toHaveBeenCalledOnce();
+      expect(screen.getByLabelText("名称")).toHaveValue("Draft");
+      act(() => confirm.mock.calls[0][0].detail.onConfirm());
+      expect(await screen.findByRole("heading", { name: /^Project 2[^0-9]/ })).toBeVisible();
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+  });
+
   it("pulls the remaining pages before filtering so a match cannot hide behind a cursor", async () => {
     // /projects rejects every parameter except cursor and limit, so the filter runs in the
     // browser. Filtering only the first page would report "no matches" for a real project.
@@ -966,6 +1050,107 @@ describe("projects page", () => {
     expect(block.open).toBe(true);
     expect(within(block).getByText("词元防护策略")).toBeVisible();
     expect(within(block).getByRole("button", { name: "重置词元防护状态" })).toBeVisible();
+  });
+
+  it("keeps the draft on its original revision when a reconnect refreshes the project during step-up", async () => {
+    const original = project({ daily_budget_micros_usd: 50_000_000 });
+    const updated = project({
+      revision: 2, daily_budget_micros_usd: 2_000_000, allowed_models: ["batch"], allowed_cidrs: ["192.0.2.0/24"],
+      token_guard_policy_id: tokenGuardPolicy.id, redaction_policy_id: redactionPolicy.id, max_input_tokens: 2048,
+    });
+    vi.mocked(api.projectsPage)
+      .mockResolvedValueOnce({ items: [original], next_cursor: "" })
+      .mockResolvedValue({ items: [updated], next_cursor: "" });
+    vi.mocked(api.routes).mockResolvedValue({ next_cursor: "", items: [
+      { id: "rt_1", public_model: "chat", deployment_id: "dep_1", enabled: true },
+      { id: "rt_2", public_model: "batch", deployment_id: "dep_2", enabled: true },
+    ] } as never);
+    const update = vi.spyOn(api, "updateProject")
+      .mockRejectedValueOnce(new ApiError(401, "recent re-authentication required", "recent_reauth_required"))
+      .mockResolvedValue({ data: updated, etag: '"3"' });
+    const reload = vi.spyOn(api, "project").mockResolvedValue({ data: updated, etag: '"2"' });
+
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "编辑项目" }));
+    fireEvent.change(screen.getByLabelText("名称"), { target: { value: "Renamed" } });
+    const save = screen.getByRole("button", { name: "保存并应用" });
+    fireEvent.click(save);
+    fireEvent.change(await screen.findByLabelText(/当前密码/), { target: { value: "test-only" } });
+    await waitFor(() => expect(save).toBeEnabled());
+    await act(async () => {
+      onlineManager.setOnline(false);
+      onlineManager.setOnline(true);
+    });
+    await waitFor(() => expect(api.projectsPage).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("项目已在别处更新")).toBeVisible();
+    expect(screen.getByLabelText("名称")).toHaveValue("Renamed");
+    expect(screen.getByLabelText("每日预算（USD）")).toHaveValue(50);
+    expect(save).toBeDisabled();
+    await act(async () => { fireEvent.submit(save.closest("form")!); });
+    expect(update).toHaveBeenCalledOnce();
+    expect(update.mock.calls[0][2]).toBe('"1"');
+
+    fireEvent.click(screen.getByRole("button", { name: "重新加载项目" }));
+    const confirm = screen.getByRole("alertdialog");
+    expect(reload).not.toHaveBeenCalled();
+    fireEvent.click(within(confirm).getByRole("button", { name: "重新加载项目" }));
+    await waitFor(() => expect(screen.getByLabelText("每日预算（USD）")).toHaveValue(2));
+    expect(reload).toHaveBeenCalledWith(original.id);
+    expect(screen.queryByLabelText(/当前密码/)).not.toBeInTheDocument();
+    expect(screen.getByLabelText("名称")).toHaveValue("Inference");
+    fireEvent.change(screen.getByLabelText("名称"), { target: { value: "Renamed" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存并应用" }));
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    expect(update).toHaveBeenLastCalledWith(original.id, expect.objectContaining({
+      name: "Renamed", daily_budget_micros_usd: 2_000_000, allowed_models: ["batch"], allowed_cidrs: ["192.0.2.0/24"],
+      token_guard_policy_id: tokenGuardPolicy.id, redaction_policy_id: redactionPolicy.id, max_input_tokens: 2048,
+    }), '"2"', { currentPassword: "", totpCode: "" });
+  });
+
+  it("preserves an authorization draft if the updated project drops out of the active filter", async () => {
+    vi.mocked(api.projectsPage)
+      .mockResolvedValueOnce({ items: [project({ allowed_models: [] })], next_cursor: "" })
+      .mockResolvedValue({ items: [project({ name: "Remote", revision: 2 })], next_cursor: "" });
+    renderPage();
+    fireEvent.change(await screen.findByRole("searchbox", { name: /搜索/ }), { target: { value: "Inference" } });
+    fireEvent.click(await screen.findByRole("button", { name: "授权模型" }));
+    fireEvent.change(screen.getByLabelText("名称"), { target: { value: "Draft" } });
+    await act(async () => {
+      onlineManager.setOnline(false);
+      onlineManager.setOnline(true);
+    });
+    expect(await screen.findByText("没有匹配结果")).toBeVisible();
+    expect(screen.getByLabelText("名称")).toHaveValue("Draft");
+    expect(screen.getByRole("button", { name: "保存并应用" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "重新加载项目" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "取消" }));
+    expect(screen.getByLabelText("名称")).toHaveValue("Draft");
+  });
+
+  it("keeps a rejected draft after a 412 and a failed reload, then lets the operator retry", async () => {
+    const original = project();
+    const updated = project({ revision: 2, name: "Remote" });
+    vi.mocked(api.projectsPage).mockResolvedValue({ items: [original], next_cursor: "" });
+    const update = vi.spyOn(api, "updateProject").mockRejectedValue(new ApiError(412, "resource revision conflict"));
+    const reload = vi.spyOn(api, "project")
+      .mockRejectedValueOnce(new ApiError(503, "unavailable"))
+      .mockResolvedValue({ data: updated, etag: '"2"' });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "编辑项目" }));
+    fireEvent.change(screen.getByLabelText("名称"), { target: { value: "Draft" } });
+    const save = screen.getByRole("button", { name: "保存并应用" });
+    fireEvent.click(save);
+    fireEvent.click(await screen.findByRole("button", { name: "重新加载项目" }));
+    const confirm = within(screen.getByRole("alertdialog"));
+    const retry = confirm.getByRole("button", { name: "重新加载项目" });
+    fireEvent.click(retry);
+    await confirm.findByRole("alert");
+    expect(screen.getByLabelText("名称")).toHaveValue("Draft");
+    expect(save).toBeDisabled();
+    fireEvent.click(retry);
+    await waitFor(() => expect(screen.getByLabelText("名称")).toHaveValue("Remote"));
+    expect(screen.getByRole("button", { name: "保存并应用" })).toBeEnabled();
+    expect(update).toHaveBeenCalledOnce();
   });
 
   // Regression for 261202-F-04: editing a project asks for step-up credentials
@@ -1103,13 +1288,16 @@ describe("projects page", () => {
   // unacknowledged, SPA navigation and browser beforeunload must be guarded.
   it("blocks navigation and beforeunload until a newly minted one-time key is acknowledged", async () => {
     vi.mocked(api.projectsPage).mockResolvedValue({ items: [project()], next_cursor: "" } as never);
-    vi.spyOn(api, "createKey").mockResolvedValue({
-      data: {
-        key: "gw_once_plaintext_secret",
-        metadata: gatewayKey({ id: "key_new", name: "deploy-key" }),
-      },
-      etag: '"1"',
-    } as never);
+    let finish!: () => void;
+    vi.spyOn(api, "createKey").mockImplementation(() => new Promise((resolve) => {
+      finish = () => resolve({
+        data: {
+          key: "gw_once_plaintext_secret",
+          metadata: gatewayKey({ id: "key_new", name: "deploy-key" }),
+        },
+        etag: '"1"',
+      } as never);
+    }));
 
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "创建第一枚网关密钥" }));
@@ -1118,6 +1306,11 @@ describe("projects page", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "生成密钥" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "生成密钥" }));
 
+    await waitFor(() => expect(api.createKey).toHaveBeenCalledOnce());
+    const pendingLeave = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(pendingLeave);
+    expect(pendingLeave.defaultPrevented).toBe(true);
+    await act(async () => finish());
     expect(await screen.findByText("gw_once_plaintext_secret")).toBeVisible();
 
     const confirmSpy = vi.fn();

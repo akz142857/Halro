@@ -191,7 +191,7 @@ func TestCandidateReservationAndMissingUsage(t *testing.T) {
 	if err != nil || reserved != 123 || charged != 123 {
 		t.Fatalf("reserved=%d committed=%d err=%v", reserved, charged, err)
 	}
-	if _, err := requestedOutputTokens(semantic.GenerateRequest{Candidates: new(3), CompletionTokenLimit: new(maxAccountableTokens)}, 0); err == nil {
+	if _, err := resolveOutputLimit(&semantic.GenerateRequest{Candidates: new(3), CompletionTokenLimit: new(maxAccountableTokens)}, 0); err == nil {
 		t.Fatal("candidate overflow accepted")
 	}
 }

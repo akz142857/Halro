@@ -172,6 +172,7 @@ export function DeploymentsPage() {
       {editing && providers.isSuccess && (
         <DeploymentForm
           current={editing === "new" ? undefined : editing}
+          latestRevision={editing === "new" ? undefined : deployments.data?.items.find((item) => item.id === editing.id)?.revision}
           hasActiveRoutes={editing !== "new" && (activeRouteCounts.get(editing.id) ?? 0) > 0}
           template={editing === "new" ? replacement : undefined}
           providers={providers.data?.items ?? []}
@@ -1441,12 +1442,14 @@ function deploymentProviderLabel(
 
 function DeploymentForm({
   current,
+  latestRevision,
   hasActiveRoutes,
   template,
   providers,
   onClose,
 }: {
   current?: Deployment;
+  latestRevision?: number;
   hasActiveRoutes: boolean;
   template?: Deployment;
   providers: Provider[];
@@ -1509,7 +1512,15 @@ function DeploymentForm({
       ? answeringCandidates.find((candidate) => candidate.binding_id === detectionBinding)?.binding_id ?? ""
       : selectableBindings.find((item) => item.id === detectionBinding)?.id ?? "");
   const identityLocked = Boolean(current);
-  const targetCatalogKey = ["provider-invocation-targets", providerID] as const;
+  // A rotation keeps the credential ID. Observe revisions already known to
+  // the console without requesting the credential list from this form.
+  const credentials = useQuery({ queryKey: ["credentials"], queryFn: api.credentials, enabled: false });
+  const connection = {
+    revision: selectedProvider?.revision,
+    credentialID: selectedProvider?.credential_id,
+    credentialRevision: credentials.data?.items.find((item) => item.id === selectedProvider?.credential_id)?.revision,
+  };
+  const targetCatalogKey = ["provider-invocation-targets", providerID, connection] as const;
   const targetCatalog = useQuery({
     queryKey: targetCatalogKey,
     queryFn: () => api.invocationTargets(providerID),
@@ -1517,9 +1528,30 @@ function DeploymentForm({
     staleTime: 5 * 60 * 1000,
     retry: false,
   });
+  // A switch detaches the button from the old request. That request may
+  // still populate its own catalogue unless a newer click superseded it.
+  const latestRefresh = useRef(new Map<string, symbol>());
+  useEffect(() => {
+    const requests = latestRefresh.current;
+    return () => requests.clear();
+  }, []);
   const refreshTargetCatalog = useMutation({
-    mutationFn: () => api.refreshInvocationTargets(providerID),
-    onSuccess: (catalog) => queryClient.setQueryData(targetCatalogKey, catalog),
+    mutationKey: targetCatalogKey,
+    mutationFn: ([, id]: typeof targetCatalogKey) => api.refreshInvocationTargets(id),
+    onMutate: ([, id]) => {
+      const token = Symbol();
+      latestRefresh.current.set(id, token);
+      return token;
+    },
+    onSuccess: (catalog, key, token) => {
+      const [, id, version] = key;
+      if (latestRefresh.current.get(id) !== token) return;
+      if (catalog.provider_revision !== version.revision) {
+        void queryClient.invalidateQueries({ queryKey: ["providers"] });
+        return;
+      }
+      queryClient.setQueryData(key, catalog);
+    },
   });
   const availableTargetKinds = targetCatalog.data?.discovery?.target_kinds ?? (source?.target_kind ? [source.target_kind] : [targetKind]);
   useEffect(() => {
@@ -1590,7 +1622,7 @@ function DeploymentForm({
   const detectionQuery = useQuery({
     queryKey: ["model-capability-detection", capabilityDetection?.id],
     queryFn: () => api.modelCapabilityDetection(capabilityDetection!.id),
-    enabled: Boolean(capabilityDetection?.id && !["completed", "failed", "canceled", "interrupted"].includes(capabilityDetection.status)),
+    enabled: Boolean(capabilityDetection?.id && (capabilityDetection.status === "queued" || capabilityDetection.status === "running")),
     refetchInterval: 750,
     retry: false,
   });
@@ -1625,7 +1657,9 @@ function DeploymentForm({
     const belongsToAcceptedRequest = detection.id === capabilityDetection?.id
       && capabilityDetection.selection_revision === selectionRevision;
     if (detection.selection_revision && detection.selection_revision !== selectionRevision && !belongsToAcceptedRequest) return;
-    setCapabilityDetection(detection);
+    // A reused job still reports the original client's token on each GET.
+    // Keep our selection through intermediate revisions as well as creation.
+    setCapabilityDetection({ ...detection, selection_revision: selectionRevision });
     // Only a completed detection has resolved an interface; an ambiguous one
     // deliberately has not, and must not pin the deployment to anything.
     if (detection.status === "completed" && detection.binding_id) {
@@ -1731,9 +1765,9 @@ function DeploymentForm({
   // opens the form again and gets a new key.
   const idempotencyKey = useRef(crypto.randomUUID());
   const mutation = useMutation({
-    mutationFn: () => current
-      ? api.updateDeployment(current.id, value(), current.revision)
-      : api.createDeployment(value(), idempotencyKey.current),
+    mutationFn: (changes: ReturnType<typeof value>) => current
+      ? api.updateDeployment(current.id, changes, current.revision)
+      : api.createDeployment(changes, idempotencyKey.current),
     onSuccess: ({ data }) => {
       queryClient.invalidateQueries({ queryKey: ["deployments"] });
       const disabled = data?.enabled === false;
@@ -1790,28 +1824,29 @@ function DeploymentForm({
     !current && selectedVariant && !manualDeclaration && !detection
     && deploymentCapabilityNames.some((name) => !selectedVariant.capabilities[name] && capabilities[name]),
   );
+  const revisionChanged = current && latestRevision !== undefined && latestRevision !== current.revision;
+  // An edit locks the invocation identity. Include every editable field in
+  // the check's key so changing the draft detaches even a pending check.
   const preflight = useMutation({
-    mutationFn: () => api.preflightDeploymentCapabilities(current!.id, capabilities),
-    onSuccess: (result) => {
-      // Nothing would be stranded, so there is nothing to confirm.
-      if (!result.affected_routes.length) mutation.mutate();
-    },
+    mutationKey: ["deployment-preflight", current?.id, current?.revision, latestRevision, connection, capabilities, name, maxConcurrency],
+    mutationFn: ({ id, changes }: { id: string; changes: ReturnType<typeof value> }) =>
+      api.preflightDeploymentCapabilities(id, changes.capabilities),
   });
-  const impact = preflight.data;
+  const impact = preflight.data?.affected_routes.length ? preflight.data : undefined;
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (!formValid) return;
-    if (narrowing && !impact) {
-      preflight.mutate();
+    if (!formValid || preflight.isPending || mutation.isPending) return;
+    if (current && narrowing && !impact) {
+      // Per-call callbacks only run while this form observes this check.
+      // A hook-level callback also fires after an edit or closing the form.
+      preflight.mutate({ id: current.id, changes: value() }, {
+        onSuccess: (result, { changes }) => {
+          if (!result.affected_routes.length) mutation.mutate(changes);
+        },
+      });
       return;
     }
-    mutation.mutate();
-  };
-  // Editing the capabilities again invalidates the answer that was given about
-  // them; a stale confirmation must not carry over to a different change.
-  const changeCapabilities = (next: ProviderCapabilities) => {
-    if (preflight.data || preflight.isError) preflight.reset();
-    setCapabilities(next);
+    mutation.mutate(impact && preflight.variables ? preflight.variables.changes : value());
   };
   const catalogCeiling = current
     ? catalogEditCeiling(current)
@@ -2032,7 +2067,7 @@ function DeploymentForm({
     if (!anyOperation) saveBlockers.push("operation");
   }
   if (!limitsValid) saveBlockers.push("limits");
-  const formValid = saveBlockers.length === 0;
+  const formValid = !revisionChanged && saveBlockers.length === 0;
   // Capabilities a probe could not settle. "not probed" is only one of these
   // when the plan meant to reach it — the risk policy leaves everything outside
   // the safe-automatic set unprobed by design, and reporting that as an open
@@ -2237,7 +2272,7 @@ function DeploymentForm({
                   type="button"
                   disabled={modelCatalogLoading}
                   aria-busy={modelCatalogLoading}
-                  onClick={() => refreshTargetCatalog.mutate()}
+                  onClick={() => refreshTargetCatalog.mutate(targetCatalogKey)}
                 >
                   {modelCatalogLoading && <span className="deployment-model-refresh-spinner" aria-hidden="true" />}
                   <span>{modelCatalogLoading ? t("deployments.refreshingModels") : t("deployments.refreshModels")}</span>
@@ -2351,7 +2386,7 @@ function DeploymentForm({
                   turned on where connections are edited, and the manual editor
                   below already says so; a capability the connection carries and
                   the catalogue merely did not record belongs here. */}
-              {catalogReady && <CapabilitySubsetEditor catalog={catalogReady} capabilities={capabilities} ceiling={bindingCeiling} onChange={changeCapabilities} />}
+              {catalogReady && <CapabilitySubsetEditor catalog={catalogReady} capabilities={capabilities} ceiling={bindingCeiling} onChange={setCapabilities} />}
               {!catalogReady && !capabilityCatalog.isError && <Loading />}
               {capabilityCatalog.isError && <CapabilityMatrixError query={capabilityCatalog} />}
             </details>}
@@ -2608,7 +2643,7 @@ function DeploymentForm({
                             type="checkbox"
                             disabled={unavailable && !capabilities[name]}
                             checked={capabilities[name]}
-                            onChange={(event) => changeCapabilities(updateCapabilitySelection(catalogReady, capabilities, name, event.target.checked))}
+                            onChange={(event) => setCapabilities(updateCapabilitySelection(catalogReady, capabilities, name, event.target.checked))}
                           />
                           <span>
                             {t(`capabilities.${name}`)}
@@ -2681,6 +2716,7 @@ function DeploymentForm({
             </div>
           </DisclosureSection>
           {impact && <CapabilityImpactNotice impact={impact} />}
+          {revisionChanged && <div className="notice warning" role="alert">{t("errors.conflict")}</div>}
           {mutation.isError && mutation.error instanceof ApiError && mutation.error.code === "resolution_changed"
             ? <div className="notice warning"><strong>{t("deployments.resolutionChangedTitle")}</strong><span>{t("deployments.resolutionChangedDescription")}</span></div>
             : (mutation.isError || preflight.isError) && <ErrorState error={mutation.error || preflight.error} />}

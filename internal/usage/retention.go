@@ -2,7 +2,8 @@ package usage
 
 import "time"
 
-// RetentionCutoff is the oldest partition date a prune of the archive may keep.
+// RetentionCutoff is the oldest UTC partition date a prune must keep.
+// Earlier dates may remain to preserve a contiguous suffix of the Ledger.
 //
 // Partitions are dated in UTC while a retention promise is read in the
 // operator's own day. An instance east of UTC reaches its local "N days ago"
