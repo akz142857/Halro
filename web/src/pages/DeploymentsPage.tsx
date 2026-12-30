@@ -1,3 +1,4 @@
+import { DateField } from "../DateField";
 import { isComposing } from "../keyboard";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
@@ -1074,7 +1075,7 @@ function PriceVersionForm({ deployment, current, blocking, onClose }: { deployme
             point: without it the operator only learns that "immediately" is
             unavailable, not which scheduled version to cancel to get it back. */}
         {blocking && <p className="field-hint">{t("deployments.scheduledBlocksImmediate", { version: blocking.version, effective: dateTime(blocking.effective_from) })}</p>}
-        {effectiveMode === "scheduled" && <Field label={t("deployments.effectiveFrom")}><input autoComplete="off" type="datetime-local" required value={effective} onChange={(event) => setEffective(event.target.value)} /></Field>}
+        {effectiveMode === "scheduled" && <DateField label={t("deployments.effectiveFrom")} time required value={effective} onChange={setEffective} />}
         {!validEffective && <p className="field-hint error">{blocking ? t("deployments.effectiveAfterScheduled", { version: blocking.version, effective: dateTime(blocking.effective_from) }) : t("deployments.invalidEffectiveTime")}</p>}
         <Field label={t("deployments.sourceNote")}><textarea autoComplete="off" value={sourceNote} onChange={(event) => setSourceNote(event.target.value)} placeholder={t("deployments.sourceNotePlaceholder")} /></Field>
         {!validSource && <p className="field-hint error">{t("deployments.sourceEvidenceRequired")}</p>}

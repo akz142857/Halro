@@ -137,6 +137,6 @@ describe("AccountingTimezoneForm", () => {
   it("shows which time zone rules the node resolved against", () => {
     renderWithClient(<AccountingTimezoneForm settings={settings()} />);
     expect(screen.getByText("sha256:abc")).toBeInTheDocument();
-    expect(screen.getByText(/embedded · 2026a/)).toBeInTheDocument();
+    expect(screen.getByText(/内置时区库 · 2026a/)).toBeInTheDocument();
   });
 });

@@ -1,3 +1,4 @@
+import { DateField } from "../DateField";
 import { lazy, Suspense, useMemo, useState } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
@@ -44,6 +45,8 @@ export function UsageSummaryPanel() {
   const [ascending, setAscending] = useState(false);
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
+  const [invalidStart, setInvalidStart] = useState(false);
+  const [invalidEnd, setInvalidEnd] = useState(false);
 
   const query = useMemo(() => {
     const params = new URLSearchParams({ granularity });
@@ -86,8 +89,8 @@ export function UsageSummaryPanel() {
                   onChange={setGranularity}
                 />
               </div>
-              <label><span>{t("usage.start")}</span><input type="date" value={start} max={end || undefined} onChange={(event) => setStart(event.target.value)} /></label>
-              <label><span>{t("usage.end")}</span><input type="date" value={end} min={start || undefined} onChange={(event) => setEnd(event.target.value)} /></label>
+              <DateField label={t("usage.summary.startDate")} value={start} max={end || undefined} onChange={setStart} onInvalidChange={setInvalidStart} />
+              <DateField label={t("usage.summary.endDate")} value={end} min={start || undefined} onChange={setEnd} onInvalidChange={setInvalidEnd} />
               <label>
                 <span>{t("usage.summary.dimension")}</span>
                 <select value={dimension} onChange={(event) => setDimension(event.target.value as Dimension)}>
@@ -99,7 +102,7 @@ export function UsageSummaryPanel() {
               </label>
             </div>
           </div>
-          <button type="button" className="button usage-summary-export" disabled={!report || summary.isPlaceholderData || summary.isError}
+          <button type="button" className="button usage-summary-export" disabled={invalidStart || invalidEnd || !report || summary.isPlaceholderData || summary.isError}
             onClick={() => report && downloadSummaryCSV(report, t("usage.summary.csvName", { start: report.start, end: report.end }))}>
             {t("usage.summary.export")}
           </button>

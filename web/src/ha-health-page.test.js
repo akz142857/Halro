@@ -19,8 +19,9 @@ const history = {
   sampled_events: changes,
 };
 
-function boot(runbookBase = "") {
+function boot(runbookBase = "", language = "zh-CN") {
   const dom = new JSDOM(html.replace("__HALRO_RUNBOOK_BASE__", runbookBase), { url: "http://127.0.0.1:19105/", runScripts: "outside-only" });
+  Object.defineProperty(dom.window.navigator, "languages", { value: [language] });
   for (const dialog of dom.window.document.querySelectorAll("dialog")) {
     dialog.showModal = () => { dialog.open = true; };
     dialog.close = () => { dialog.open = false; };
@@ -52,6 +53,25 @@ function boot(runbookBase = "") {
 const settled = () => new Promise(resolve => setTimeout(resolve, 20));
 
 describe("independent HA health page", () => {
+  it("uses browser language for controls, health and history while preserving source data", async () => {
+    const { dom, payloads, document } = boot("", "en-GB");
+    try {
+      payloads["/api/health"].environment = "示例环境";
+      await settled();
+      expect(document.documentElement.lang).toBe("en-US");
+      expect(document.title).toBe("Halro HA health");
+      expect(document.querySelector("#scope").textContent).toContain("示例环境");
+      expect(document.querySelector("#overall .status").textContent).toBe("Healthy");
+      expect(document.querySelector("#refresh").textContent).toBe("Refresh now");
+      expect(document.querySelector("#chart").getAttribute("aria-label")).toBe("Replication index time series");
+      expect(document.body.textContent.replaceAll("示例环境", "")).not.toMatch(/[一-龥]/);
+      document.querySelector("#view").value = "history";
+      document.querySelector("#view").dispatchEvent(new dom.window.Event("change"));
+      await settled();
+      expect(document.body.textContent.replaceAll("示例环境", "")).not.toMatch(/[一-龥]/);
+    } finally { dom.window.close(); }
+  });
+
   it("shows isolated historical samples when gaps break every line segment", async () => {
     const { dom, payloads, document } = boot();
     try {
@@ -151,7 +171,7 @@ describe("independent HA health page", () => {
         sampled_at: new Date(Date.now() - 15000).toISOString(), up_sampled_at, newest_sampled_at: up_sampled_at }];
       await settled();
       expect(document.querySelector("#nodes tr").cells[1].textContent).toBe("本轮指标缺报");
-      expect(document.querySelector("#topology-note").textContent).toContain("没有可据以绘制连接的 Primary");
+      expect(document.querySelector("#topology-note").textContent).toContain("没有可据以绘制连接的主节点");
       document.querySelector("#nodes .node-button").click();
       expect(document.querySelector("#detail-list").textContent).toContain("本轮 up 观测");
       expect(document.querySelector("#detail-list").textContent).toContain("最早指标观测");
@@ -198,7 +218,7 @@ describe("independent HA health page", () => {
       await settled();
       expect(document.querySelector("#chart-title").closest("section").hidden).toBe(false);
       expect(document.querySelectorAll("#chart line[stroke-dasharray]")).toHaveLength(1);
-      expect(document.querySelector("#chart title").textContent).toContain("Peer 会话");
+      expect(document.querySelector("#chart title").textContent).toContain("对端会话");
       expect(document.querySelectorAll("#sampled-events tr")).toHaveLength(3);
       expect(document.querySelector("#overall .reason").textContent).toBe("sample");
 
@@ -233,7 +253,7 @@ describe("independent HA health page", () => {
       payloads["/api/health"] = null;
       document.querySelector("#refresh").click();
       await settled();
-      expect(document.querySelector("#chart title").textContent).toContain("Peer 会话");
+      expect(document.querySelector("#chart title").textContent).toContain("对端会话");
       expect(document.querySelector("#error").hidden).toBe(false);
     } finally {
       dom.window.close();
@@ -256,7 +276,7 @@ describe("independent HA health page", () => {
       expect(calls.filter(path => path === "/api/history")).toHaveLength(1);
       resolveHistory(history);
       await settled();
-      expect(document.querySelector("#chart title").textContent).toContain("Peer 会话");
+      expect(document.querySelector("#chart title").textContent).toContain("对端会话");
       const historyCalls = calls.filter(path => path === "/api/history").length;
       tick();
       await settled();
@@ -320,7 +340,7 @@ describe("independent HA health page", () => {
       expect(document.querySelector("#nodes tr").cells[3].textContent).toBe("未知");
       expect(document.querySelector("#nodes tr").textContent).toContain("未知（指标陈旧）");
       expect(document.querySelector("#topology").textContent).toContain("认证连接：当前未观测");
-      expect(document.querySelector("#topology-note").textContent).toContain("没有可据以绘制连接的 Primary");
+      expect(document.querySelector("#topology-note").textContent).toContain("没有可据以绘制连接的主节点");
       expect(document.querySelector("#confirmation-evidence").textContent).toContain("确认依据未知");
     } finally {
       dom.window.close();

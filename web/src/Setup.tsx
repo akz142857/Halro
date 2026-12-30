@@ -1,16 +1,28 @@
 import { zodResolver } from "@hookform/resolvers/zod";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
 import { api, ApiError } from "./api";
 import { Field } from "./components";
 import type { Session } from "./types";
-import { LanguageSelect } from "./LanguageSelect";
+import { LanguageNotice, LanguageSelect } from "./LanguageSelect";
 import { localizedError } from "./i18n/errors";
 import { MAX_PASSWORD_BYTES, MIN_PASSWORD_CHARACTERS, passwordByteCount, passwordCharacterCount } from "./password";
 
 type SetupValue = { username: string; password: string; confirmation: string; setupToken: string };
+
+const schema = z.object({
+  username: z.string().trim().min(1, "auth.usernameRequired").max(128, "auth.usernameMax"),
+  password: z.string()
+    .refine((value) => passwordCharacterCount(value) >= MIN_PASSWORD_CHARACTERS, "auth.passwordMin")
+    .refine((value) => passwordByteCount(value) <= MAX_PASSWORD_BYTES, "auth.passwordMax"),
+  confirmation: z.string().min(1, "auth.confirmRequired")
+    .refine((value) => passwordByteCount(value) <= MAX_PASSWORD_BYTES, "auth.passwordMax"),
+  setupToken: z.string().max(128, "auth.tokenMax"),
+}).refine((value) => value.password === value.confirmation, {
+  path: ["confirmation"], message: "auth.passwordMismatch",
+});
 
 export function Setup({
   tokenRequired,
@@ -22,18 +34,8 @@ export function Setup({
   onAlreadyComplete: () => void;
 }) {
   const { t } = useTranslation();
-  const schema = useMemo(() => z.object({
-    username: z.string().trim().min(1, t("auth.usernameRequired")).max(128),
-    password: z.string()
-      .refine((value) => passwordCharacterCount(value) >= MIN_PASSWORD_CHARACTERS, t("auth.passwordMin"))
-      .refine((value) => passwordByteCount(value) <= MAX_PASSWORD_BYTES, t("auth.passwordMax")),
-    confirmation: z.string().min(1, t("auth.confirmRequired"))
-      .refine((value) => passwordByteCount(value) <= MAX_PASSWORD_BYTES, t("auth.passwordMax")),
-    setupToken: z.string().max(128),
-  }).refine((value) => value.password === value.confirmation, {
-    path: ["confirmation"], message: t("auth.passwordMismatch"),
-  }), [t]);
-  const [serverError, setServerError] = useState("");
+  const [failure, setServerError] = useState<ApiError | "unavailable">();
+  const serverError = failure instanceof ApiError ? localizedError(t, failure) : failure ? t("auth.serviceUnavailable") : "";
   const {
     register,
     handleSubmit,
@@ -46,10 +48,10 @@ export function Setup({
   });
   const submit = handleSubmit(async (value) => {
     if (tokenRequired && !value.setupToken.trim()) {
-      setError("setupToken", { message: t("auth.tokenRequired") });
+      setError("setupToken", { message: "auth.tokenRequired" });
       return;
     }
-    setServerError("");
+    setServerError(undefined);
     try {
       const session = await api.setupAdmin(
         value.username.trim(),
@@ -65,7 +67,7 @@ export function Setup({
         onAlreadyComplete();
         return;
       }
-      setServerError(error instanceof ApiError ? localizedError(t, error) : t("auth.serviceUnavailable"));
+      setServerError(error instanceof ApiError ? error : "unavailable");
     }
   });
   return (
@@ -76,21 +78,22 @@ export function Setup({
         <form onSubmit={submit} autoComplete="off">
           <h1>{t("auth.setupHeading")}</h1>
           <p>{t("auth.setupOnlyOnce")}</p>
+          <LanguageNotice />
           {serverError && <div className="notice error" role="alert">{serverError}</div>}
-          <Field label={t("auth.username")} error={errors.username?.message}>
+          <Field label={t("auth.username")} error={errors.username?.message && t(errors.username.message)}>
             <input autoFocus autoComplete="username" {...register("username")} />
           </Field>
-          <Field label={t("auth.password")} hint={t("auth.passwordHint")} error={errors.password?.message}>
+          <Field label={t("auth.password")} hint={t("auth.passwordHint")} error={errors.password?.message && t(errors.password.message)}>
             <input type="password" autoComplete="new-password" {...register("password")} />
           </Field>
-          <Field label={t("auth.confirmPassword")} error={errors.confirmation?.message}>
+          <Field label={t("auth.confirmPassword")} error={errors.confirmation?.message && t(errors.confirmation.message)}>
             <input type="password" autoComplete="new-password" {...register("confirmation")} />
           </Field>
           {tokenRequired && (
             <Field
               label={t("auth.setupToken")}
               hint={t("auth.setupTokenHint")}
-              error={errors.setupToken?.message}
+              error={errors.setupToken?.message && t(errors.setupToken.message)}
             >
               <input type="password" autoComplete="off" spellCheck={false} {...register("setupToken")} />
             </Field>

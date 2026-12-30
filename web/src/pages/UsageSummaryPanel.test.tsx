@@ -51,12 +51,28 @@ describe("UsageSummaryPanel", () => {
     renderPanel();
     const button = screen.getByRole("button", { name: "导出 CSV" });
     await waitFor(() => expect(button).toBeEnabled());
-    fireEvent.change(screen.getByLabelText("起始时间"), { target: { value: "2026-08-03" } });
+    fireEvent.change(screen.getByLabelText("开始日期"), { target: { value: "2026-08-03" } });
     expect(button).toBeDisabled();
     await screen.findByRole("alert");
-    expect(screen.getByLabelText("起始时间")).toHaveValue("2026-08-03");
+    expect(screen.getByLabelText("开始日期")).toHaveValue("2026/08/03");
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "导出 CSV" })).toBeEnabled());
+  });
+
+  it("does not export a previous range while an invalid date is visible", async () => {
+    const read = vi.spyOn(api, "usageSummary").mockResolvedValue(summary());
+    renderPanel();
+    const button = screen.getByRole("button", { name: "导出 CSV" });
+    await waitFor(() => expect(button).toBeEnabled());
+    const input = screen.getByLabelText("开始日期");
+    fireEvent.change(input, { target: { value: "2026/02/29" } });
+    fireEvent.blur(input);
+    expect(button).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent("年/月/日");
+    expect(read).toHaveBeenCalledTimes(1);
+    fireEvent.change(input, { target: { value: "2026/02/28" } });
+    await waitFor(() => expect(button).toBeEnabled());
+    expect(read).toHaveBeenLastCalledWith(expect.stringContaining("start=2026-02-28"));
   });
 
   it("exports group names as text with intact CSV boundaries", () => {

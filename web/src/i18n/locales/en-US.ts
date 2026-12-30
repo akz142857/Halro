@@ -15,6 +15,8 @@ export const enUS = {
     download: "Download SKILL.md", downloadStarted: "Download started", downloadFailed: "Download failed. Retry.",
   },
   common: {
+    dateFormat: "MM/DD/YYYY", dateTimeFormat: "MM/DD/YYYY HH:mm", pickDate: "Choose {{label}}",
+    invalidDate: "Enter a valid value in the format {{format}}.",
     listSeparator: ", ",
     // The two language names, in their own language. Shared vocabulary rather
     // than settings copy: the sign-in and first-run screens offer the same
@@ -89,6 +91,13 @@ export const enUS = {
     refusals: { adapter_unavailable: "This binding never built a connection: the credential or endpoint could not produce an adapter. The usual cause is an AWS credential whose region disagrees with the bound endpoint — check the credential this binding uses.", binding_profile_incompatible: "This binding's capability implementation is not one this build ships. Pick an implementation again and save.", capability_ceiling_exceeded: "This binding declares more than its capability implementation allows. Turn off the extra capabilities and save.", endpoint_rejected: "This provider's endpoint no longer satisfies the outbound policy. Check the address, or allow_private_provider_endpoints.", binding_adapter_missing: "This binding has no adapter right now. Save the provider again, or check the server log.", probe_requires_deployment: "This binding has no enabled deployment, so the connection test has no model to probe with. Create and enable a deployment on it first.", usage_policy_acknowledgement_required: "This restricted product has no current terms acknowledgement. Edit both its credential and provider connection, review the current terms, and save each one again.", usage_policy_revision_mismatch: "The acknowledged product terms are out of date. Edit the credential or provider connection, review the current revision, and save it again." },
     delivery: { transport_error: "Could not reach this webhook endpoint (DNS, TLS or network)", http_client_error: "The webhook endpoint rejected this delivery", retry_exhausted: "Retries ran out; the endpoint never accepted the event", retry_interrupted: "Retrying was interrupted, so the delivery never completed", encode_error: "The alert event could not be encoded and was never sent", endpoint_inactive: "This webhook is disabled and receives no events", delivery_failed: "The delivery failed for an unclassified reason" } },
   errors: {
+    summaryOrder: "The start date must be on or before the end date.",
+    summaryStart: "Enter a valid start date.", summaryEnd: "Enter a valid end date.", summaryGranularity: "Choose a daily, monthly, or yearly summary.",
+    summaryRange: {
+      day: "The daily view allows up to {{limit}} days. You selected {{buckets}} days. Shorten the range or switch to monthly.",
+      month: "The monthly view allows up to {{limit}} months. You selected {{buckets}} months. Shorten the range or switch to yearly.",
+      year: "The yearly view allows up to {{limit}} years. You selected {{buckets}} years. Shorten the range.",
+    },
     runGovernanceActiveRuns: "Close active Runs before disabling Run Governance.",
     governanceUnavailable: "Business outcome governance is unavailable. This view will not interpret missing data as zero; check system status first.",
     runGovernanceUnavailable: "Run Governance data is unavailable. This view will not show a partial result as complete; check system status first.",
@@ -241,6 +250,11 @@ export const enUS = {
     leavePage: "Leave page",
   },
   app: {
+    title: "Halro Console",
+    chinese: "Simplified Chinese",
+    english: "English",
+    localeUnavailable: "Could not load the {{language}} language pack. The current language is still in use. Check your connection and reload.",
+    reload: "Reload",
     checkingSetup: "Checking setup status",
     setupUnavailable: "Unable to read setup status. Confirm that the Halro Admin service is available.",
     checkingSession: "Verifying local session",
@@ -488,6 +502,7 @@ export const enUS = {
     stepUpMintKey: "The key is shown once and remains valid after sign-out. Confirm your identity.",
     stepUpRetryNeedsNewCode: "That code has been used. Wait for your authenticator to show a new one before retrying.",
     authenticatorCodeWhenEnabled: "Enter a fresh authenticator code. A code already used to sign in cannot be reused.",
+    usernameMax: "Enter at most 128 characters for the username", tokenMax: "Enter at most 128 characters for the setup token",
     usernameRequired: "Enter a username",
     passwordRequired: "Enter a password",
  mfaHeading: "Verify your identity", mfaPrompt: "Enter the current code from your authenticator app. Codes usually change every 30 seconds.", authenticatorCode: "Authenticator code", recoveryCode: "Recovery code", verify: "Verify", verifying: "Verifying…", useRecovery: "Use a recovery code", useAuthenticator: "Use an authenticator code", backToPassword: "Back to password",
@@ -535,6 +550,7 @@ export const enUS = {
   },
 
   aiConfiguration: {
+    fileFormat: "JSON file, up to 6 KiB",
     description: "Give an AI the selected Halro context, then review and apply its plan here.",
     exportTitle: "Export system Skill",
     exportDescription: "Choose an enabled deployment and project. Send SKILL.md to your AI with the new model alias you want to publish.",
@@ -832,6 +848,7 @@ mfaTitle: "Authenticator two-factor authentication",  deviceName: "Authenticator
     accountingPeriodRange: "{{start}} to {{end}}",
     accountingRules: "Time zone rules",
     accountingRulesValue: "{{source}} · {{version}}",
+    accountingSources: { embedded: "Embedded database", system: "System database", env: "Database from environment" },
     accountingZoneLabel: "Target time zone",
     accountingZoneHint: "Use an IANA zone such as Asia/Shanghai, not a fixed offset such as UTC+08:00.",
     accountingSchedule: "Schedule change",
@@ -878,6 +895,8 @@ mfaTitle: "Authenticator two-factor authentication",  deviceName: "Authenticator
     stepUpDelete: "Deleting an account requires you to re-confirm your own identity.",
   },
   dashboard: {
+    guardShort: "Token Guard",
+    trendTime: "Time",
     periodScope: "Today · {{timezone}}",
     firstRun: {
 
@@ -1150,6 +1169,7 @@ mfaTitle: "Authenticator two-factor authentication",  deviceName: "Authenticator
     summary: {
       title: "Usage summary",
       granularity: "Granularity",
+      startDate: "Start date", endDate: "End date",
       granularities: { day: "By day", month: "By month", year: "By year" },
       dimension: "Group by",
       dimensionNone: "No grouping (totals only)",
@@ -1308,6 +1328,8 @@ mfaTitle: "Authenticator two-factor authentication",  deviceName: "Authenticator
   // identifier so a new action degrades rather than breaks.
   audit: {
     actions: {
+      "cluster.stepdown.requested": "Requested primary step-down", "cluster.backup.reported": "Reported cluster backup",
+      "cluster.leave": "Left cluster", "route_suspension.clear": "Cleared route suspension",
       "admin.bootstrap": "Administrator bootstrapped",
       "admin.login": "Administrator signed in",
       "admin.logout": "Administrator signed out",
@@ -1422,6 +1444,7 @@ mfaTitle: "Authenticator two-factor authentication",  deviceName: "Authenticator
       "provider_error": "Provider error",
     },
     targets: {
+      cluster_member: "Cluster member", route_suspension: "Route suspension",
       "admin_mfa_authenticator": "Authenticator",
       "admin_session": "Admin session",
       "admin_user": "Administrator account",

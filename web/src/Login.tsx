@@ -1,24 +1,26 @@
 import { zodResolver } from "@hookform/resolvers/zod";
-import { useMemo, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
 import { api, ApiError } from "./api";
 import { Field } from "./components";
-import { LanguageSelect } from "./LanguageSelect";
+import { LanguageNotice, LanguageSelect } from "./LanguageSelect";
 import { localizedError } from "./i18n/errors";
 import type { Session } from "./types";
 
 type LoginValue = { username: string; password: string };
 
+const schema = z.object({
+  username: z.string().min(1, "auth.usernameRequired").max(128, "auth.usernameMax"),
+  password: z.string().min(1, "auth.passwordRequired").max(1024, "auth.passwordMax"),
+});
+
 export function Login({ onSuccess, expired = false }: { onSuccess: (session: Session) => void; expired?: boolean }) {
   const { t } = useTranslation();
   const Heading = expired ? "h1" : "h2";
-  const schema = useMemo(() => z.object({
-    username: z.string().min(1, t("auth.usernameRequired")).max(128),
-    password: z.string().min(1, t("auth.passwordRequired")).max(1024),
-  }), [t]);
-  const [serverError, setServerError] = useState("");
+  const [failure, setServerError] = useState<ApiError | "unavailable">();
+  const serverError = failure instanceof ApiError ? localizedError(t, failure) : failure ? t("auth.loginUnavailable") : "";
 	const [challenge, setChallenge] = useState("");
 	const [code, setCode] = useState("");
 	const [useRecovery, setUseRecovery] = useState(false);
@@ -31,18 +33,18 @@ export function Login({ onSuccess, expired = false }: { onSuccess: (session: Ses
     reset,
   } = useForm<LoginValue>({ resolver: zodResolver(schema) });
   const submit = handleSubmit(async (value) => {
-    setServerError("");
+    setServerError(undefined);
     try {
 	  const result = await api.login(value.username, value.password);
 		  if ("mfa_required" in result) { reset(); setChallenge(result.challenge_token); return; }
       reset();
       onSuccess(result);
     } catch (error) {
-      setServerError(error instanceof ApiError ? localizedError(t, error) : t("auth.loginUnavailable"));
+      setServerError(error instanceof ApiError ? error : "unavailable");
     }
   });
-	const submitMFA = async (event: FormEvent) => { event.preventDefault(); if(mfaPending) return; setMFAPending(true); setServerError(""); try { const result = useRecovery ? await api.completeMFARecovery(challenge,code) : await api.completeMFA(challenge,code); setCode("");setChallenge("");onSuccess(result); } catch(error) { setServerError(error instanceof ApiError ? localizedError(t,error) : t("auth.loginUnavailable")); } finally { setMFAPending(false); } };
-	const cancelChallenge = async () => { if(cancelPending) return; setCancelPending(true);setServerError("");try { await api.cancelMFAChallenge(challenge);setChallenge("");setCode("");setUseRecovery(false); } catch(error) { setServerError(error instanceof ApiError ? localizedError(t,error) : t("auth.loginUnavailable")); } finally { setCancelPending(false); } };
+	const submitMFA = async (event: FormEvent) => { event.preventDefault(); if(mfaPending) return; setMFAPending(true); setServerError(undefined); try { const result = useRecovery ? await api.completeMFARecovery(challenge,code) : await api.completeMFA(challenge,code); setCode("");setChallenge("");onSuccess(result); } catch(error) { setServerError(error instanceof ApiError ? error : "unavailable"); } finally { setMFAPending(false); } };
+	const cancelChallenge = async () => { if(cancelPending) return; setCancelPending(true);setServerError(undefined);try { await api.cancelMFAChallenge(challenge);setChallenge("");setCode("");setUseRecovery(false); } catch(error) { setServerError(error instanceof ApiError ? error : "unavailable"); } finally { setCancelPending(false); } };
   return (
     <main className={`login-page${expired ? " auth-focused session-recovery" : ""}`}>
       {!expired && <section className="login-story" aria-label={t("auth.productIntro")}>
@@ -65,7 +67,8 @@ export function Login({ onSuccess, expired = false }: { onSuccess: (session: Ses
         {expired ? <div className="session-recovery-header"><div className="brand login-brand"><span className="brand-mark" aria-hidden="true">H</span><strong>HALRO</strong></div><LanguageSelect compact /></div> : <LanguageSelect compact />}
 		{challenge ? <form className="auth-challenge-form" onSubmit={submitMFA} autoComplete="off">
 		  <p className="eyebrow">{t("auth.mfaEyebrow")}</p><h2>{t("auth.mfaHeading")}</h2><p>{t("auth.mfaPrompt")}</p>
-		  {serverError && <div className="notice error" role="alert">{serverError}</div>}
+		  <LanguageNotice />
+          {serverError && <div className="notice error" role="alert">{serverError}</div>}
 		  <Field label={useRecovery?t("auth.recoveryCode"):t("auth.authenticatorCode")}><input autoFocus inputMode={useRecovery?undefined:"numeric"} autoComplete="one-time-code" value={code} onChange={(e)=>setCode(e.target.value)} required /></Field>
 		  <div className="auth-challenge-actions">
 			  <button className="button primary wide" disabled={!code||mfaPending} aria-busy={mfaPending}>{mfaPending?t("auth.verifying"):t("auth.verify")}</button>
@@ -76,11 +79,12 @@ export function Login({ onSuccess, expired = false }: { onSuccess: (session: Ses
           {!expired && <p className="eyebrow">{t("auth.loginEyebrow")}</p>}
           <Heading id={expired ? "session-recovery-title" : undefined}>{t(expired ? "auth.sessionExpiredHeading" : "auth.loginHeading")}</Heading>
           <p id={expired ? "session-recovery-description" : undefined}>{t(expired ? "auth.sessionExpiredPrompt" : "auth.loginPrompt")}</p>
+          <LanguageNotice />
           {serverError && <div className="notice error" role="alert">{serverError}</div>}
-          <Field label={t("auth.username")} error={errors.username?.message}>
+          <Field label={t("auth.username")} error={errors.username?.message && t(errors.username.message)}>
             <input autoFocus autoComplete="username" {...register("username")} />
           </Field>
-          <Field label={t("auth.password")} error={errors.password?.message}>
+          <Field label={t("auth.password")} error={errors.password?.message && t(errors.password.message)}>
             <input type="password" autoComplete="current-password" {...register("password")} />
           </Field>
           <button className="button primary wide" disabled={isSubmitting}>

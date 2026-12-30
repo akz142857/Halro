@@ -57,6 +57,18 @@ describe("TrendChart time zone", () => {
     expect(FakeUPlot.lastZone).toBe("Asia/Shanghai");
   });
 
+  it("localizes the time legend without shifting the accounting midnight twice", () => {
+    adoptTimeContext(timeContext({ accounting_timezone: "Asia/Shanghai" }));
+    render(<TrendChart points={hourlyTrendPoints([bucket()], Date.now())} metric="requests" />);
+    const options = captured.options.at(-1)!;
+    const [time] = options.series as Array<{ label: string; value: (chart: unknown, instant: number) => string }>;
+    const [axis] = options.axes as Array<{ values: (chart: unknown, splits: number[], index: number, space: number, increment: number) => string[] }>;
+    const instant = Date.parse("2026-08-05T16:30:00Z") / 1000;
+    expect(time.label).toBe("时间");
+    expect(time.value(null, instant)).toContain("8月6日 00:30");
+    expect(axis.values(null, [instant], 0, 72, 3600)[0]).toContain("00:30");
+  });
+
   it("rebuilds the chart when the accounting zone changes", () => {
     adoptTimeContext(timeContext({ accounting_timezone: "UTC" }));
     const view = render(<TrendChart points={hourlyTrendPoints([bucket()], Date.parse(bucket().hour) + 3_600_000)} metric="requests" />);

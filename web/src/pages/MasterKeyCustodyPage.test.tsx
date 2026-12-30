@@ -37,7 +37,7 @@ it("renders only the redacted read-only custody contract", async () => {
   expect(runbook).toHaveFocus();
   expect(screen.getByRole("heading", { name: "主槽位" })).toBeVisible();
   expect(document.querySelector("details")).not.toBeInTheDocument();
-  expect(screen.getByText("KEK rewrap")).toBeVisible();
+  expect(screen.getByText("重新封装密钥（KEK）")).toBeVisible();
 });
 
 it("renders a truthful file-mode empty state without KMS runbooks", async () => {

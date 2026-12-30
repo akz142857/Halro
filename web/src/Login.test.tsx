@@ -4,6 +4,17 @@ import { api, ApiError } from "./api";
 import { Login } from "./Login";
 
 describe("Login", () => {
+  it("translates existing errors without losing typed credentials", async () => {
+    render(<Login onSuccess={vi.fn()} />);
+    const username = screen.getByRole("textbox", { name: /用户名/ });
+    fireEvent.change(username, { target: { value: "admin" } });
+    fireEvent.click(screen.getByRole("button", { name: "安全登录" }));
+    expect(await screen.findByText("请输入密码")).toBeVisible();
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "en-US" } });
+    expect(await screen.findByText("Enter a password")).toBeVisible();
+    expect(username).toHaveValue("admin");
+  });
+
   it("does not submit empty credentials and clears the form after success", async () => {
     const login = vi.spyOn(api, "login").mockResolvedValue({
       username: "admin",

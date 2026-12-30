@@ -81,3 +81,16 @@ describe("server refusals", () => {
       .toBe(i18n.t("adminUsers.cannotDeleteSelf"));
   });
 });
+
+it("translates the actual summary range and limit without repeating server prose", async () => {
+  for (const [granularity, limit, zh, en] of [
+    ["day", 400, "天", "days"], ["month", 36, "个月", "months"], ["year", 10, "年", "years"],
+  ] as const) {
+    const error = new ApiError(400, "range too large", "summary_range_too_large", "", { granularity, limit, buckets: limit + 1 });
+    await applyLocale("zh-CN");
+    expect(localizedError(i18n.t, error)).toContain(`${limit + 1} ${zh}`);
+    await applyLocale("en-US");
+    expect(localizedError(i18n.t, error)).toContain(`${limit} ${en}`);
+    expect(errorDetail(error)).toBe("");
+  }
+});

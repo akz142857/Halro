@@ -1,3 +1,4 @@
+import { DateField } from "../../DateField";
 import { isComposing } from "../../keyboard";
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -124,7 +125,7 @@ export function OutcomeWorkspace({
   return <section className="governance-workspace" id="run-governance-panel" role="tabpanel" aria-labelledby="run-governance-tab-results">
     <div className="governance-subnav"><SegmentedTabs id="run-governance-results" label={t("runGovernance.resultsSections")} value={view} items={[{ key: "analytics", label: t("runGovernance.analytics") }, { key: "definitions", label: t("runGovernance.definitionManagement") }]} onChange={setView} /></div>
     {view === "analytics" && <div id="run-governance-results-panel" role="tabpanel" aria-labelledby="run-governance-results-tab-analytics">
-      <div className="governance-toolbar governance-analytics-filter"><label><span>{t("runGovernance.definitionVersion")}</span><select value={definitionID} onChange={(event) => onDefinitionChange(event.target.value)}><option value="">{t("runGovernance.chooseDefinition")}</option>{definitions.map((item) => <option key={`${item.id}:${item.version}`} value={`${item.id}:${item.version}`}>{item.name} · v{item.version}</option>)}</select></label><label><span>{t("runGovernance.cohortStart")}</span><input type="date" value={cohortStart} onChange={(event) => onCohortStartChange(event.target.value)} /></label><label><span>{t("runGovernance.cohortEnd")}</span><input type="date" value={cohortEnd} onChange={(event) => onCohortEndChange(event.target.value)} /></label></div>
+      <div className="governance-toolbar governance-analytics-filter"><label><span>{t("runGovernance.definitionVersion")}</span><select value={definitionID} onChange={(event) => onDefinitionChange(event.target.value)}><option value="">{t("runGovernance.chooseDefinition")}</option>{definitions.map((item) => <option key={`${item.id}:${item.version}`} value={`${item.id}:${item.version}`}>{item.name} · v{item.version}</option>)}</select></label><DateField label={t("runGovernance.cohortStart")} value={cohortStart} onChange={onCohortStartChange} /><DateField label={t("runGovernance.cohortEnd")} value={cohortEnd} onChange={onCohortEndChange} /></div>
       {!selectedDefinition && <EmptyState title={t("runGovernance.chooseDefinition")}>{t("runGovernance.chooseDefinitionDescription")}</EmptyState>}
       {summaryPending && selectedDefinition && <Loading />}{Boolean(summaryError) && <ErrorState error={summaryError} />}
       {unlinkedOutcomes > 0 && <div className="notice warning" role="status">{t("runGovernance.unlinkedOutcomes", { count: unlinkedOutcomes })}</div>}

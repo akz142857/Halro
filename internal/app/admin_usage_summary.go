@@ -132,7 +132,7 @@ func (r *Runtime) adminUsageSummary(writer http.ResponseWriter, request *http.Re
 		granularity = "day"
 	}
 	if granularity != "day" && granularity != "month" && granularity != "year" {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "granularity must be day, month, or year"})
+		adminBadRequestCode(writer, "summary_invalid_granularity", "granularity must be day, month, or year")
 		return
 	}
 	groupBy := query.Get("group_by")
@@ -191,9 +191,9 @@ func (r *Runtime) adminUsageSummary(writer http.ResponseWriter, request *http.Re
 		adminStoreError(writer)
 		return
 	}
-	start, end, err := summaryRange(query.Get("start"), query.Get("end"), granularity, period.ID)
-	if err != nil {
-		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	start, end, invalid := summaryRange(query.Get("start"), query.Get("end"), granularity, period.ID)
+	if invalid != nil {
+		writeJSON(writer, http.StatusBadRequest, invalid)
 		return
 	}
 
@@ -552,6 +552,18 @@ func bucketLabel(periodID, granularity string) string {
 	return periodID
 }
 
+// Keep the original error text for existing callers. The console needs
+// structured counts so that it can explain a range limit in either locale.
+type summaryRangeError struct {
+	Message     string `json:"error"`
+	Code        string `json:"code"`
+	Granularity string `json:"granularity,omitempty"`
+	Limit       int    `json:"limit,omitempty"`
+	Buckets     int    `json:"buckets,omitempty"`
+}
+
+func (e *summaryRangeError) Error() string { return e.Message }
+
 // summaryRange resolves the requested window into two accounting date labels.
 //
 // The labels are inclusive on both ends, unlike the attempt detail endpoint's
@@ -562,14 +574,14 @@ func bucketLabel(periodID, granularity string) string {
 // Every default window fits inside its own ceiling, and a test holds that: a
 // default that cannot be served turns the view it belongs to into a page that
 // only ever shows an error.
-func summaryRange(rawStart, rawEnd, granularity, today string) (string, string, error) {
+func summaryRange(rawStart, rawEnd, granularity, today string) (string, string, *summaryRangeError) {
 	end := today
 	if rawEnd != "" {
 		end = rawEnd
 	}
 	endDate, err := time.Parse(summaryDateLayout, end)
 	if err != nil {
-		return "", "", fmt.Errorf("end must be an accounting date (YYYY-MM-DD)")
+		return "", "", &summaryRangeError{Message: "end must be an accounting date (YYYY-MM-DD)", Code: "summary_invalid_end"}
 	}
 	start := rawStart
 	if start == "" {
@@ -577,20 +589,21 @@ func summaryRange(rawStart, rawEnd, granularity, today string) (string, string, 
 	}
 	startDate, err := time.Parse(summaryDateLayout, start)
 	if err != nil {
-		return "", "", fmt.Errorf("start must be an accounting date (YYYY-MM-DD)")
+		return "", "", &summaryRangeError{Message: "start must be an accounting date (YYYY-MM-DD)", Code: "summary_invalid_start"}
 	}
 	if startDate.After(endDate) {
-		return "", "", fmt.Errorf("start is after end")
+		return "", "", &summaryRangeError{Message: "start is after end", Code: "summary_invalid_order"}
 	}
 	buckets := summaryBucketCount(startDate, endDate, granularity)
 	ceiling, known := summaryBucketCeilings[granularity]
 	if !known {
-		return "", "", fmt.Errorf("granularity must be day, month, or year")
+		return "", "", &summaryRangeError{Message: "granularity must be day, month, or year", Code: "summary_invalid_granularity"}
 	}
 	if buckets > ceiling {
-		return "", "", fmt.Errorf(
-			"a %s view covers at most %d %ss; this range covers %d — narrow it",
-			granularity, ceiling, granularity, buckets)
+		return "", "", &summaryRangeError{Code: "summary_range_too_large", Granularity: granularity, Limit: ceiling, Buckets: buckets,
+			Message: fmt.Sprintf(
+				"a %s view covers at most %d %ss; this range covers %d — narrow it",
+				granularity, ceiling, granularity, buckets)}
 	}
 	return startDate.Format(summaryDateLayout), endDate.Format(summaryDateLayout), nil
 }

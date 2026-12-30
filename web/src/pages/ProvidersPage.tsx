@@ -1,3 +1,4 @@
+import { DateField } from "../DateField";
 import { useListQuery } from "../ListControls";
 import { moveSelection } from "../keyboard";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -1240,9 +1241,7 @@ function CredentialForm({
             onChange={(event) => { setSecret(event.target.value); setErrors((previous) => omitError(previous, "secret")); }}
           />
         </Field>
-        <Field label={t("providers.credentialExpiry")} hint={t("providers.credentialExpiryHint")}>
-          <input autoComplete="off" type="datetime-local" value={expiresAt} onChange={(event) => setExpiresAt(event.target.value)} />
-        </Field>
+        <DateField label={t("providers.credentialExpiry")} hint={t("providers.credentialExpiryHint")} time value={expiresAt} onChange={setExpiresAt} />
         {mutation.isError && !stepUp.probing && (
           <div ref={submitError} tabIndex={-1} className="form-submit-error"><ErrorState error={mutation.error} /></div>
         )}
