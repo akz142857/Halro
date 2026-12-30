@@ -1,0 +1,40 @@
+# Halro • restart after editing. Keep this file private.
+# Run halro config reference for all settings and an HA membership example.
+# Copy only the overrides you need. Omit replication for standalone use.
+# Check changes with halro config check --config ./config.yaml.
+version: 2
+
+# Enable TLS before binding outside loopback. Metrics uses its own mTLS.
+# Behind a proxy, review security.trusted_proxy_cidrs and
+# gateway.source_rate_limit before sending traffic through a shared address.
+server:
+  gateway_listen: 127.0.0.1:8080
+  admin_listen: 127.0.0.1:8081
+  metrics_listen: 127.0.0.1:9090
+
+# Give every member its own data directory. Protect the key separately.
+storage:
+  data_dir: ./data
+  metadata_file: halro.db
+  master_key:
+    mode: file
+    file: ./master.key
+
+admin:
+  mfa_policy: optional
+  setup_token_ttl: 30m0s
+
+# The timezone seeds the instance on first start only.
+usage:
+  durability: balanced
+  timezone: UTC
+  retention_days: 90
+
+metrics:
+  enabled: true
+  require_auth: true
+
+# Review gateway.route_total_timeout and gateway.max_total_attempts
+# for long requests. gateway.pricing_unknown_policy defaults to reject.
+retry:
+  jitter: true
