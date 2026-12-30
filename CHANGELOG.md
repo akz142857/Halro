@@ -6,6 +6,24 @@ semantic versioning.
 
 ## [Unreleased]
 
+## [0.22.1] - 2026-12-31
+
+### Fixed
+
+- Apply the selected Chinese or English language consistently across the Admin
+  Console and HA health page, including date controls, file selectors, chart
+  labels, audit events, and errors. Preserve in-progress input when switching
+  languages, and show a recovery prompt when a locale chunk cannot load.
+- Return stable error codes for invalid Usage Summary ranges and include the
+  granularity, limit, and requested bucket count for oversized ranges. Existing
+  clients still receive the original `error` message.
+
+### Upgrading
+
+- Upgrade from v0.22.0 with the existing configuration and data directory.
+  Verify a backup before upgrading. For rollback, restore the pre-upgrade
+  backup into an empty directory using v0.22.0 and the matching Master Key.
+
 ## [0.22.0] - 2026-12-29
 
 ### Changed
@@ -3333,6 +3351,7 @@ to act on.
 - A file, batch or async creation interrupted before the provider was called can
   be retried after a restart, instead of holding its idempotency key for days.
 
+[0.22.1]: https://github.com/akz142857/Halro/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/akz142857/Halro/compare/v0.21.2...v0.22.0
 [0.21.2]: https://github.com/akz142857/Halro/compare/v0.21.1...v0.21.2
 [0.21.1]: https://github.com/akz142857/Halro/compare/v0.21.0...v0.21.1
