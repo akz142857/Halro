@@ -241,7 +241,7 @@ await check('ordinary-configuration-task-chain', async (item) => {
   await page.getByRole('combobox', { name: /^项目/ }).selectOption(state.projects[0].id);
   await page.keyboard.press('Escape');
   assert.equal(await page.getByRole('combobox', { name: '模型', exact: true }).inputValue(), 'workflow-chat');
-  await page.getByLabel('Gateway Key', { exact: true }).fill('halro_synthetic_acceptance_not_a_real_key');
+  await page.getByLabel('网关密钥', { exact: true }).fill('halro_synthetic_acceptance_not_a_real_key');
   await page.getByRole('button', { name: '发送', exact: true }).click();
   await page.getByText('请求已完成', { exact: true }).waitFor();
   await page.getByText(/Synthetic acceptance response/).waitFor();

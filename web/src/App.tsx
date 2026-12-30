@@ -3,11 +3,12 @@ import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { api, ApiError, subscribeSessionEnd } from "./api";
 import { Layout } from "./Layout";
+import { GuestLanguage } from "./LanguageSelect";
 import { Login } from "./Login";
 import { Setup } from "./Setup";
 import { ErrorBoundary, ErrorState, Loading } from "./components";
 import { navigate, setNavigationBlocked, usePathname } from "./navigation";
-import { applyLocale, applyPreference, resolveLocale } from "./i18n";
+import { applyLocale, resolveLocale, type SupportedLocale } from "./i18n";
 import { applyAppearance, normalizeAppearance, resetAppearance } from "./theme";
 import { adoptTimeContext, resetAccountingTimeZone } from "./timezone";
 
@@ -34,6 +35,16 @@ const RunGovernancePage = lazy(() => import("./pages/RunGovernancePage").then((m
 const DeveloperPage = lazy(() => import("./pages/DeveloperPage").then((module) => ({ default: module.DeveloperPage })));
 
 export function App() {
+  const [guestLocale, setGuestLocale] = useState<SupportedLocale>();
+  return <GuestLanguage.Provider value={setGuestLocale}>
+    <Console guestLocale={guestLocale} clearGuestLocale={setGuestLocale} />
+  </GuestLanguage.Provider>;
+}
+
+function Console({ guestLocale, clearGuestLocale }: {
+  guestLocale?: SupportedLocale;
+  clearGuestLocale: (locale: undefined) => void;
+}) {
   const { t } = useTranslation();
   const path = usePathname();
   const queryClient = useQueryClient();
@@ -71,16 +82,14 @@ export function App() {
     staleTime: 60_000,
     enabled: setup.data?.setup_required === false && !sessionEnd,
   });
+  const preference = session.data && !sessionEnd ? session.data.locale : guestLocale;
+  const language = resolveLocale(preference, uiBootstrap.data?.default_locale);
   useEffect(() => {
-    if (uiBootstrap.data) {
-      void applyLocale(resolveLocale(undefined, uiBootstrap.data.default_locale));
-    }
-  }, [uiBootstrap.data]);
+    if (session.data && !sessionEnd) clearGuestLocale(undefined);
+  }, [session.data, sessionEnd, clearGuestLocale]);
   useEffect(() => {
-    if (session.data) {
-      void applyPreference(session.data.locale, uiBootstrap.data?.default_locale);
-    }
-  }, [session.data, uiBootstrap.data?.default_locale]);
+    void applyLocale(language);
+  }, [language]);
   useEffect(() => {
     // Authenticated: apply the admin's server-confirmed appearance. Otherwise
     // (login, setup, unauthenticated errors) fall back to the Dark default so

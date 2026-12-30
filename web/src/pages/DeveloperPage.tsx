@@ -134,7 +134,8 @@ export function DeveloperPage() {
       : t("developer.aliasTarget", { target });
   }, [deployments.data, model, providers.data, routes.data, t]);
   const [endpoint, setEndpoint] = useState<Endpoint>("responses");
-  const [input, setInput] = useState(() => t("developer.defaultInput"));
+  const [editedInput, setInput] = useState<string>();
+  const input = editedInput ?? t("developer.defaultInput");
   const [images, setImages] = useState<ImageInput[]>([]);
   const [imageURL, setImageURL] = useState("");
   const [imageProblem, setImageProblem] = useState("");
@@ -177,7 +178,6 @@ export function DeveloperPage() {
   const replay = (entry: HistoryEntry) => {
     setEndpoint(entry.endpoint);
     setRawJSON(JSON.stringify(entry.body, null, 2));
-    setJSONEdited(true);
     setRequestMode("json");
   };
 
@@ -221,12 +221,11 @@ export function DeveloperPage() {
   // detour, the way the streaming preference does.
   const formImages = useMemo(() => endpoint === "embeddings" ? [] : images, [endpoint, images]);
   const formBody = useMemo(() => requestBody(endpoint, model, input, streamRequested, formImages), [endpoint, formImages, input, model, streamRequested]);
-  const [rawJSON, setRawJSON] = useState(() => JSON.stringify(requestBody("responses", "", t("developer.defaultInput"), false, []), null, 2));
-  // Whether the JSON on screen is the operator's own. Switching modes used to
-  // regenerate it from the form unconditionally, so a hand-written body — the
-  // only way to send a field the form has no control for — was destroyed by a
-  // click on the tab it was written under, with nothing said.
-  const [jsonEdited, setJSONEdited] = useState(false);
+  // Only a hand-edited or replayed body owns its copy. The generated
+  // example follows late language loads and model selection.
+  const [customJSON, setRawJSON] = useState<string>();
+  const jsonEdited = customJSON !== undefined;
+  const rawJSON = useMemo(() => customJSON ?? JSON.stringify(formBody, null, 2), [customJSON, formBody]);
   const parsedJSON = useMemo(() => parseJSON(rawJSON), [rawJSON]);
   const body = requestMode === "json" ? parsedJSON.value : formBody;
   const isStreaming = endpoint !== "embeddings" && body?.stream === true;
@@ -323,20 +322,7 @@ export function DeveloperPage() {
     setLanguage(next);
     setCopyStatus("");
   };
-  const fillJSONFromForm = () => {
-    setRawJSON(JSON.stringify(formBody, null, 2));
-    setJSONEdited(false);
-  };
-  const selectRequestMode = (mode: RequestMode) => {
-    if (mode === "json" && requestMode !== "json" && !jsonEdited) setRawJSON(JSON.stringify(formBody, null, 2));
-    setRequestMode(mode);
-  };
-  const selectEndpoint = (next: Endpoint) => {
-    setEndpoint(next);
-    if (requestMode === "json" && !jsonEdited) {
-      setRawJSON(JSON.stringify(requestBody(next, model, input, stream && next !== "embeddings", next === "embeddings" ? [] : images), null, 2));
-    }
-  };
+  const fillJSONFromForm = () => setRawJSON(undefined);
   const queryClient = useQueryClient();
   const { notify } = useNotify();
   const debugKeyOperation = useRef<{
@@ -566,8 +552,8 @@ export function DeveloperPage() {
               <button type="button" className="button ghost developer-connection-settings" aria-label={t("developer.connectionSettings")} onClick={() => setConnectionSettingsOpen(true)}><span className="developer-connection-project">{selectedProject.name}</span><span>{t("developer.connectionSettings")}</span></button>
             </header>
             <div className="developer-mode-tabs" role="tablist" aria-label={t("developer.requestMode")}>
-              <button id="developer-request-tab-form" type="button" role="tab" tabIndex={requestMode === "form" ? 0 : -1} aria-selected={requestMode === "form"} aria-controls={requestMode === "form" ? "developer-request-panel-form" : undefined} onKeyDown={(event) => moveTab(event, ["form", "json"], requestMode, selectRequestMode, "developer-request-tab")} onClick={() => selectRequestMode("form")}>{t("developer.formMode")}</button>
-              <button id="developer-request-tab-json" type="button" role="tab" tabIndex={requestMode === "json" ? 0 : -1} aria-selected={requestMode === "json"} aria-controls={requestMode === "json" ? "developer-request-panel-json" : undefined} onKeyDown={(event) => moveTab(event, ["form", "json"], requestMode, selectRequestMode, "developer-request-tab")} onClick={() => selectRequestMode("json")}>{t("developer.jsonMode")}</button>
+              <button id="developer-request-tab-form" type="button" role="tab" tabIndex={requestMode === "form" ? 0 : -1} aria-selected={requestMode === "form"} aria-controls={requestMode === "form" ? "developer-request-panel-form" : undefined} onKeyDown={(event) => moveTab(event, ["form", "json"], requestMode, setRequestMode, "developer-request-tab")} onClick={() => setRequestMode("form")}>{t("developer.formMode")}</button>
+              <button id="developer-request-tab-json" type="button" role="tab" tabIndex={requestMode === "json" ? 0 : -1} aria-selected={requestMode === "json"} aria-controls={requestMode === "json" ? "developer-request-panel-json" : undefined} onKeyDown={(event) => moveTab(event, ["form", "json"], requestMode, setRequestMode, "developer-request-tab")} onClick={() => setRequestMode("json")}>{t("developer.jsonMode")}</button>
             </div>
             <div id={`developer-request-panel-${requestMode}`} role="tabpanel" aria-labelledby={`developer-request-tab-${requestMode}`}>
             <div className="developer-config-fields">
@@ -579,7 +565,7 @@ export function DeveloperPage() {
                 </select>
               </Field>
               <Field label={t("developer.endpoint")}>
-                <select value={endpoint} onChange={(event) => selectEndpoint(event.target.value as Endpoint)}>
+                <select value={endpoint} onChange={(event) => setEndpoint(event.target.value as Endpoint)}>
                   <option value="responses">{t("developer.endpointResponses")}</option>
                   <option value="chat">{t("developer.endpointChat")}</option>
                   <option value="embeddings">{t("developer.endpointEmbeddings")}</option>
@@ -694,7 +680,7 @@ export function DeveloperPage() {
               ) : (
                 <>
                   <Field label={t("developer.rawJSON")} hint={t("developer.rawJSONHint")} error={parsedJSON.error ? t("developer.invalidJSON") : undefined}>
-                    <textarea autoComplete="off" className="developer-json-editor" rows={14} value={rawJSON} spellCheck={false} onChange={(event) => { setRawJSON(event.target.value); setJSONEdited(true); }} />
+                    <textarea autoComplete="off" className="developer-json-editor" rows={14} value={rawJSON} spellCheck={false} onChange={(event) => setRawJSON(event.target.value)} />
                   </Field>
                   {/* The form's own body is one click away rather than applied
                       on top of what was typed here. */}

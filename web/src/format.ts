@@ -112,3 +112,26 @@ export function formatAge(value: string | number | Date | undefined, now: number
   }
   return formatter.format(0, "minute");
 }
+
+// uPlot supplies seconds and reuses its formatters for every tick and hover.
+// Do not convert already zoned dates a second time.
+export function trendTimeFormatters(timeZone: string) {
+  const dateFormat = (options: Intl.DateTimeFormatOptions) =>
+    new Intl.DateTimeFormat(locale(), { ...options, timeZone });
+  const legend = dateFormat({ dateStyle: "medium", timeStyle: "short" });
+  const hour = dateFormat({ hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  const day = dateFormat({ month: "numeric", day: "numeric" });
+  const month = dateFormat({ year: "numeric", month: "numeric" });
+  const year = dateFormat({ year: "numeric" });
+  const ticks = (splits: number[], increment: number) => {
+    const format = increment >= 365 * 86400 ? year : increment >= 28 * 86400 ? month : increment >= 86400 ? day : hour;
+    return splits.map((timestamp, index) => {
+      const instant = timestamp * 1000;
+      const previous = splits[index - 1] * 1000;
+      const context = format === hour ? day : format === day ? year : null;
+      const boundary = context && (!index || context.format(instant) !== context.format(previous));
+      return format.format(instant) + (boundary ? "\n" + context.format(instant) : "");
+    });
+  };
+  return { legend, ticks };
+}

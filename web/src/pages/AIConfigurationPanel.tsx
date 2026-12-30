@@ -1,3 +1,4 @@
+import { JSONFileField } from "../JSONFileField";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -15,6 +16,7 @@ export function AIConfigurationPanel() {
   const [projectID, setProjectID] = useState("");
   const [plan, setPlan] = useState("");
   const [reading, setReading] = useState(false);
+  const [fileName, setFileName] = useState("");
   const [fileError, setFileError] = useState(false);
   const [preview, setPreview] = useState<AIConfigurationPreview>();
   const [result, setResult] = useState<AIConfigurationResult>();
@@ -49,6 +51,7 @@ export function AIConfigurationPanel() {
   });
 
   async function selectPlan(file?: File) {
+    setFileName(file?.name ?? "");
     setPlan("");
     setPreview(undefined);
     setResult(undefined);
@@ -124,9 +127,8 @@ export function AIConfigurationPanel() {
     <section className="configuration-transfer-card" aria-labelledby="ai-plan-title">
       <h3 id="ai-plan-title">{t("aiConfiguration.planTitle")}</h3>
       <p className="configuration-transfer-description">{t("aiConfiguration.planDescription")}</p>
-      <Field label={t("aiConfiguration.file")}>
-        <input type="file" accept=".json,application/json" disabled={busy} onChange={(event) => void selectPlan(event.currentTarget.files?.[0])} />
-      </Field>
+      <JSONFileField id="ai-plan-file" label={t("aiConfiguration.file")} hint={t("aiConfiguration.fileFormat")}
+        fileName={fileName} busy={busy} working={reading} onSelect={selectPlan} />
       {fileError && <p className="notice error" role="alert">{t("aiConfiguration.invalidPlan")}</p>}
       {(conflict || review.error) && <ErrorState error={conflict ?? review.error} />}
       {!result && <div className="form-actions configuration-transfer-actions">

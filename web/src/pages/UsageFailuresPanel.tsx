@@ -1,3 +1,4 @@
+import { DateField } from "../DateField";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -73,8 +74,8 @@ export function UsageFailuresPanel() {
                     {deploymentID && !deploymentNames[deploymentID] && <option value={deploymentID}>{deploymentID}</option>}
                   </select>
                 </label>
-                <label><span>{t("usage.start")}</span><input autoComplete="off" type="datetime-local" value={start} onChange={(event) => setStart(event.target.value)} /></label>
-                <label><span>{t("usage.end")}</span><input autoComplete="off" type="datetime-local" value={end} onChange={(event) => setEnd(event.target.value)} /></label>
+                <DateField label={t("usage.start")} time value={start} onChange={setStart} />
+                <DateField label={t("usage.end")} time value={end} onChange={setEnd} />
               </div>
               {(offeringID || providerID || model || providerModel) && (
                 <div className="usage-applied-filters" aria-label={t("usage.appliedFilters")}>

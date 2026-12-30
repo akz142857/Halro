@@ -531,7 +531,7 @@ describe("SettingsPage system configuration pane", () => {
     window.history.replaceState({}, "", "/admin/settings/diagnostics");
     renderWithClient(<SettingsPage />);
 
-    for (const name of ["路由拓扑", "鉴权快照", "脱敏策略", "Token Guard 策略"]) {
+    for (const name of ["路由拓扑", "鉴权快照", "脱敏策略", "词元防护策略"]) {
       expect(await screen.findByText(name)).toBeInTheDocument();
     }
     expect(screen.getAllByText("与持久化存储一致")).toHaveLength(4);
@@ -613,7 +613,7 @@ describe("SettingsPage system configuration pane", () => {
     // ask someone. The Admin console never writes to the Ledger, so nothing
     // done on this page can populate these figures — say so here rather than
     // leaving "no data" to be interpreted as a fault.
-    expect(screen.getByText(/Gateway/)).toBeInTheDocument();
+    expect(screen.getByText(/发送网关请求/)).toBeInTheDocument();
     // "this instance" was ambiguous between the data directory and the current
     // run: a restarted instance reports thousands of requests_total (replayed
     // from the Ledger) beside zero here, and the first reader to hit that asked

@@ -384,11 +384,11 @@ describe("projects page", () => {
     const run = screen.getByText("运行治理", { selector: ".disclosure-title" }).closest("details")!;
     fireEvent.click(run.querySelector("summary")!);
     fireEvent.click(within(run).getByRole("checkbox"));
-    fireEvent.change(screen.getByLabelText("最大活跃 Runs"), { target: { value: "25" } });
-    fireEvent.change(screen.getByLabelText("最大开放 Work Units"), { target: { value: "40" } });
+    fireEvent.change(screen.getByLabelText("活跃运行实例上限"), { target: { value: "25" } });
+    fireEvent.change(screen.getByLabelText("进行中工作单元上限"), { target: { value: "40" } });
     fireEvent.click(run.querySelector("summary")!);
-    expect(run.querySelector("summary")).toHaveTextContent("Runs ≤ 25 · Work Units ≤ 40");
-    expect(screen.getByLabelText("最大活跃 Runs")).not.toBeVisible();
+    expect(run.querySelector("summary")).toHaveTextContent("运行实例 ≤ 25 · 工作单元 ≤ 40");
+    expect(screen.getByLabelText("活跃运行实例上限")).not.toBeVisible();
 
     const deferred = screen.getByText("延迟取回", { selector: ".disclosure-title" }).closest("details")!;
     fireEvent.click(deferred.querySelector("summary")!);

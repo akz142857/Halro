@@ -1,3 +1,4 @@
+import { LanguageNotice } from "./LanguageSelect";
 import { isComposing } from "./keyboard";
 import { api } from "./api";
 import { Modal } from "./components";
@@ -180,6 +181,7 @@ export function Layout({
         </div>
         {/* Stated once, where it is always visible. A read-only admin who is
             not told will read every disabled control as a broken console. */}
+        <LanguageNotice />
         {readOnly ? <div className="notice info" role="status">{t("navigation.readOnlyNotice")}</div> : null}
         {children}
       </main>

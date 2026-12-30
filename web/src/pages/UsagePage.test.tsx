@@ -17,7 +17,7 @@ describe("UsagePage request correlation", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<QueryClientProvider client={client}><UsagePage /></QueryClientProvider>);
 
-    expect(screen.getByRole("textbox", { name: "Request ID" })).toHaveValue("req_debug_1");
+    expect(screen.getByRole("textbox", { name: "请求 ID" })).toHaveValue("req_debug_1");
     await waitFor(() => expect(usage).toHaveBeenCalled());
     const query = usage.mock.calls[0][0] ?? "";
     expect(new URLSearchParams(query.slice(1)).get("request_id")).toBe("req_debug_1");
@@ -124,7 +124,7 @@ describe("UsagePage filter hierarchy", () => {
 
   it("keeps common filters visible and opens the complete set from the trailing filter button", async () => {
     renderUsage();
-    expect(await screen.findByRole("textbox", { name: "Request ID" })).toBeVisible();
+    expect(await screen.findByRole("textbox", { name: "请求 ID" })).toBeVisible();
     expect(screen.getByRole("combobox", { name: "时间范围" })).toBeVisible();
     expect(screen.queryByRole("combobox", { name: "模型部署" })).toBeNull();
     expect(screen.queryByRole("textbox", { name: "实际模型" })).toBeNull();
@@ -138,11 +138,11 @@ describe("UsagePage filter hierarchy", () => {
   it("distinguishes an empty console window from no filter matches and clears the restrictive filters", async () => {
     renderUsage();
     expect(await screen.findByRole("heading", { name: "控制台时间窗口内没有调用记录" })).toBeVisible();
-    fireEvent.change(screen.getByRole("textbox", { name: "Request ID" }), { target: { value: "req_missing" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "请求 ID" }), { target: { value: "req_missing" } });
     expect(await screen.findByRole("heading", { name: "没有匹配的调用" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "清除" }));
     expect(await screen.findByRole("heading", { name: "控制台时间窗口内没有调用记录" })).toBeVisible();
-    expect(screen.getByRole("textbox", { name: "Request ID" })).toHaveValue("");
+    expect(screen.getByRole("textbox", { name: "请求 ID" })).toHaveValue("");
     await waitFor(() => {
       const latest = vi.mocked(api.usage).mock.calls.at(-1)?.[0] ?? "";
       expect(new URLSearchParams(latest.slice(1)).get("request_id")).toBeNull();
@@ -192,7 +192,7 @@ describe("UsagePage filter hierarchy", () => {
   it("debounces free-text correlation filters", async () => {
     renderUsage();
     await waitFor(() => expect(api.usage).toHaveBeenCalled());
-    fireEvent.change(screen.getByRole("textbox", { name: "Request ID" }), { target: { value: "req_debounced" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "请求 ID" }), { target: { value: "req_debounced" } });
 
     const immediate = (api.usage as unknown as { mock: { calls: [string][] } }).mock.calls.at(-1)?.[0] ?? "";
     expect(new URLSearchParams(immediate.slice(1)).get("request_id")).toBeNull();
@@ -420,7 +420,7 @@ describe("UsagePage view selection", () => {
     renderUsage();
 
     expect(await screen.findByRole("tab", { name: "汇总", selected: true })).toBeVisible();
-    expect(screen.queryByRole("textbox", { name: "Request ID" })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "请求 ID" })).toBeNull();
     expect(api.usage).not.toHaveBeenCalled();
     expect(api.routes).not.toHaveBeenCalled();
     expect(api.projects).not.toHaveBeenCalled();

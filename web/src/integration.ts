@@ -164,7 +164,7 @@ export function buildProjectIntegration({ project, baseURL, endpoint, model, loc
     fenced("json", snapshotJSON(context)),
     "## 接入要求",
     "- 请求的 model 使用所选公共别名。授权别名是项目配置，不是上游模型 ID，也不代表已验证协议、流式或视觉能力；使用前确认目标部署支持所选 API。",
-    "- 从服务端或本机进程环境读取 HALRO_API_KEY，使用归属此项目且具备 inference 权限的 Gateway Key。项目 ID 仅作标识，不能用于认证或切换计费项目；计费由 Key 决定。",
+    "- 从服务端或本机进程环境读取 HALRO_API_KEY，使用归属此项目且具备 inference 权限的网关密钥。项目 ID 仅作标识，不能用于认证或切换计费项目；计费由密钥决定。",
     "- 明文密钥不进入聊天、源码、浏览器包、日志或本文件。变量未配置时保留引用，告知操作者通过已有密钥管理流程设置。",
     "- 网关地址须能从应用运行环境访问；回环地址只指向同一台机器或容器。SDK 如要求 /v1 根地址，使用 api_base_url，避免重复拼接 /v1。",
     "- 遵守项目配额及现有访问控制；本说明不授权创建密钥、扩大权限、修改项目或配置上游凭据。",

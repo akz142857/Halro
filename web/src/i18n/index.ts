@@ -43,18 +43,50 @@ export async function loadLocale(locale: SupportedLocale) {
   i18n.addResourceBundle(locale, "translation", await loaders[locale]());
 }
 
-export async function applyLocale(locale: SupportedLocale) {
-  await loadLocale(locale);
-  await i18n.changeLanguage(locale);
-  document.documentElement.lang = locale;
-  document.documentElement.dir = i18n.dir(locale);
+// A cold import can finish after the session (or a newer selection) has
+// already chosen a resident language. Only the latest request may publish.
+let selection = 0;
+let unavailable: SupportedLocale | undefined;
+const listeners = new Set<() => void>();
+
+export function subscribeLocaleFailure(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
 }
 
-export async function applyPreference(preference: string, instanceDefault?: string) {
-  if (preference === "system") {
-    return applyLocale(resolveLocale(undefined, instanceDefault));
+export function failedLocale() {
+  return unavailable;
+}
+
+function reportFailure(locale?: SupportedLocale) {
+  if (locale === unavailable) return;
+  unavailable = locale;
+  listeners.forEach((listener) => listener());
+}
+
+export async function applyLocale(locale: SupportedLocale) {
+  const request = ++selection;
+  try {
+    await loadLocale(locale);
+    if (request !== selection) return false;
+    if (i18n.resolvedLanguage !== locale) await i18n.changeLanguage(locale);
+    if (request !== selection) return false;
+    reportFailure();
+    return true;
+  } catch {
+    if (request === selection) reportFailure(locale);
+    return false;
   }
+}
+
+export function applyPreference(preference: string, instanceDefault?: string) {
   return applyLocale(resolveLocale(preference, instanceDefault));
+}
+
+function updateDocument(locale: string) {
+  document.documentElement.lang = locale;
+  document.documentElement.dir = i18n.dir(locale);
+  document.title = i18n.t("app.title");
 }
 
 let started: Promise<typeof i18n> | undefined;
@@ -76,12 +108,8 @@ async function start() {
     interpolation: { escapeValue: false },
     returnNull: false,
   });
-  document.documentElement.lang = initialLocale;
-  document.documentElement.dir = i18n.dir(initialLocale);
-  i18n.on("languageChanged", (locale) => {
-    document.documentElement.lang = locale;
-    document.documentElement.dir = i18n.dir(locale);
-  });
+  updateDocument(initialLocale);
+  i18n.on("languageChanged", updateDocument);
   return i18n;
 }
 

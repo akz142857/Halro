@@ -73,7 +73,7 @@ describe("RunGovernancePage", () => {
     fireEvent.click(await screen.findByRole("button", { name: "创建结果定义" }));
 
     expect(screen.getByRole("tab", { name: "结果与口径" })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByRole("tab", { name: "Definition 管理" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "结果定义管理" })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("button", { name: "创建定义" })).toBeVisible();
   });
 
@@ -123,13 +123,13 @@ describe("RunGovernancePage", () => {
 
     await screen.findByRole("option", { name: "Agent plane" });
     await waitFor(() => expect(workUnits).toHaveBeenCalledWith(expect.stringContaining("project_id=prj_a")));
-    expect(await screen.findByText("1 个 Run")).toBeVisible();
+    expect(await screen.findByText("1 个运行实例")).toBeVisible();
     expect(screen.getByText("当前无需处理")).toBeVisible();
-    fireEvent.click(screen.getByRole("tab", { name: "Work Units" }));
+    fireEvent.click(screen.getByRole("tab", { name: "工作单元" }));
     await waitFor(() => expect(runs).toHaveBeenCalled());
     fireEvent.click(await screen.findByRole("button", { name: "查看详情" }));
     expect(screen.getByRole("heading", { name: "生命周期" })).toBeVisible();
-    expect(screen.getByText("冻结的 Definitions")).toBeVisible();
+    expect(screen.getByText("冻结的结果定义")).toBeVisible();
     expect(screen.getByRole("heading", { name: "业务结果" })).toBeVisible();
     fireEvent.click(await screen.findByRole("button", { name: "查看调用" }));
     await waitFor(() => expect(usage).toHaveBeenCalled());
@@ -138,8 +138,8 @@ describe("RunGovernancePage", () => {
     expect(screen.getByText("预算状态")).toBeVisible();
     expect(screen.getByText("请求模型")).toBeVisible();
     expect(screen.getByText("实际模型")).toBeVisible();
-    expect(screen.getByLabelText("Token 构成")).toHaveTextContent("输入 Token10");
-    expect(screen.getByLabelText("Token 构成")).toHaveTextContent("输出 Token2");
+    expect(screen.getByLabelText("词元构成")).toHaveTextContent("输入词元10");
+    expect(screen.getByLabelText("词元构成")).toHaveTextContent("输出词元2");
     expect(screen.getByText("1 次调用")).toBeVisible();
     expect(screen.getAllByText("可用").length).toBeGreaterThan(0);
     expect(screen.getByText("已归集 US$0.125 · 已预留 US$0.025")).toBeVisible();
@@ -174,17 +174,17 @@ describe("RunGovernancePage", () => {
 
     await screen.findByRole("option", { name: "Agent plane" });
     fireEvent.click(await screen.findByRole("tab", { name: "结果与口径" }));
-    await screen.findByRole("combobox", { name: "Definition 版本" });
+    await screen.findByRole("combobox", { name: "结果定义版本" });
     expect(await screen.findByText("已知模型费用")).toBeVisible();
     expect(screen.getByText("其中估算费用")).toBeVisible();
     expect(screen.getByText("费用未知调用")).toBeVisible();
     expect(screen.getByText("结果数据不完整")).toBeVisible();
     fireEvent.click(screen.getByText("数据与审计详情"));
-    expect(screen.getByText(/Accounting 水位/)).toBeVisible();
-    expect(screen.getByText(/Governance 水位/)).toBeVisible();
+    expect(screen.getByText(/记账水位/)).toBeVisible();
+    expect(screen.getByText(/治理水位/)).toBeVisible();
     expect(screen.getByText(/只包含已知费用/)).toBeVisible();
 
-    fireEvent.click(screen.getByRole("tab", { name: "Definition 管理" }));
+    fireEvent.click(screen.getByRole("tab", { name: "结果定义管理" }));
     fireEvent.click(screen.getAllByRole("button", { name: "禁用" }).at(-1)!);
     fireEvent.click(screen.getAllByRole("button", { name: "禁用" }).at(-1)!);
     await waitFor(() => expect(createVersion).toHaveBeenCalledWith("prj_a", "odef_a", 2, expect.objectContaining({
@@ -259,7 +259,7 @@ describe("RunGovernancePage", () => {
 
     render(<QueryClientProvider client={client}><RunGovernancePage /></QueryClientProvider>);
 
-    expect(await screen.findByRole("tab", { name: "Work Units" })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByRole("tab", { name: "工作单元" })).toHaveAttribute("aria-selected", "true");
     fireEvent.click(await screen.findByRole("button", { name: "查看详情" }));
     await waitFor(() => expect(new URLSearchParams(window.location.search).get("work_unit_id")).toBe("wku_url"));
     expect(screen.getByRole("dialog", { name: /wku_url/ })).toBeVisible();
@@ -291,7 +291,7 @@ describe("RunGovernancePage", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<QueryClientProvider client={client}><RunGovernancePage /></QueryClientProvider>);
 
-    const metric = await screen.findByRole("button", { name: /已关闭但缺少必需的最终 Outcome/ });
+    const metric = await screen.findByRole("button", { name: /已关闭但缺少必需的最终结果/ });
     expect(metric).toHaveTextContent("1");
     fireEvent.click(metric);
     expect(await screen.findByText("1 / 2 个最终结果")).toBeVisible();
@@ -312,12 +312,12 @@ describe("RunGovernancePage", () => {
     render(<QueryClientProvider client={client}><RunGovernancePage /></QueryClientProvider>);
 
     const project = await screen.findByRole("combobox", { name: "当前项目" });
-    await waitFor(() => expect(screen.getByRole("combobox", { name: "Definition 版本" })).toHaveValue("odef_prj_a:1"));
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "结果定义版本" })).toHaveValue("odef_prj_a:1"));
     fireEvent.change(project, { target: { value: "prj_b" } });
     window.history.back();
     window.dispatchEvent(new PopStateEvent("popstate"));
     await waitFor(() => expect(screen.getByRole("combobox", { name: "当前项目" })).toHaveValue("prj_a"));
-    await waitFor(() => expect(screen.getByRole("combobox", { name: "Definition 版本" })).toHaveValue("odef_prj_a:1"));
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "结果定义版本" })).toHaveValue("odef_prj_a:1"));
   });
 
   it("refreshes a provisional Outcome into its final state and marks old snapshots stale", async () => {
@@ -330,7 +330,7 @@ describe("RunGovernancePage", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<QueryClientProvider client={client}><RunGovernancePage /></QueryClientProvider>);
 
-    fireEvent.click(await screen.findByRole("tab", { name: "Work Units" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "工作单元" }));
     expect(await screen.findByText("0 / 1 个最终结果")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "刷新" }));
     await waitFor(() => expect(outcomes).toHaveBeenCalledTimes(2));
@@ -352,7 +352,7 @@ describe("RunGovernancePage", () => {
     render(<QueryClientProvider client={client}><RunGovernancePage /></QueryClientProvider>);
 
     fireEvent.click(await screen.findByRole("tab", { name: "结果与口径" }));
-    expect(await screen.findByRole("combobox", { name: "Definition 版本" })).toHaveValue("");
+    expect(await screen.findByRole("combobox", { name: "结果定义版本" })).toHaveValue("");
     expect(summary).not.toHaveBeenCalled();
   });
 });

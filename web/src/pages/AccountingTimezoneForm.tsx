@@ -76,7 +76,8 @@ export function AccountingTimezoneForm({ settings }: { settings: AccountingSetti
         {settings.tzdata && (
           <div>
             <dt>{t("settings.accountingRules")}</dt>
-            <dd>{t("settings.accountingRulesValue", { source: settings.tzdata.source, version: settings.tzdata.version })}<br /><code>{settings.tzdata.fingerprint}</code></dd>
+            <dd>{t("settings.accountingRulesValue", { source: t(`settings.accountingSources.${settings.tzdata.source}`, { defaultValue: settings.tzdata.source }),
+              version: settings.tzdata.version === "unknown" ? t("common.unknown") : settings.tzdata.version, })}<br /><code>{settings.tzdata.fingerprint}</code></dd>
           </div>
         )}
       </dl>

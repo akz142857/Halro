@@ -1,5 +1,6 @@
+import { JSONFileField } from "../JSONFileField";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ApiError, api, type Reauth } from "../api";
 import { ConfirmButton, ErrorState } from "../components";
@@ -30,7 +31,6 @@ function downloadJSON(name: string, content: string) {
 export function ConfigurationTransferPanel() {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
-  const fileInput = useRef<HTMLInputElement>(null);
   const [fileName, setFileName] = useState("");
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<unknown>(null);
@@ -206,24 +206,8 @@ export function ConfigurationTransferPanel() {
       <h3 id="configuration-import-title">{t("configurationTransfer.importTitle")}</h3>
       {!result && <>
         <p className="configuration-transfer-description">{t("configurationTransfer.importDescription")}</p>
-        <div className="configuration-transfer-row configuration-file">
-          <div>
-            <label htmlFor="configuration-file">{t("configurationTransfer.file")}</label>
-            <p className="configuration-transfer-note" id="configuration-file-detail" aria-live="polite">
-              {fileName || t("configurationTransfer.fileFormat")}
-            </p>
-          </div>
-          <input ref={fileInput} id="configuration-file" type="file" accept=".json,application/json" hidden disabled={busy}
-            onChange={(event) => {
-              const file = event.currentTarget.files?.[0];
-              event.currentTarget.value = "";
-              void selectFile(file);
-            }} />
-          <button className={`button${fileName ? "" : " primary"}`} type="button" disabled={busy}
-            aria-describedby="configuration-file-detail" onClick={() => fileInput.current?.click()}>
-            {busy && !preview ? t("common.working") : t(fileName ? "configurationTransfer.replaceFile" : "configurationTransfer.chooseFile")}
-          </button>
-        </div>
+        <JSONFileField id="configuration-file" label={t("configurationTransfer.file")}
+          hint={t("configurationTransfer.fileFormat")} fileName={fileName} busy={busy} working={busy && !preview} onSelect={selectFile} />
         {fileError && <p className="notice error configuration-list" role="alert">{t(`configurationTransfer.${fileError}`)}</p>}
         {Boolean(importError) && <ErrorState error={importError} />}
         {preview && <>

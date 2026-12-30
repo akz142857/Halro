@@ -966,7 +966,7 @@ describe("ProvidersPage profile and credential bindings", () => {
     fireEvent.change(screen.getByLabelText(/^服务商密钥/), { target: { value: "sk-ant-oat01-pasted-from-claude-code" } });
     fireEvent.click(screen.getByRole("button", { name: "加密保存" }));
 
-    expect(await screen.findByText(/不是 Anthropic Console 的 API Key/)).toBeVisible();
+    expect(await screen.findByText(/不是 Anthropic Console 的 API 密钥/)).toBeVisible();
     // The key the operator pasted is not echoed back onto the screen.
     expect(screen.queryByText(/sk-ant-oat01-pasted-from-claude-code/)).toBeNull();
   });

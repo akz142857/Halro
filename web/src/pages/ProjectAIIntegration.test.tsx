@@ -141,12 +141,12 @@ describe("project AI integration", () => {
     let resolve!: (value: { gateway_base_url: string; enabled?: boolean }) => void;
     vi.mocked(api.developerConfig).mockImplementation(() => new Promise((done) => { resolve = done; }));
     renderIntegration();
-    expect(screen.getByLabelText(/^Gateway 地址/)).toHaveValue("");
+    expect(screen.getByLabelText(/^网关地址/)).toHaveValue("");
     expect(screen.getByRole("button", { name: "复制接入说明" })).toBeDisabled();
-    fireEvent.change(screen.getByLabelText(/^Gateway 地址/), { target: { value: "https://manual.example/llm" } });
+    fireEvent.change(screen.getByLabelText(/^网关地址/), { target: { value: "https://manual.example/llm" } });
     expect(screen.getByRole("button", { name: "复制接入说明" })).toBeEnabled();
     await act(async () => resolve({ gateway_base_url: "http://127.0.0.1:28080", enabled: false }));
-    expect(screen.getByLabelText(/^Gateway 地址/)).toHaveValue("https://manual.example/llm");
+    expect(screen.getByLabelText(/^网关地址/)).toHaveValue("https://manual.example/llm");
     fireEvent.click(screen.getByRole("button", { name: "复制接入说明" }));
     await waitFor(() => expect(copyText).toHaveBeenCalledWith(expect.stringContaining("https://manual.example/llm/v1/responses")));
   });
@@ -155,13 +155,13 @@ describe("project AI integration", () => {
     vi.mocked(api.developerConfig).mockRejectedValue(new Error("config unavailable"));
     renderIntegration();
     expect(await screen.findByText("无法读取地址，请手动填写。")).toBeVisible();
-    expect(screen.getByLabelText(/^Gateway 地址/)).toHaveValue("");
+    expect(screen.getByLabelText(/^网关地址/)).toHaveValue("");
     for (const value of ["javascript:alert(1)", "https://user:secret@gateway.example", "https://gateway.example?key=secret", "https://gateway.example#fragment"]) {
-      fireEvent.change(screen.getByLabelText(/^Gateway 地址/), { target: { value } });
+      fireEvent.change(screen.getByLabelText(/^网关地址/), { target: { value } });
       expect(screen.getByRole("button", { name: "复制接入说明" })).toBeDisabled();
       expect(screen.getByRole("button", { name: "下载 SKILL.md" })).toBeDisabled();
     }
-    fireEvent.change(screen.getByLabelText(/^Gateway 地址/), { target: { value: "https://recovered.example" } });
+    fireEvent.change(screen.getByLabelText(/^网关地址/), { target: { value: "https://recovered.example" } });
     expect(screen.getByRole("button", { name: "复制接入说明" })).toBeEnabled();
     expect(copyText).not.toHaveBeenCalled();
   });
@@ -171,7 +171,7 @@ describe("project AI integration", () => {
     { value: { ...project, allowed_models: [] }, reason: "项目尚未允许任何模型，请先配置模型权限。" },
   ])("keeps unavailable projects inspectable and prevents invented usable models ($reason)", async ({ value, reason }) => {
     renderIntegration(value);
-    await waitFor(() => expect(screen.getByLabelText(/^Gateway 地址/)).toHaveValue("https://gateway.example/v1"));
+    await waitFor(() => expect(screen.getByLabelText(/^网关地址/)).toHaveValue("https://gateway.example/v1"));
     expect(screen.getByText(reason)).toBeVisible();
     expect(screen.getByRole("button", { name: "复制接入说明" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "下载 SKILL.md" })).toBeDisabled();
@@ -199,7 +199,7 @@ describe("project AI integration", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "复制接入说明" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "复制接入说明" }));
     expect(screen.getByText("复制中…")).toBeVisible();
-    fireEvent.change(screen.getByLabelText(/^Gateway 地址/), { target: { value: "https://changed.example" } });
+    fireEvent.change(screen.getByLabelText(/^网关地址/), { target: { value: "https://changed.example" } });
     await act(async () => finish());
     expect(screen.queryByText("已复制接入说明")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "复制接入说明" }));

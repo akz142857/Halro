@@ -149,7 +149,7 @@ export function DashboardPage() {
                   <span>{t("dashboard.budgetShort")} {compactNumber(dashboard.governance.policy_rejections.budget)}</span>
                   <span>{t("dashboard.runBudgetShort")} {compactNumber(dashboard.governance.policy_rejections.run_budget)}</span>
                   <span>{t("dashboard.concurrencyShort")} {compactNumber(concurrencyRejections(dashboard.governance.policy_rejections))}</span>
-                  <span>Token Guard {compactNumber(dashboard.governance.policy_rejections.token_guard)}</span>
+                  <span>{t("dashboard.guardShort")} {compactNumber(dashboard.governance.policy_rejections.token_guard)}</span>
                   {/* The one refusal here that is a configuration answer rather
                       than a pressure reading: the route is up and the key is
                       good, and no deployment behind the public model declares

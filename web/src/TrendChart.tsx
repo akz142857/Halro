@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 import { buildTrendSeries, summarizeTrend, type TrendMetric, type TrendPoint } from "./trend";
-import { compactNumber } from "./format";
+import { compactNumber, trendTimeFormatters } from "./format";
 import { useTranslation } from "react-i18next";
 import { useAppearance } from "./theme";
 import { useAccountingTimeZone } from "./timezone";
@@ -64,6 +64,7 @@ export default function TrendChart({ points, metric }: { points: TrendPoint[]; m
     const chartData = buildTrendSeries(points, metric);
     const tokens = readChartTokens(host.current);
     const keys = seriesKeys(metric);
+    const { legend, ticks } = trendTimeFormatters(timeZone);
     const chart = new uPlot(
       {
         width: Math.max(Math.floor(host.current.clientWidth), 1),
@@ -76,7 +77,11 @@ export default function TrendChart({ points, metric }: { points: TrendPoint[]; m
           y: metric === "success_rate" ? { range: [0, 100] } : {},
         },
         axes: [
-          { stroke: tokens.axis, grid: { stroke: tokens.grid }, ticks: { stroke: tokens.grid }, font: tokens.font },
+          {
+            stroke: tokens.axis, grid: { stroke: tokens.grid }, ticks: { stroke: tokens.grid }, font: tokens.font,
+            space: 72,
+            values: (_chart, splits, _axis, _space, increment) => ticks(splits, increment),
+          },
           {
             stroke: tokens.axis, grid: { stroke: tokens.grid }, ticks: { stroke: tokens.grid }, font: tokens.font,
             values: (_chart, values) => values.map((value) => formatValue(metric, value)),
@@ -84,7 +89,10 @@ export default function TrendChart({ points, metric }: { points: TrendPoint[]; m
           },
         ],
         series: [
-          {},
+          {
+            label: t("dashboard.trendTime"),
+            value: (_chart, timestamp) => timestamp == null ? "—" : legend.format(timestamp * 1000),
+          },
           ...keys.map((key, index) => ({
             label: t(`dashboard.trendSeries.${key}`),
             stroke: index === 0 ? tokens.primary : tokens.secondary,

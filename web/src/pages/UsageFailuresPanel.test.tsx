@@ -186,7 +186,7 @@ describe("UsageFailuresPanel", () => {
     window.history.replaceState({}, "", "/admin/usage?tab=failures&request_id=req_failed");
     renderPanel([providerFailure]);
 
-    expect(await screen.findByRole("textbox", { name: "Request ID" })).toHaveValue("req_failed");
+    expect(await screen.findByRole("textbox", { name: "请求 ID" })).toHaveValue("req_failed");
     await waitFor(() => expect(api.usageFailures).toHaveBeenCalled());
     const query = (api.usageFailures as unknown as { mock: { calls: [string][] } }).mock.calls[0][0] ?? "";
     expect(new URLSearchParams(query.slice(1)).get("request_id")).toBe("req_failed");
@@ -195,11 +195,11 @@ describe("UsageFailuresPanel", () => {
   it("resynchronizes every filter after same-tab query navigation", async () => {
     window.history.replaceState({}, "", "/admin/usage?tab=failures&request_id=req_old");
     renderPanel([]);
-    expect(await screen.findByRole("textbox", { name: "Request ID" })).toHaveValue("req_old");
+    expect(await screen.findByRole("textbox", { name: "请求 ID" })).toHaveValue("req_old");
 
     act(() => navigate("/admin/usage?tab=failures&request_id=req_new&project_id=project_new&deployment_id=dep_new&offering_id=bigmodel.coding-plan&start=2026-09-01T00%3A00%3A00Z&end=2026-09-02T00%3A00%3A00Z"));
 
-    await waitFor(() => expect(screen.getByRole("textbox", { name: "Request ID" })).toHaveValue("req_new"));
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "请求 ID" })).toHaveValue("req_new"));
     const calls = (api.usageFailures as unknown as { mock: { calls: [string][] } }).mock.calls;
     await waitFor(() => {
       const params = new URLSearchParams((calls.at(-1)?.[0] ?? "").slice(1));
@@ -276,7 +276,7 @@ describe("UsageFailuresPanel", () => {
 
     fireEvent.click(within(dialog).getByRole("button", { name: "查看" }));
 	await waitFor(() => expect(payload).toHaveBeenCalledWith("req_failed"));
-	expect(await within(dialog).findByRole("heading", { name: "Gateway 收到的请求" })).toBeVisible();
+	expect(await within(dialog).findByRole("heading", { name: "网关收到的请求" })).toBeVisible();
 	expect(within(dialog).getByText(/"max_tokens": 8/)).toBeVisible();
 	expect(await within(dialog).findByText(/invalid api key/)).toBeVisible();
   });
@@ -378,7 +378,7 @@ describe("UsageFailuresPanel", () => {
     window.history.replaceState({}, "", `/admin/usage?tab=failures&project_id=retired&provider_id=vendor&model=alias&start=${start}`);
     renderPanel([]);
     expect(screen.getByRole("combobox", { name: "项目" })).toHaveValue("retired");
-    const input = screen.getByRole("textbox", { name: "Request ID" });
+    const input = screen.getByRole("textbox", { name: "请求 ID" });
     for (const value of ["r", "req", "req_final"]) fireEvent.change(input, { target: { value } });
     expect(new URLSearchParams(window.location.search).get("request_id")).toBe("req_final");
     await waitFor(() => expect(api.usageFailures).toHaveBeenCalledTimes(2));

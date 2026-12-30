@@ -1,3 +1,4 @@
+import { DateField } from "../DateField";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -1135,9 +1136,7 @@ function CreateKey({ project, onClose }: { project: Project; onClose: () => void
         <Field label={t("projects.keyName")} hint={t("projects.keyNameHint")}>
           <input autoComplete="off" data-modal-initial value={name} onChange={(event) => setName(event.target.value)} />
         </Field>
-        <Field label={t("projects.keyExpiry")} hint={t("projects.keyExpiryHint")}>
-          <input autoComplete="off" type="datetime-local" value={expiresAt} onChange={(event) => setExpiresAt(event.target.value)} />
-        </Field>
+        <DateField label={t("projects.keyExpiry")} hint={t("projects.keyExpiryHint")} time value={expiresAt} onChange={setExpiresAt} />
         <GatewayKeyScopes value={scopes} onChange={setScope} disabled={mutation.isPending} />
         <ReauthFields values={reauth} onChange={setReauth} description={t("auth.stepUpMintKey")} />
         {mutation.isError && <ErrorState error={mutation.error} />}

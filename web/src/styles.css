@@ -3879,3 +3879,12 @@ textarea { resize: vertical; }
   .configuration-transfer-actions { justify-content: stretch; }
   .configuration-transfer-actions > .button { flex: 1 1 100%; }
 }
+
+.date-field { min-width: 0; display: grid; align-content: start; gap: var(--space-1); }
+.date-field.field > label { color: var(--color-text-secondary); font-size: var(--type-label-size); font-weight: var(--font-weight-semibold); }
+.date-editor { position: relative; min-width: 0; }
+.date-editor input[type="text"] { padding-inline-end: 2.25rem; font-variant-numeric: tabular-nums; }
+.date-editor input.date-picker { position: absolute; inset: 0; opacity: 0; pointer-events: none; }
+.date-editor button { display: grid; place-items: center; position: absolute; inset-block: 1px; inset-inline-end: 1px; width: 2.125rem; padding: 0; border: 0; background: transparent; color: var(--muted); cursor: pointer; }
+.date-editor button:hover { color: var(--text); background: var(--overlay-hover); }
+.date-field .field-error { color: var(--danger); }

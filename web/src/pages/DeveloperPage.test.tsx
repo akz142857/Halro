@@ -1,3 +1,4 @@
+import { applyLocale } from "../i18n";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode } from "react";
@@ -72,12 +73,12 @@ describe("DeveloperPage", () => {
 
     expect(await screen.findByRole("heading", { name: "开发者工作台" })).toBeVisible();
     expect(await screen.findByRole("option", { name: "support-chat" })).toBeVisible();
-    expect(screen.queryByRole("textbox", { name: /Gateway 地址/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: /网关地址/ })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
     expect(document.querySelector(".developer-response-meta")).toBeNull();
 
     openCode();
-    expect(screen.getByRole("textbox", { name: /Gateway 地址/ })).toHaveValue("http://127.0.0.1:8080");
+    expect(screen.getByRole("textbox", { name: /网关地址/ })).toHaveValue("http://127.0.0.1:8080");
     expect(document.querySelector(".developer-code")?.textContent).toContain("/v1/responses");
     expect(document.querySelector(".developer-code")?.textContent).toContain("HALRO_API_KEY");
     expect(screen.queryByRole("button", { name: "展开代码" })).not.toBeInTheDocument();
@@ -96,7 +97,7 @@ describe("DeveloperPage", () => {
     render(<QueryClientProvider client={client}><DeveloperPage /></QueryClientProvider>);
     await screen.findByRole("option", { name: "support-chat" });
 
-    const key = screen.getByLabelText("Gateway Key");
+    const key = screen.getByLabelText("网关密钥");
     fireEvent.change(key, { target: { value: "hm_test_secret" } });
     expect(key).toHaveAttribute("type", "password");
     expect(localWrite).not.toHaveBeenCalled();
@@ -132,9 +133,9 @@ describe("DeveloperPage", () => {
     await screen.findByRole("option", { name: "support-chat" });
     expect(screen.queryByRole("group", { name: "响应元数据" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "查看用量记录" })).not.toBeInTheDocument();
-    for (const label of ["HTTP 状态", "Request ID", "延迟", "计费项目"]) expect(screen.queryByText(label)).not.toBeInTheDocument();
+    for (const label of ["HTTP 状态", "请求 ID", "延迟", "计费项目"]) expect(screen.queryByText(label)).not.toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText("Gateway Key"), { target: { value: "synthetic-secret" } });
+    fireEvent.change(screen.getByLabelText("网关密钥"), { target: { value: "synthetic-secret" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     const metadata = await screen.findByRole("group", { name: "响应元数据" });
     expect(within(metadata).getByText("HTTP 状态")).toBeVisible();
@@ -146,6 +147,27 @@ describe("DeveloperPage", () => {
     expect(within(metadata).getByText("Checkout service")).toBeVisible();
   });
 
+  it("translates only untouched samples after a late locale change", async () => {
+    vi.spyOn(api, "projects").mockResolvedValue({ items: [project], next_cursor: "" });
+    vi.spyOn(api, "developerConfig").mockResolvedValue({ gateway_base_url: "http://127.0.0.1:8080" });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}><DeveloperPage /></QueryClientProvider>);
+    await screen.findByRole("option", { name: "support-chat" });
+    const input = screen.getByLabelText("输入");
+    await applyLocale("en-US");
+    await waitFor(() => expect(input).toHaveValue("Explain how Halro routes this request in one sentence."));
+    fireEvent.change(input, { target: { value: "my draft" } });
+    fireEvent.click(screen.getByRole("tab", { name: "JSON" }));
+    const editor = document.querySelector(".developer-json-editor")!;
+    expect((editor as HTMLTextAreaElement).value).toContain("my draft");
+    fireEvent.change(editor, { target: { value: '{"input":"custom"}' } });
+    await applyLocale("zh-CN");
+    await screen.findByRole("tab", { name: "表单" });
+    expect(editor).toHaveValue('{"input":"custom"}');
+    fireEvent.click(screen.getByRole("tab", { name: "表单" }));
+    expect(screen.getByLabelText("输入")).toHaveValue("my draft");
+  });
+
   it("preserves request input and the in-memory Key through the code drawer and restores focus", async () => {
     vi.spyOn(api, "projects").mockResolvedValue({ items: [project], next_cursor: "" });
     vi.spyOn(api, "developerConfig").mockResolvedValue({ gateway_base_url: "http://127.0.0.1:8080" });
@@ -154,7 +176,7 @@ describe("DeveloperPage", () => {
     render(<QueryClientProvider client={client}><DeveloperPage /></QueryClientProvider>);
     await screen.findByRole("option", { name: "support-chat" });
     const input = screen.getByLabelText("输入");
-    const key = screen.getByLabelText("Gateway Key");
+    const key = screen.getByLabelText("网关密钥");
     fireEvent.change(input, { target: { value: "Keep this input across drawers" } });
     fireEvent.change(key, { target: { value: "hm_private_page_only" } });
     const trigger = screen.getByRole("button", { name: "接入代码" });
@@ -180,11 +202,11 @@ describe("DeveloperPage", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<QueryClientProvider client={client}><DeveloperPage /></QueryClientProvider>);
     await screen.findByRole("option", { name: "support-chat" });
-    const key = screen.getByLabelText("Gateway Key");
+    const key = screen.getByLabelText("网关密钥");
     fireEvent.change(key, { target: { value: "hm_checkout_key" } });
     expect(screen.queryByLabelText(/^项目/)).not.toBeInTheDocument();
     openConnectionSettings();
-    expect(screen.getByText("用于筛选模型；计费项目由 Gateway Key 决定。")).toBeVisible();
+    expect(screen.getByText("用于筛选模型；计费项目由网关密钥决定。")).toBeVisible();
     expect(screen.getByText(/仅存本页内存，不写入浏览器存储、URL 或配置/)).toBeVisible();
     fireEvent.change(screen.getByRole("combobox", { name: /^项目/ }), { target: { value: "project_2" } });
     closeConnectionSettings();
@@ -219,7 +241,7 @@ describe("DeveloperPage", () => {
     // image from the console would not prove the provider can reach it either.
     expect(document.querySelector(".developer-image-list img")).toBeNull();
 
-    fireEvent.change(screen.getByLabelText("Gateway Key"), { target: { value: "gw_debug_secret" } });
+    fireEvent.change(screen.getByLabelText("网关密钥"), { target: { value: "gw_debug_secret" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     await waitFor(() => expect(execute).toHaveBeenCalled());
     expect(execute.mock.calls[0][2]).toEqual({
@@ -291,7 +313,7 @@ describe("DeveloperPage", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<QueryClientProvider client={client}><DeveloperPage /></QueryClientProvider>);
     await screen.findByRole("option", { name: "support-chat" });
-    fireEvent.change(screen.getByLabelText("Gateway Key"), { target: { value: "gw_debug_secret" } });
+    fireEvent.change(screen.getByLabelText("网关密钥"), { target: { value: "gw_debug_secret" } });
 
     fireEvent.click(screen.getByText("图片", { selector: ".disclosure-title" }));
     fireEvent.change(screen.getByLabelText("选择本地文件"), {
@@ -417,7 +439,7 @@ describe("DeveloperPage", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<StrictMode><QueryClientProvider client={client}><DeveloperPage /></QueryClientProvider></StrictMode>);
     await screen.findByRole("option", { name: "support-chat" });
-    fireEvent.change(screen.getByLabelText("Gateway Key"), { target: { value: "gw_debug_secret" } });
+    fireEvent.change(screen.getByLabelText("网关密钥"), { target: { value: "gw_debug_secret" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
 
     expect(await screen.findByText("12 / 34")).toBeVisible();
@@ -483,7 +505,7 @@ describe("DeveloperPage", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<QueryClientProvider client={client}><DeveloperPage /></QueryClientProvider>);
     await screen.findByRole("option", { name: "support-chat" });
-    fireEvent.change(screen.getByLabelText("Gateway Key"), { target: { value: "gw_debug_secret" } });
+    fireEvent.change(screen.getByLabelText("网关密钥"), { target: { value: "gw_debug_secret" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
 
     // The code's own repair, not the generic 403 sentence.
@@ -506,7 +528,7 @@ describe("DeveloperPage", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<QueryClientProvider client={client}><DeveloperPage /></QueryClientProvider>);
     await screen.findByRole("option", { name: "support-chat" });
-    fireEvent.change(screen.getByLabelText("Gateway Key"), { target: { value: "gw_debug_secret" } });
+    fireEvent.change(screen.getByLabelText("网关密钥"), { target: { value: "gw_debug_secret" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     expect(await screen.findByText("请求已完成")).toBeVisible();
 
@@ -530,7 +552,7 @@ describe("DeveloperPage", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<QueryClientProvider client={client}><DeveloperPage /></QueryClientProvider>);
     await screen.findByRole("option", { name: "support-chat" });
-    fireEvent.change(screen.getByLabelText("Gateway Key"), { target: { value: "gw_debug_secret" } });
+    fireEvent.change(screen.getByLabelText("网关密钥"), { target: { value: "gw_debug_secret" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
 
     expect(await screen.findByText("没有用量记录", {}, { timeout: 5000 })).toBeVisible();
@@ -557,7 +579,7 @@ describe("DeveloperPage", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<QueryClientProvider client={client}><DeveloperPage /></QueryClientProvider>);
     await screen.findByRole("option", { name: "support-chat" });
-    fireEvent.change(screen.getByLabelText("Gateway Key"), { target: { value: "gw_debug_secret" } });
+    fireEvent.change(screen.getByLabelText("网关密钥"), { target: { value: "gw_debug_secret" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
 
     expect(await screen.findByText(label)).toBeVisible();
@@ -568,7 +590,7 @@ describe("DeveloperPage", () => {
   });
 
   // An HTTP 200 says the call was accepted, not what it cost or who paid for
-  // it — and the project picker only filters aliases, so the Gateway Key can
+  // it — and the project picker only filters aliases, so the 网关密钥 can
   // bill a different project than the one on screen.
   it("reports what the ledger settled and flags a call billed to another project", async () => {
     vi.spyOn(api, "projects").mockResolvedValue({ items: [
@@ -585,7 +607,7 @@ describe("DeveloperPage", () => {
     render(<QueryClientProvider client={client}><DeveloperPage /></QueryClientProvider>);
     await screen.findByRole("option", { name: "support-chat" });
 
-    fireEvent.change(screen.getByLabelText("Gateway Key"), { target: { value: "gw_debug_secret" } });
+    fireEvent.change(screen.getByLabelText("网关密钥"), { target: { value: "gw_debug_secret" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
 
     expect(await screen.findByText("请求已完成")).toBeVisible();
@@ -610,7 +632,7 @@ describe("DeveloperPage", () => {
     await screen.findByRole("option", { name: "support-chat" });
 
     fireEvent.change(screen.getByLabelText("输入"), { target: { value: "first call" } });
-    fireEvent.change(screen.getByLabelText("Gateway Key"), { target: { value: "gw_debug_secret" } });
+    fireEvent.change(screen.getByLabelText("网关密钥"), { target: { value: "gw_debug_secret" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     expect(await screen.findByText("请求已完成")).toBeVisible();
 
@@ -640,7 +662,7 @@ describe("DeveloperPage", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const view = render(<QueryClientProvider client={client}><DeveloperPage /></QueryClientProvider>);
     await screen.findByRole("option", { name: "support-chat" });
-    fireEvent.change(screen.getByLabelText("Gateway Key"), { target: { value: "gw_debug_secret" } });
+    fireEvent.change(screen.getByLabelText("网关密钥"), { target: { value: "gw_debug_secret" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     expect(await screen.findByText("请求已完成")).toBeVisible();
 
@@ -666,7 +688,7 @@ describe("DeveloperPage", () => {
     render(<QueryClientProvider client={client}><DeveloperPage /></QueryClientProvider>);
     await screen.findByRole("option", { name: "support-chat" });
 
-    fireEvent.change(screen.getByLabelText("Gateway Key"), { target: { value: "gw_debug_secret" } });
+    fireEvent.change(screen.getByLabelText("网关密钥"), { target: { value: "gw_debug_secret" } });
     setStreaming(false);
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
 
@@ -694,7 +716,7 @@ describe("DeveloperPage", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<QueryClientProvider client={client}><DeveloperPage /></QueryClientProvider>);
     await screen.findByRole("option", { name: "support-chat" });
-    fireEvent.change(screen.getByLabelText("Gateway Key"), { target: { value: "gw_debug_secret" } });
+    fireEvent.change(screen.getByLabelText("网关密钥"), { target: { value: "gw_debug_secret" } });
 
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     expect(await screen.findByText("等待上游返回")).toBeVisible();
@@ -728,7 +750,7 @@ describe("DeveloperPage", () => {
     // Nothing has run, so there is nothing to offer.
     expect(screen.queryByRole("button", { name: "复制响应体" })).toBeNull();
 
-    fireEvent.change(screen.getByLabelText("Gateway Key"), { target: { value: "gw_debug_secret" } });
+    fireEvent.change(screen.getByLabelText("网关密钥"), { target: { value: "gw_debug_secret" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
     expect(await screen.findByText("请求已完成")).toBeVisible();
 
@@ -757,7 +779,7 @@ describe("DeveloperPage", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<QueryClientProvider client={client}><DeveloperPage /></QueryClientProvider>);
     await screen.findByRole("option", { name: "support-chat" });
-    fireEvent.change(screen.getByLabelText("Gateway Key"), { target: { value: "gw_debug_secret" } });
+    fireEvent.change(screen.getByLabelText("网关密钥"), { target: { value: "gw_debug_secret" } });
     setStreaming(true);
 
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
@@ -789,12 +811,12 @@ describe("DeveloperPage", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<QueryClientProvider client={client}><DeveloperPage /></QueryClientProvider>);
     await screen.findByRole("option", { name: "support-chat" });
-    fireEvent.change(screen.getByLabelText("Gateway Key"), { target: { value: "wrong-key" } });
+    fireEvent.change(screen.getByLabelText("网关密钥"), { target: { value: "wrong-key" } });
 
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
 
     expect(await screen.findByText(/网关返回 401，请求未成功/)).toBeVisible();
-    expect(screen.getByText(/Gateway Key 无效或已禁用/)).toBeVisible();
+    expect(screen.getByText(/网关密钥无效或已禁用/)).toBeVisible();
     expect(screen.queryByText("请求已完成")).not.toBeInTheDocument();
     expect(usage).not.toHaveBeenCalled();
   });
@@ -808,14 +830,14 @@ describe("DeveloperPage", () => {
 
     // Missing key is the real blocker, and the page must say so.
     expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
-    expect(screen.getByText(/还需要填写：.*Gateway Key/)).toBeVisible();
+    expect(screen.getByText(/还需要填写：.*网关密钥/)).toBeVisible();
 
     openCode();
-    fireEvent.change(screen.getByRole("textbox", { name: /Gateway 地址/ }), { target: { value: "" } });
-    expect(screen.getByRole("textbox", { name: /Gateway 地址/ })).toHaveValue("");
+    fireEvent.change(screen.getByRole("textbox", { name: /网关地址/ }), { target: { value: "" } });
+    expect(screen.getByRole("textbox", { name: /网关地址/ })).toHaveValue("");
     closeCode();
 
-    fireEvent.change(screen.getByLabelText("Gateway Key"), { target: { value: "gw_debug_secret" } });
+    fireEvent.change(screen.getByLabelText("网关密钥"), { target: { value: "gw_debug_secret" } });
     expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
   });
 
@@ -839,7 +861,7 @@ describe("DeveloperPage", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<QueryClientProvider client={client}><DeveloperPage /></QueryClientProvider>);
     await screen.findByRole("option", { name: "support-chat" });
-    fireEvent.change(screen.getByLabelText("Gateway Key"), { target: { value: "gw_debug_secret" } });
+    fireEvent.change(screen.getByLabelText("网关密钥"), { target: { value: "gw_debug_secret" } });
 
     // A single toggling button turned a double click into "send, then abort what was billed".
     expect(screen.queryByRole("button", { name: "取消" })).not.toBeInTheDocument();
@@ -856,29 +878,29 @@ describe("DeveloperPage", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
     render(<QueryClientProvider client={client}><DeveloperPage /></QueryClientProvider>);
     await screen.findByRole("option", { name: "support-chat" });
-    const keyField = screen.getByLabelText("Gateway Key").closest(".developer-key-field")!;
+    const keyField = screen.getByLabelText("网关密钥").closest(".developer-key-field")!;
 
-    fireEvent.click(screen.getByRole("button", { name: "新建 Key" }));
+    fireEvent.click(screen.getByRole("button", { name: "新建密钥" }));
     let dialog = screen.getByRole("alertdialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "新建 Key" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "新建密钥" }));
     await within(dialog).findByLabelText(/^当前密码/);
     expect(within(keyField as HTMLElement).queryByRole("alert")).not.toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "新建 Key" }));
+    fireEvent.click(screen.getByRole("button", { name: "新建密钥" }));
     dialog = screen.getByRole("alertdialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "新建 Key" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "新建密钥" }));
     await within(dialog).findByRole("alert");
     expect(screen.getAllByRole("alert")).toHaveLength(1);
     expect(within(keyField as HTMLElement).queryByRole("alert")).not.toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "新建 Key" }));
+    fireEvent.click(screen.getByRole("button", { name: "新建密钥" }));
     dialog = screen.getByRole("alertdialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "新建 Key" }));
-    await waitFor(() => expect(screen.getByLabelText("Gateway Key")).toHaveValue("hm_recovered_secret"));
+    fireEvent.click(within(dialog).getByRole("button", { name: "新建密钥" }));
+    await waitFor(() => expect(screen.getByLabelText("网关密钥")).toHaveValue("hm_recovered_secret"));
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
@@ -898,18 +920,18 @@ describe("DeveloperPage", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<QueryClientProvider client={client}><DeveloperPage /></QueryClientProvider>);
     await screen.findByRole("option", { name: "support-chat" });
-    expect(screen.getByLabelText("Gateway Key")).toHaveValue("");
+    expect(screen.getByLabelText("网关密钥")).toHaveValue("");
 
-    fireEvent.click(screen.getByRole("button", { name: "新建 Key" }));
+    fireEvent.click(screen.getByRole("button", { name: "新建密钥" }));
     expect(screen.getByText(/密钥仅显示一次.*24 小时后过期.*实际用量计费/)).toBeVisible();
     // Minting stays outside the re-authentication window — the key is shown once
     // and outlives this session — so the server asks every time, and the dialog
     // opens its fields as soon as the first attempt comes back asking.
-    fireEvent.click(screen.getAllByRole("button", { name: "新建 Key" }).at(-1)!);
+    fireEvent.click(screen.getAllByRole("button", { name: "新建密钥" }).at(-1)!);
     fireEvent.change(await screen.findByLabelText(/^当前密码/), { target: { value: "a passphrase" } });
-    fireEvent.click(screen.getAllByRole("button", { name: "新建 Key" }).at(-1)!);
+    fireEvent.click(screen.getAllByRole("button", { name: "新建密钥" }).at(-1)!);
 
-    await waitFor(() => expect(screen.getByLabelText("Gateway Key")).toHaveValue("hm_created_secret"));
+    await waitFor(() => expect(screen.getByLabelText("网关密钥")).toHaveValue("hm_created_secret"));
     // The key expires on its own so a forgotten debug key cannot stay usable.
     expect(createKey).toHaveBeenLastCalledWith(
       project.id, expect.stringContaining("工作台调试"), expect.any(String),
@@ -923,7 +945,7 @@ describe("DeveloperPage", () => {
     const expiresAt = Date.parse(createKey.mock.calls.at(-1)![4] as string);
     expect(expiresAt).toBeGreaterThan(Date.now() + 23 * 60 * 60 * 1000);
     expect(expiresAt).toBeLessThanOrEqual(Date.now() + 24 * 60 * 60 * 1000);
-    expect(screen.getByLabelText("Gateway Key")).toHaveAttribute("type", "password");
+    expect(screen.getByLabelText("网关密钥")).toHaveAttribute("type", "password");
     expect(screen.getByText(/已创建/)).toBeVisible();
     expect(localWrite).not.toHaveBeenCalled();
   });
@@ -959,7 +981,7 @@ describe("DeveloperPage", () => {
     const drawer = screen.getByRole("dialog", { name: "接入代码" });
     const copy = within(drawer).getByRole("button", { name: "复制代码" });
     expect(copy).toBeDisabled();
-    expect(drawer).toHaveTextContent("修正 Gateway 地址或原始 JSON 后即可生成代码。");
+    expect(drawer).toHaveTextContent("修正网关地址或原始 JSON 后即可生成代码。");
     const curl = within(drawer).getByRole("tab", { name: "curl" });
     curl.focus();
     fireEvent.keyDown(curl, { key: "ArrowRight" });

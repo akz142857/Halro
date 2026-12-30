@@ -22,7 +22,7 @@ export function PersonalLanguageForm({ ui, preferences }: { ui: InstanceUISettin
   const preferenceMutation = useMutation({
     mutationFn: (value: LocalePreference) => api.updatePreferences({ locale: value, appearance: preferences.appearance }, preferences.revision),
     onSuccess: async (_, value) => {
-      await applyPreference(value, ui.default_locale);
+      if (!await applyPreference(value, ui.default_locale)) return;
       notify({ tone: "success", title: i18n.t("settings.preferenceSaved") });
     },
     onError: () => {
@@ -66,7 +66,7 @@ export function InstanceLanguageForm({ ui, preferences }: { ui: InstanceUISettin
   const instanceMutation = useMutation({
     mutationFn: () => api.updateUISettings(defaultLocale, ui.revision),
     onSuccess: async () => {
-      if (preferences.locale === "system") await applyPreference(preferences.locale, defaultLocale);
+      if (preferences.locale === "system" && !await applyPreference(preferences.locale, defaultLocale)) return;
       notify({ tone: "success", title: i18n.t("settings.instanceLanguageSaved") });
     },
     onSettled: async () => { await Promise.all([queryClient.invalidateQueries({ queryKey: ["ui-settings"] }), queryClient.invalidateQueries({ queryKey: ["ui-bootstrap"] })]); },

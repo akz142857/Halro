@@ -103,6 +103,18 @@ describe("admin internationalization", () => {
   // target before i18next is told to use it. Drop the ordering and the console
   // paints raw keys until the import resolves. The test setup keeps both locales
   // resident, so the unloaded state has to be recreated to be observed at all.
+  it("discards a cold instance language when a newer preference is already resident", async () => {
+    i18n.removeResourceBundle("en-US", "translation");
+    const instance = applyPreference("system", "en-US");
+    const personal = applyPreference("zh-CN", "en-US");
+    await Promise.all([instance, personal]);
+    expect(i18n.resolvedLanguage).toBe("zh-CN");
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(document.title).toBe("Halro 控制台");
+    await applyPreference("system", "en-US");
+    expect(document.title).toBe("Halro Console");
+  });
+
   it("loads a locale's resources before switching to it", async () => {
     i18n.removeResourceBundle("en-US", "translation");
     expect(i18n.hasResourceBundle("en-US", "translation")).toBe(false);
@@ -144,6 +156,7 @@ describe("admin internationalization", () => {
   // translation of ours, and a string that mentions Azure is allowed to use it.
   it("uses one Chinese word per English term", () => {
     const banned: [RegExp, string][] = [
+      [/\b(?:Work Units?|Runs?|Outcomes?|Definitions?|Accounting|Governance|Gateway Key)\b(?!-ID)/, "localize operator-facing business terms"],
       [/供应商/, "Provider is 服务商 here, not 供应商"],
       [/\bProvider\b/, "Provider is 服务商 here"],
       [/\bDeployment\b/, "Deployment is 部署 here"],

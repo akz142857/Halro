@@ -1,3 +1,4 @@
+import { DateField } from "../DateField";
 import { historyPage, UsageContinuation, useUsageFilters } from "./UsageHistory";
 import { moveSelection } from "../keyboard";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
@@ -404,9 +405,9 @@ function UsageAttemptFilterFields({
       </div>
       {timeRange === "custom" && (
         <div className="usage-custom-range">
-          <label><span>{t("usage.start")}</span><input autoComplete="off" type="datetime-local" value={start} onChange={(event) => setStart(event.target.value)} /></label>
+          <DateField label={t("usage.start")} time value={start} onChange={setStart} />
           <span aria-hidden="true">–</span>
-          <label><span>{t("usage.end")}</span><input autoComplete="off" type="datetime-local" value={end} onChange={(event) => setEnd(event.target.value)} /></label>
+          <DateField label={t("usage.end")} time value={end} onChange={setEnd} />
         </div>
       )}
       {showAdvanced && (

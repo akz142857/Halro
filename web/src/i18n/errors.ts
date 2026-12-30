@@ -76,10 +76,25 @@ function capabilityRefusal(t: TFunction, error: ApiError) {
   return t(message, { capabilities: listed });
 }
 
+const summaryErrors: Record<string, string> = {
+  summary_invalid_order: "errors.summaryOrder",
+  summary_invalid_start: "errors.summaryStart",
+  summary_invalid_end: "errors.summaryEnd",
+  summary_invalid_granularity: "errors.summaryGranularity",
+};
+
 export function localizedError(t: TFunction, error: unknown) {
   if (!(error instanceof ApiError)) return t("errors.network");
   if (error.status === 401 && (error.message === "invalid credentials" || error.code === "invalid_credentials")) return t("errors.invalidCredentials");
   if (error.status === 401 && error.message === "invalid current password") return t("errors.invalidCurrentPassword");
+  if (Object.hasOwn(summaryErrors, error.code)) return t(summaryErrors[error.code]);
+  if (error.code === "summary_range_too_large") {
+    const { granularity, limit, buckets } = (error.payload ?? {}) as Record<string, unknown>;
+    if ((granularity === "day" || granularity === "month" || granularity === "year")
+      && Number.isSafeInteger(limit) && Number.isSafeInteger(buckets)) {
+      return t(`errors.summaryRange.${granularity}`, { limit, buckets });
+    }
+  }
   const mismatch = credentialMismatchValues(error);
   if (mismatch) {
     return t(mismatch.message, { credential: mismatch.credential, provider: mismatch.provider, name: mismatch.name });
@@ -295,6 +310,7 @@ export function errorDetail(error: unknown) {
     "provider_test_deployment_invalid",
     "provider_test_requires_all_bindings",
   ];
+  if (Object.hasOwn(summaryErrors, error.code) || error.code === "summary_range_too_large") return "";
   if (localizedWorkflowCodes.includes(error.code)) return "";
   // The translated sentence already names both values the server compared, so
   // the English original underneath it says the same thing twice — and says it

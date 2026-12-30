@@ -339,3 +339,24 @@ func TestUsageSummaryCeilingCountsBucketsNotMonths(t *testing.T) {
 		t.Fatal("the same span at day resolution is 731 points and must be refused")
 	}
 }
+
+func TestUsageSummaryRangeErrorContract(t *testing.T) {
+	runtime, cookie := summaryRuntime(t, 0)
+	for _, tc := range []struct {
+		query, code, granularity string
+		limit, count             int
+	}{
+		{"start=2025-01-01&end=2026-02-05", "summary_range_too_large", "day", 400, 401},
+		{"granularity=month&start=2023-01-01&end=2026-01-01", "summary_range_too_large", "month", 36, 37},
+		{"granularity=year&start=2016-01-01&end=2026-01-01", "summary_range_too_large", "year", 10, 11},
+		{"start=2026-01-02&end=2026-01-01", "summary_invalid_order", "", 0, 0},
+		{"start=invalid", "summary_invalid_start", "", 0, 0},
+		{"end=invalid", "summary_invalid_end", "", 0, 0},
+	} {
+		response := authenticatedAdminGet(t, runtime, cookie, "/admin/api/v1/usage/summary?"+tc.query)
+		var body summaryRangeError
+		if response.Code != http.StatusBadRequest || json.Unmarshal(response.Body.Bytes(), &body) != nil || body.Message == "" || body.Code != tc.code || body.Granularity != tc.granularity || body.Limit != tc.limit || body.Buckets != tc.count {
+			t.Errorf("%s: %d %s", tc.query, response.Code, response.Body.String())
+		}
+	}
+}
