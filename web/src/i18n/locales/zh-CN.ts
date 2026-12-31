@@ -464,6 +464,7 @@ export const zhCN = {
 		rotationIncomplete: "仍有生命周期工作：{{pending}} 个待验证，{{retiring}} 个退役中。", mode: "托管模式", modeFile: "本地文件", modeKeySlots: "KMS 密钥槽位", slots: "密钥槽位", slotCount: "{{count}} 个槽位",
 		redaction: "仅显示脱敏后的槽位元数据。", primary: "主槽位", recovery: "恢复槽位", state: "状态",
 		provider: "托管服务", lastVerified: "最后验证",  lastUpdated: "状态更新于 {{value}}", refresh: "刷新状态", runbooks: "运维与恢复", offlineOnly: "变更与恢复需通过离线 CLI 执行。",
+		fileLocationTitle: "复制实例目录可能同时带走主密钥", fileLocationAdvice: "检查工作目录、配置目录和数据卷里的密钥副本。先单独备份并验证，再停服迁出密钥，更新 storage.master_key.file。使用 Docker 时也要检查宿主机挂载源。",
 		externalAdmission: "外部 KMS 生产准入仍需在与当前版本绑定的证据包中核验。", admissionNotApplicable: "本地文件模式不适用外部 KMS 生产准入。",
 		reviewRequired: "需要检查托管状态", lifecycle: "生命周期状态", operation: "未完成操作", recoveryExpiry: "恢复验证", recoveryVerifiedAt: "最近恢复验证",
 		fileSlotsEmpty: "本地文件模式不使用密钥槽位", fileSlotsEmptyDescription: "这是当前模式的正常状态；根密钥由本地文件密钥托管。", keySlotsMissing: "未读取到密钥槽位", keySlotsMissingDescription: "须有已验证的主槽位和恢复槽位；请停止变更并查阅运维手册。",

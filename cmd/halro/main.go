@@ -35,6 +35,7 @@ import (
 	"github.com/akz142857/Halro/internal/diagnostics"
 	"github.com/akz142857/Halro/internal/domain"
 	"github.com/akz142857/Halro/internal/hostsecurity"
+	"github.com/akz142857/Halro/internal/keypath"
 	"github.com/akz142857/Halro/internal/logging"
 	"github.com/akz142857/Halro/internal/masterkey"
 	"github.com/akz142857/Halro/internal/replication"
@@ -186,7 +187,7 @@ func printMasterKeyCustodyNotice(out io.Writer, cfg config.Config) {
 
   Every provider credential is encrypted with it. Encrypted backups do NOT
   contain it, by design, so a backup alone cannot restore this instance.
-  Copy it somewhere durable and separate from the data directory now; if it
+  Keep a durable copy outside the work, configuration and data directories. If it
   is lost, the credentials it protects cannot be recovered by any means.
 
   See docs/guides/backup-restore.md.
@@ -875,29 +876,35 @@ func run(arguments []string, logger *slog.Logger) error {
 		if err := flags.Parse(arguments[1:]); err != nil {
 			return err
 		}
-		if _, err := os.Stat(*configPath); errors.Is(err, os.ErrNotExist) {
-			if err := config.WriteDefault(*configPath); err != nil && !errors.Is(err, os.ErrExist) {
-				return err
+		var cfg config.Config
+		var err error
+		initialized := false
+		if _, statErr := os.Lstat(*configPath); errors.Is(statErr, os.ErrNotExist) {
+			cfg, err = app.InstallDefault(*configPath)
+			if err == nil {
+				initialized = true
+				fmt.Fprintf(os.Stdout, "Created safe local configuration at %s\n", *configPath)
 			}
-			fmt.Fprintf(os.Stdout, "Created safe local configuration at %s\n", *configPath)
-		} else if err != nil {
-			return fmt.Errorf("inspect config: %w", err)
+		} else if statErr != nil {
+			return fmt.Errorf("inspect config: %w", statErr)
+		} else {
+			cfg, err = config.Load(*configPath, config.LoadOptions{AllowInsecurePublicGateway: *allowInsecure})
 		}
-		cfg, err := config.Load(*configPath, config.LoadOptions{AllowInsecurePublicGateway: *allowInsecure})
 		if err != nil {
 			return err
 		}
 		if *allowInsecure {
 			logger.Warn("insecure public Gateway override enabled")
 		}
-		initialized := false
-		if cfg.Replication == nil {
+		if cfg.Replication != nil {
+			if err := replication.RequireMemberRuntime(cfg.Storage.DataDir, true, "start"); err != nil {
+				return err
+			}
+		} else if !initialized {
 			initialized, err = app.InitializeIfNeeded(cfg)
 			if err != nil {
 				return err
 			}
-		} else if err := replication.RequireMemberRuntime(cfg.Storage.DataDir, true, "start"); err != nil {
-			return err
 		}
 		if initialized {
 			fmt.Fprintln(os.Stdout, "Initialized Halro system storage")
@@ -968,6 +975,11 @@ func run(arguments []string, logger *slog.Logger) error {
 		if err := hardenSecretHandlingCommand(); err != nil {
 			return err
 		}
+		if keypath.Managed(cfg.Storage.MasterKey.File) {
+			if err := keypath.Outside(cfg.Storage.MasterKey.File, filepath.Dir(*configPath)); err != nil {
+				return err
+			}
+		}
 		if *ifNeeded {
 			initialized, err := app.InitializeExplicitIfNeeded(cfg)
 			if err != nil {
@@ -979,6 +991,9 @@ func run(arguments []string, logger *slog.Logger) error {
 			}
 		} else if err := initializeCommand(cfg); err != nil {
 			return err
+		}
+		if app.FileKeyRisk(cfg, *configPath) {
+			logger.Warn(app.FileKeyWarning)
 		}
 		fmt.Fprintln(os.Stdout, "Halro initialized")
 		return nil
@@ -1278,6 +1293,11 @@ func run(arguments []string, logger *slog.Logger) error {
 			if err := rejectReplicationMutation(cfg, "key rotate"); err != nil {
 				return err
 			}
+			if keypath.Managed(cfg.Storage.MasterKey.File) && *newKeyFile != "" {
+				if err := keypath.Outside(*newKeyFile, ".", filepath.Dir(*configPath), cfg.Storage.DataDir); err != nil {
+					return fmt.Errorf("replacement master key: %w", err)
+				}
+			}
 			keySlots := cfg.Storage.MasterKey.Mode == config.MasterKeyModeKeySlots
 			if keySlots {
 				if *newKeyFile != "" || *operationID == "" {
@@ -1384,6 +1404,7 @@ func run(arguments []string, logger *slog.Logger) error {
 			configPath := flags.String("config", "config.yaml", "configuration file")
 			outputPath := flags.String("output", "", "encrypted backup output file")
 			keyPath := flags.String("key-file", "", "32-byte backup key file with mode 0600")
+			createKey := flags.Bool("create-key", false, "create a fresh backup key at a new, private external --key-file path")
 			replicaBackup := flags.Bool("replica", false, "create a read-only backup from a stopped Replica")
 			if err := flags.Parse(arguments[2:]); err != nil {
 				return err
@@ -1400,20 +1421,35 @@ func run(arguments []string, logger *slog.Logger) error {
 					return err
 				}
 			}
-			key, err := backuppkg.LoadKeyFile(*keyPath)
-			if err != nil {
-				return err
+			options := app.CreateBackupOptions{Replica: *replicaBackup}
+			var key []byte
+			if *createKey {
+				options.NewKeyFile = *keyPath
+			} else {
+				if err := keypath.Outside(*keyPath, ".", filepath.Dir(*configPath), cfg.Storage.DataDir, filepath.Dir(*outputPath)); err != nil {
+					fmt.Fprintln(os.Stderr, "Warning: keep the backup key outside the instance and archive directories; retain the matching key for each historical backup.")
+				}
+				key, err = backuppkg.LoadKeyFile(*keyPath)
+				if err != nil {
+					return err
+				}
+				defer clear(key)
 			}
-			defer clear(key)
 			absoluteOutput, err := filepath.Abs(*outputPath)
 			if err != nil {
 				return err
 			}
 			manifest, err := app.CreateBackupWithOptions(
-				context.Background(), cfg, *configPath, absoluteOutput, key, app.CreateBackupOptions{Replica: *replicaBackup},
+				context.Background(), cfg, *configPath, absoluteOutput, key, options,
 			)
 			if err != nil {
+				if *createKey {
+					return fmt.Errorf("backup failed; preserve any key already created and verify its location before retrying without --create-key: %w", err)
+				}
 				return err
+			}
+			if *createKey {
+				fmt.Fprintln(os.Stderr, "Created an independent backup key. Preserve it separately and omit --create-key on future runs.")
 			}
 			return json.NewEncoder(os.Stdout).Encode(manifest)
 		case "verify":
@@ -1698,7 +1734,7 @@ func run(arguments []string, logger *slog.Logger) error {
 		if err := hardenSecretHandlingCommand(); err != nil {
 			return err
 		}
-		report, doctorErr := doctorCommand(context.Background(), cfg, app.DoctorOptions{NoKMS: *noKMS})
+		report, doctorErr := doctorCommand(context.Background(), cfg, app.DoctorOptions{NoKMS: *noKMS, ConfigPath: *configPath})
 		encodeErr := json.NewEncoder(os.Stdout).Encode(report)
 		return errors.Join(doctorErr, encodeErr)
 	case "metrics", "ha-status":
@@ -1832,6 +1868,18 @@ func writeRestoreStatus(output io.Writer, result app.RestoreResult) {
 // one that has to answer questions hours later, and it is the only one whose
 // configuration was read before it started writing.
 func runRuntime(cfg config.Config, configPath string, logger *slog.Logger, printGuide bool) error {
+	if cfg.Replication == nil && cfg.Storage.MasterKey.Mode == config.MasterKeyModeFile {
+		state, err := app.InspectInitialization(cfg)
+		if err != nil {
+			return err
+		}
+		if state != app.InitializationSystemReady {
+			return errors.New("incomplete file storage; check working directory, data volume and master key mount before serving")
+		}
+	}
+	if app.FileKeyRisk(cfg, configPath) {
+		logger.Warn(app.FileKeyWarning)
+	}
 	configured, logControls, err := logging.Open(cfg)
 	if err != nil {
 		return fmt.Errorf("open log destination: %w", err)

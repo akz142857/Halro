@@ -1707,6 +1707,12 @@ func OpenReadOnly(path string) (*Store, error) {
 	return openReadOnly(path, schemaVersion)
 }
 
+// OpenVaultCheck opens existing metadata without running migrations. Only read
+// the stable Vault key check here, including during a File installation upgrade.
+func OpenVaultCheck(path string) (*Store, error) {
+	return openReadOnly(path, 1)
+}
+
 // OpenKeySlotMetadata reads the Master Key descriptor and Vault Key Check
 // before a Standalone upgrade changes the metadata projection.
 func OpenKeySlotMetadata(path string) (*Store, error) {

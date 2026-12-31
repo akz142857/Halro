@@ -8,6 +8,7 @@ import (
 
 	"github.com/akz142857/Halro/internal/audit"
 	"github.com/akz142857/Halro/internal/config"
+	"github.com/akz142857/Halro/internal/keypath"
 	"github.com/akz142857/Halro/internal/ledger"
 	boltstore "github.com/akz142857/Halro/internal/store/bolt"
 	"github.com/akz142857/Halro/internal/store/lock"
@@ -102,6 +103,9 @@ func InitializeIfNeeded(cfg config.Config) (bool, error) {
 	case InitializationInconsistent:
 		return false, errors.New("Halro initialization is incomplete; restore the matching master key and data directory or move the partial state aside")
 	case InitializationEmpty:
+		if keypath.Managed(cfg.Storage.MasterKey.File) {
+			return false, missingManagedState
+		}
 		if cfg.Storage.MasterKey.Mode == config.MasterKeyModeKeySlots {
 			return false, errors.New("empty key_slots instance requires explicit offline `halro init`; automatic Runtime initialization is disabled")
 		}
@@ -125,10 +129,21 @@ func InitializeExplicitIfNeeded(cfg config.Config) (bool, error) {
 	}
 	switch state {
 	case InitializationSystemReady:
+		if cfg.Storage.MasterKey.Mode == config.MasterKeyModeFile {
+			guard, err := lock.AcquireExistingReadOnly(cfg.Storage.DataDir)
+			if err != nil {
+				return false, fmt.Errorf("verify existing instance offline: %w", err)
+			}
+			defer guard.Close()
+			return false, verifyFileBinding(context.Background(), cfg)
+		}
 		return false, nil
 	case InitializationInconsistent:
 		return false, errors.New("Halro initialization is incomplete; restore the matching master key and data directory or move the partial state aside")
 	case InitializationEmpty:
+		if keypath.Managed(cfg.Storage.MasterKey.File) {
+			return false, missingManagedState
+		}
 		if err := Initialize(cfg); err != nil {
 			return false, err
 		}
@@ -136,6 +151,52 @@ func InitializeExplicitIfNeeded(cfg config.Config) (bool, error) {
 	default:
 		return false, fmt.Errorf("unknown initialization state %q", state)
 	}
+}
+
+var missingManagedState = errors.New("managed instance has neither key nor data; check mounts and restore the original files, or use halro init without --if-needed only for a verified empty installation")
+
+// The caller holds the data lock or exclusively owns a staged installation.
+func verifyFileBinding(ctx context.Context, cfg config.Config) error {
+	metadata, err := boltstore.OpenVaultCheck(cfg.MetadataPath())
+	if err != nil {
+		return err
+	}
+	key, err := unlockMasterKey(ctx, cfg)
+	if err == nil {
+		err = (vaultCandidateVerifier{store: metadata}).VerifyCandidate(ctx, key)
+		clear(key)
+	}
+	return errors.Join(err, metadata.Close())
+}
+
+// Maintenance must never manufacture a missing volume. Recheck under the
+// writer lock before opening any store capable of creating missing files.
+func acquireMaintenanceLock(cfg config.Config) (*lock.Lock, error) {
+	if cfg.Storage.MasterKey.Mode != config.MasterKeyModeFile {
+		return lock.Acquire(cfg.Storage.DataDir)
+	}
+	check := func() error {
+		state, err := InspectInitialization(cfg)
+		if err != nil {
+			return err
+		}
+		if state != InitializationSystemReady {
+			return errors.New("incomplete file storage; check working directory, data volume and master key mount")
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return nil, err
+	}
+	guard, err := lock.Acquire(cfg.Storage.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := check(); err != nil {
+		guard.Close()
+		return nil, err
+	}
+	return guard, nil
 }
 
 func pathExists(path string) (bool, error) {
@@ -159,6 +220,24 @@ const (
 func Initialize(cfg config.Config) error {
 	switch cfg.Storage.MasterKey.Mode {
 	case config.MasterKeyModeFile:
+		if keypath.Managed(cfg.Storage.MasterKey.File) {
+			guard, err := lock.AcquireInitialization(cfg.Storage.DataDir)
+			if err != nil {
+				return err
+			}
+			defer guard.Close()
+			state, err := InspectInitialization(cfg)
+			if err != nil {
+				return err
+			}
+			if state != InitializationEmpty {
+				return errors.New("managed initialization requires empty storage and a missing key")
+			}
+			if err := keypath.Outside(cfg.Storage.MasterKey.File, ".", cfg.Storage.DataDir); err != nil {
+				return err
+			}
+			return publishManaged(cfg)
+		}
 		return initializeFile(cfg)
 	case config.MasterKeyModeKeySlots:
 		return initializeKMS(context.Background(), cfg, kmsInitializationOptions{})
@@ -174,6 +253,15 @@ func initializeFile(cfg config.Config) error {
 	}
 	defer dataLock.Close()
 
+	// Explicit init must not write a replacement key against an existing
+	// volume when its original secret mount has disappeared.
+	state, err := InspectInitialization(cfg)
+	if err != nil {
+		return err
+	}
+	if state != InitializationEmpty {
+		return errors.New("refusing file initialization: existing or incomplete instance; check data and key mounts, use serve for an initialized instance")
+	}
 	keyStore, err := fileMasterKeyStore(cfg)
 	if err != nil {
 		return err

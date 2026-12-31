@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,6 +22,7 @@ import (
 	"github.com/akz142857/Halro/internal/durable"
 	"github.com/akz142857/Halro/internal/governance"
 	"github.com/akz142857/Halro/internal/id"
+	"github.com/akz142857/Halro/internal/keypath"
 	"github.com/akz142857/Halro/internal/ledger"
 	"github.com/akz142857/Halro/internal/masterkey"
 	"github.com/akz142857/Halro/internal/replication"
@@ -41,6 +44,8 @@ func CreateBackup(
 
 type CreateBackupOptions struct {
 	Replica bool
+	// NewKeyFile is explicit enrollment. Never generate a scheduled backup key.
+	NewKeyFile string
 }
 
 func CreateBackupWithOptions(
@@ -72,14 +77,22 @@ func CreateBackupWithOptions(
 	if err != nil {
 		return backup.Manifest{}, err
 	}
-	if pathWithin(absoluteOutput, cfg.Storage.DataDir) {
+	if options.NewKeyFile != "" && len(backupKey) != 0 {
+		return backup.Manifest{}, errors.New("choose an existing backup key or create a new one, not both")
+	}
+	if keypath.Outside(absoluteOutput, cfg.Storage.DataDir) != nil {
 		return backup.Manifest{}, errors.New("backup output must be outside the live data directory")
 	}
-	dataLock, err := lock.Acquire(cfg.Storage.DataDir)
+	dataLock, err := acquireMaintenanceLock(cfg)
 	if err != nil {
 		return backup.Manifest{}, fmt.Errorf("acquire offline backup lock: %w", err)
 	}
 	defer dataLock.Close()
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeFile {
+		if err := verifyFileBinding(ctx, cfg); err != nil {
+			return backup.Manifest{}, fmt.Errorf("verify backup source: %w", err)
+		}
+	}
 	var metadata *boltstore.Store
 	if options.Replica {
 		metadata, err = boltstore.OpenReplica(cfg.MetadataPath())
@@ -98,6 +111,10 @@ func CreateBackupWithOptions(
 	}
 	if err != nil {
 		return backup.Manifest{}, err
+	}
+	if subtle.ConstantTimeCompare(masterKey, backupKey) == 1 {
+		clear(masterKey)
+		return backup.Manifest{}, errors.New("backup key must be independent of the master key")
 	}
 	fingerprint := sha256.Sum256(masterKey)
 	fingerprintText := "sha256:" + hex.EncodeToString(fingerprint[:])
@@ -186,6 +203,18 @@ func CreateBackupWithOptions(
 	if err := verifyBackupAuditCheckpoint(metadata, auditLog.Summary(), options.Replica); err != nil {
 		clear(ledgerKey)
 		return backup.Manifest{}, err
+	}
+	if options.NewKeyFile != "" {
+		if err := createBackupKey(cfg, absoluteConfig, absoluteOutput, options.NewKeyFile); err != nil {
+			clear(ledgerKey)
+			return backup.Manifest{}, err
+		}
+		backupKey, err = backup.LoadKeyFile(options.NewKeyFile)
+		if err != nil {
+			clear(ledgerKey)
+			return backup.Manifest{}, err
+		}
+		defer clear(backupKey)
 	}
 	if !options.Replica {
 		if err := appendBackupAudit(ctx, metadata, auditLog, "requested", ""); err != nil {
@@ -404,7 +433,7 @@ func restoreBackupWithFactory(
 	} else if options.NewIncarnation != "" {
 		return RestoreResult{}, errors.New("--incarnation is valid only for an HA backup restore")
 	}
-	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeFile && pathWithin(cfg.Storage.MasterKey.File, cfg.Storage.DataDir) {
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeFile && keypath.Outside(cfg.Storage.MasterKey.File, cfg.Storage.DataDir) != nil {
 		return RestoreResult{}, errors.New("restore requires storage.master_key.file outside storage.data_dir")
 	}
 	purpose := masterkey.KeySlotPrimary
@@ -430,8 +459,12 @@ func restoreBackupWithFactory(
 		return RestoreResult{}, err
 	}
 	extractRoot := filepath.Join(stagingRoot, "extract")
-	if _, err := backup.Extract(archivePath, backupKey, extractRoot); err != nil {
+	extracted, err := backup.Extract(archivePath, backupKey, extractRoot)
+	if err != nil {
 		return RestoreResult{}, err
+	}
+	if extracted.BackupID != confirmBackupID {
+		return RestoreResult{}, errors.New("archive changed during restore; verify and confirm the backup again")
 	}
 	stageData := filepath.Join(extractRoot, "data")
 	if isHABackup {
@@ -495,6 +528,11 @@ func restoreBackupWithFactory(
 		return RestoreResult{}, fmt.Errorf("acquire offline restore lock: %w", err)
 	}
 	defer liveLock.Close()
+	publication, err := lockRestorePublication(ctx, cfg, manifest.MasterKeyFingerprint)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	defer publication.Close()
 	stageLock, err := lock.Acquire(stageData)
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("lock staged restore: %w", err)
@@ -1234,4 +1272,52 @@ func attachStagedMetadataJournal(store *boltstore.Store, secretVault *vault.Vaul
 		return fmt.Errorf("publish the restored metadata journal epoch: %w", err)
 	}
 	return nil
+}
+
+// A missing scheduled backup mount must never silently start a new key generation.
+func createBackupKey(cfg config.Config, configPath, output, path string) error {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return errors.New("--create-key requires an absolute --key-file outside the instance and backup directories")
+	}
+	if err := keypath.Outside(path, ".", filepath.Dir(configPath), cfg.Storage.DataDir, filepath.Dir(output)); err != nil {
+		return err
+	}
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeFile {
+		if err := keypath.Outside(path, filepath.Dir(cfg.Storage.MasterKey.File)); err != nil {
+			return errors.New("choose a separate directory for the backup key and master key")
+		}
+	}
+	if _, err := os.Lstat(output); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("choose an unused backup output path")
+	}
+	var key [32]byte
+	defer clear(key[:])
+	if _, err := rand.Read(key[:]); err != nil {
+		return err
+	}
+	return keypath.Create(path, key[:])
+}
+
+// The live data lock is held. Normal writers briefly take this sibling guard
+// before creating data. Keep it across both renames, rollback and parent sync.
+func lockRestorePublication(ctx context.Context, cfg config.Config, fingerprint string) (*lock.Lock, error) {
+	publication, err := lock.AcquireInitialization(cfg.Storage.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("lock restore publication: %w", err)
+	}
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeFile {
+		// An offline rotation can complete while the archive is being staged.
+		key, err := unlockMasterKey(ctx, cfg)
+		if err != nil {
+			publication.Close()
+			return nil, err
+		}
+		current := keyFingerprint(key)
+		clear(key)
+		if current != fingerprint {
+			publication.Close()
+			return nil, errors.New("master key changed during restore; check the active key generation and retry")
+		}
+	}
+	return publication, nil
 }

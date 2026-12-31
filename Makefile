@@ -1,6 +1,6 @@
 CONFIG ?= config.yaml
 BACKUP_DIR ?= backups
-BACKUP_KEY_FILE ?= backup.key
+CREATE_BACKUP_KEY ?= 0
 BACKUP_NAME ?=
 RESET_DATA_DIR ?= ./data
 RESET_MASTER_KEY_FILE ?= ./master.key
@@ -115,12 +115,7 @@ reset:
 		echo "For non-interactive use: make reset CONFIRM=RESET"; \
 		exit 2; \
 	fi
-	@test "$(abspath $(RESET_DATA_DIR))" != "/" && test "$(abspath $(RESET_MASTER_KEY_FILE))" != "/"
-	@test "$(abspath $(RESET_DATA_DIR))" != "$(abspath .)"
-	@test ! -e "$(RESET_DATA_DIR)/.halro.lock" || ! command -v lsof >/dev/null || ! lsof "$(RESET_DATA_DIR)/.halro.lock" >/dev/null 2>&1 || \
-		(echo "Refusing reset: Halro data directory is locked by a running process."; exit 1)
-	rm -rf -- "$(RESET_DATA_DIR)"
-	rm -f -- "$(RESET_MASTER_KEY_FILE)"
+	go run ./tools/local-reset "$(CONFIG)" "$(RESET_DATA_DIR)" "$(RESET_MASTER_KEY_FILE)" RESET
 	$(MAKE) init CONFIG="$(CONFIG)"
 
 start: build
@@ -137,10 +132,10 @@ ha-health: bin/halro-ha-health
 
 backup: bin/halro
 	./scripts/backup.sh \
-		--binary "$(abspath bin/halro)" \
-		--config "$(abspath $(CONFIG))" \
-		--output-dir "$(abspath $(BACKUP_DIR))" \
-		--key-file "$(abspath $(BACKUP_KEY_FILE))" $(if $(BACKUP_NAME),--name "$(BACKUP_NAME)")
+		--binary "$(CURDIR)/bin/halro" \
+		--config "$(CONFIG)" \
+		--output-dir "$(BACKUP_DIR)" \
+		$(if $(filter undefined,$(origin BACKUP_KEY_FILE)),,--key-file "$(BACKUP_KEY_FILE)") $(if $(filter 1,$(CREATE_BACKUP_KEY)),--create-key) $(if $(BACKUP_NAME),--name "$(BACKUP_NAME)")
 
 # Reads a *running* instance over loopback, so unlike the offline targets this
 # one needs Halro up and `metrics.enabled` true. It answers what bounds this

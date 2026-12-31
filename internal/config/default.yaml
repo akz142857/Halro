@@ -12,7 +12,8 @@ server:
   admin_listen: 127.0.0.1:8081
   metrics_listen: 127.0.0.1:9090
 
-# Give every member its own data directory. Protect the key separately.
+# Keep the master key outside the working directory and backup archive.
+# New local installs render absolute paths here. Preserve them across upgrades.
 storage:
   data_dir: ./data
   metadata_file: halro.db

@@ -6,6 +6,20 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- Fresh local `halro start` installations keep their File master key outside
+  the project. Existing paths stay in effect. Check startup, Doctor or the
+  custody page for a location warning before copying a project.
+- Before upgrading unattended backups, verify the existing Backup Key mount.
+  The helper no longer creates a missing key by default. For the first backup
+  only, specify an external `BACKUP_KEY_FILE` and `CREATE_BACKUP_KEY=1`.
+  An empty or missing explicit path stops the job even if a legacy key exists.
+  File `init --if-needed` now checks the mounted key offline and refuses to
+  recreate an empty managed installation. Stop the service before running it.
+  [Migration and recovery](docs/guides/backup-restore.md#moving-an-existing-file-key)
+  also covers legacy reset restrictions and container recreation.
+
 ## [0.22.1] - 2026-12-31
 
 ### Fixed

@@ -46,6 +46,10 @@ type masterKeyCustodyView struct {
 
 func (r *Runtime) adminMasterKeyCustody(writer http.ResponseWriter, request *http.Request) {
 	view := buildFileMasterKeyCustodyView()
+	if FileKeyRisk(r.config, r.reload.configPath) {
+		view.CustodyState = "degraded"
+		view.DegradedReasons = []string{"file_key_location"}
+	}
 	if view.Mode != r.config.Storage.MasterKey.Mode {
 		view.Mode = r.config.Storage.MasterKey.Mode
 	}

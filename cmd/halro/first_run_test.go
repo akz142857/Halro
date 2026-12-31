@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"errors"
+	"log/slog"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -92,5 +95,46 @@ func TestNoCustodyNoticeWhenTheKeyLivesInKMS(t *testing.T) {
 	printMasterKeyCustodyNotice(&out, cfg)
 	if out.Len() != 0 {
 		t.Fatalf("printed a local-file warning under KMS custody: %s", out.String())
+	}
+}
+
+func TestBackupCreateKeyDoesNotRunAgainstMissingVolume(t *testing.T) {
+	base := t.TempDir()
+	work := filepath.Join(base, "instance")
+	if err := os.Mkdir(work, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(work)
+	if err := os.WriteFile("config.yaml", config.FirstRunTemplate(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(base, "independent", "backup.key")
+	if err := run([]string{"backup", "create", "--output", "backup.hmbk", "--create-key", "--key-file", key}, slog.Default()); err == nil {
+		t.Fatal("missing instance accepted")
+	}
+	if _, err := os.Lstat(key); !os.IsNotExist(err) {
+		t.Fatal("backup key written before checking instance")
+	}
+}
+
+func TestBackupScriptNeverSubstitutesLegacyKeyForExplicitMount(t *testing.T) {
+	script, err := filepath.Abs("../../scripts/backup.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	for _, name := range []string{"backup.key", "config.yaml"} {
+		if err := os.WriteFile(filepath.Join(work, name), make([]byte, 32), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, value := range []string{"", filepath.Join(work, "missing.key")} {
+		cmd := exec.Command("bash", script, "--binary", "/usr/bin/true")
+		cmd.Dir = work
+		cmd.Env = append(os.Environ(), "BACKUP_KEY_FILE="+value)
+		out, err := cmd.CombinedOutput()
+		if err == nil || bytes.Contains(out, []byte("Running offline diagnostics")) {
+			t.Fatalf("scheduled backup fell back to a different key: %s", out)
+		}
 	}
 }

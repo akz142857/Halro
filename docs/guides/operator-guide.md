@@ -18,6 +18,14 @@ the command never replaces existing configuration, the Master Key, or data.
 If initialization is partial, startup fails closed and requires restoration of
 the matching files.
 
+New local installs pin absolute paths in the generated configuration.
+The key lives under `halro-keys/managed-v1-<random>/master.key` in
+`~/Library/Application Support` on macOS or `$XDG_DATA_HOME` (default
+`~/.local/share`) on Linux. Use a dedicated project directory. If the
+user data directory overlaps the project, configure an explicit external
+File path. Upgrades retain the original working-directory semantics.
+See [moving a File key](backup-restore.md#moving-an-existing-file-key).
+
 When Admin is configured on a non-loopback TLS listener, interactive `start`
 prints a one-time setup token unless `admin.setup_token_file` is configured.
 The generated token exists only in process memory, expires after
@@ -61,8 +69,14 @@ stop the running Halro process first, and do not use it to reset or overwrite
 an existing data directory.
 
 `halro init --if-needed` is the idempotent form for an explicit install Job. It
-initializes only an empty instance, returns unchanged for a complete instance,
-and refuses partial state. `admin bootstrap --if-needed` is a no-op only for the
+initializes an empty, explicitly configured instance and refuses partial state.
+For File storage it verifies that the mounted key opens the existing Vault
+under an offline lock. A generated configuration with both key and data
+missing stops even with `--if-needed`. Check the mounts and restore the
+original files. Only use plain `halro init` after confirming an interrupted
+first install has no existing data or key and the data directory is absent.
+
+`admin bootstrap --if-needed` is a no-op only for the
 same stable operation ID and username; a different operation or an existing
 administrator without a matching completion marker fails closed. Stdin remains
 supported for attended use, but automation should use an absolute
@@ -1148,13 +1162,13 @@ AWS IAM/Key Policy、Kubernetes/systemd 加固、KMS Audit/Metrics/告警和事�
 [M11 生产运行 Runbook](../runbooks/m11-production-operations.md)。AWS KMS 模式只有在
 M11 真实 AWS 矩阵、独立恢复演练和四方发布签署完成后才能标记为 production-ready。
 
-Rotation is an offline operation. First create and verify an encrypted backup,
-stop Halro, retain the old Master Key with backups created under it, and
-generate a separate replacement key with mode `0600`:
+Stop Halro and automatic restarts before creating and verifying the backup.
+Retain the old Master Key independently for all archives that need it.
+Generate a new replacement in a private directory outside the project,
+configuration, data and backup trees. Use mode `0600` and a fresh filename.
 
 ```bash
-umask 077
-openssl rand 32 > /secure/path/new-master.key
+(set -C; umask 077; openssl rand 32 > /secure/path/new-master.key) &&
 ./halro key rotate --config ./config.yaml \
   --new-key-file /secure/path/new-master.key
 ```
@@ -1630,23 +1644,20 @@ docker build -t halro:v1.0.0 .
 #   storage.data_dir:         /var/lib/halro/data     (a child of the mount)
 #   storage.master_key.file:  /run/secrets/halro-master.key
 #   server.gateway_listen:    0.0.0.0:8080            (see below)
-mkdir -p ./halro-secrets
-# The container runs as uid 65532 and a bind mount keeps the host's ownership,
-# so that uid must be able to write here for `init` to create the key.
-# Preferred (needs root on the host):   sudo chown 65532:65532 ./halro-secrets && chmod 700 ./halro-secrets
-# Otherwise, widen it only for init:    chmod 777 ./halro-secrets
-sudo chown 65532:65532 ./halro-secrets && chmod 700 ./halro-secrets
+# On Linux, adjust ownership for the effective UID mapping of your runtime.
+# The host source must also be outside the Compose project.
+sudo install -d -o 65532 -g 65532 -m 0700 /srv/private/halro-a
 docker volume create halro-data
 docker run --rm --user 65532:65532 \
   -v "$PWD/config.yaml:/etc/halro/config.yaml:ro" \
-  -v "$PWD/halro-secrets:/run/secrets" \
+  --mount type=bind,src=/srv/private/halro-a,dst=/run/secrets \
   -v halro-data:/var/lib/halro \
   halro:v1.0.0 init --config /etc/halro/config.yaml
 # init creates the key 0600 and owned by 65532; nothing further is needed.
 
 docker run --rm --user 65532:65532 \
   -v "$PWD/config.yaml:/etc/halro/config.yaml:ro" \
-  -v "$PWD/halro-secrets:/run/secrets:ro" \
+  --mount type=bind,src=/srv/private/halro-a,dst=/run/secrets,readonly \
   -v halro-data:/var/lib/halro \
   -p 127.0.0.1:8080:8080 \
   halro:v1.0.0 serve --config /etc/halro/config.yaml \

@@ -12,19 +12,21 @@ Options:
   --binary PATH       Halro binary (default: ./bin/halro)
   --config PATH       Halro config (default: ./config.yaml)
   --output-dir PATH   Backup archive directory (default: ./backups)
-  --key-file PATH     Dedicated 32-byte Backup Key (default: ./backup.key)
+  --key-file PATH     Dedicated 32-byte Backup Key (default: BACKUP_KEY_FILE, then existing ./backup.key)
+  --create-key        Create a new key at an explicit external path, once
   --name NAME         Archive filename without .hmbk (default: UTC timestamp)
   -h, --help          Show this help
 
-The server must be stopped. If --key-file does not exist, this script creates
-it with mode 0600. Store that key independently from the archive and Master Key.
+Stop Halro first. Scheduled runs must use an existing key. Keep each key
+separately from the archive, instance and Master Key.
 EOF
 }
 
 binary=./bin/halro
 config=./config.yaml
 output_dir=./backups
-key_file=./backup.key
+key_file=${BACKUP_KEY_FILE-}
+create_key=false
 backup_name=
 
 while (($# > 0)); do
@@ -44,6 +46,7 @@ while (($# > 0)); do
       esac
       shift 2
       ;;
+    --create-key) create_key=true; shift ;;
     -h|--help)
       usage
       exit 0
@@ -64,26 +67,21 @@ if [[ ! -f "$config" ]]; then
   echo "Halro config does not exist: $config" >&2
   exit 1
 fi
-if [[ -d "$key_file" ]]; then
-  echo "Backup Key path is a directory: $key_file" >&2
-  exit 1
+if [[ -z "$key_file" ]]; then
+  if [[ -n "${BACKUP_KEY_FILE+x}" || "$create_key" == true || ! -f ./backup.key ]]; then
+    echo "Set --key-file or BACKUP_KEY_FILE to an independent backup key. For initial creation only, also pass --create-key or CREATE_BACKUP_KEY=1." >&2
+    exit 2
+  fi
+  key_file=./backup.key
 fi
-
-mkdir -p "$output_dir"
-if [[ ! -e "$key_file" ]]; then
-  if ! command -v openssl >/dev/null 2>&1; then
-    echo "openssl is required to generate a Backup Key" >&2
+if [[ "$create_key" == true ]]; then
+  if [[ -e "$key_file" || -L "$key_file" ]]; then
+    echo "Refusing to overwrite an existing backup key. Retry without --create-key." >&2
     exit 1
   fi
-  key_parent=$(dirname "$key_file")
-  mkdir -p "$key_parent"
-  old_umask=$(umask)
-  umask 077
-  openssl rand 32 >"$key_file"
-  umask "$old_umask"
-  chmod 600 "$key_file"
-  echo "Generated Backup Key: $key_file" >&2
-  echo "Move or copy it to an independent Secret Manager or encrypted offline store." >&2
+elif [[ ! -f "$key_file" ]]; then
+  echo "Backup key missing. Restore the matching key or check its mount. No key was created." >&2
+  exit 1
 fi
 
 if [[ -z "$backup_name" ]]; then
@@ -108,8 +106,13 @@ fi
 echo "Running offline diagnostics..." >&2
 "$binary" doctor --config "$config" >/dev/null
 
+mkdir -p "$output_dir"
 echo "Creating encrypted backup: $archive" >&2
-"$binary" backup create \
+set -- backup create
+if [[ "$create_key" == true ]]; then
+  set -- "$@" --create-key
+fi
+"$binary" "$@" \
   --config "$config" \
   --output "$archive" \
   --key-file "$key_file"

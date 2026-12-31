@@ -95,6 +95,9 @@ storage:
     # @description.zh-CN 主密钥由本地文件或外部密钥槽提供。
     # @description.en-US Selects a local file or external key slots as the master-key source.
     mode: file
+    # This relative example preserves legacy layouts. On new installations,
+    # use halro start or set a private absolute path outside the project.
+    # 相对路径用于兼容旧布局。新安装使用 halro start 或指定项目外的绝对路径。
     # @title.zh-CN 主密钥文件
     # @title.en-US Master-key file
     # @description.zh-CN file 模式使用的主密钥文件路径。

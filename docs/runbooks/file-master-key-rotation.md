@@ -11,10 +11,14 @@ follow the [M11 KMS key lifecycle runbook](m11-kms-key-lifecycle.md) instead.
 ## Preconditions
 
 1. Confirm `storage.master_key.mode` is `file`, the configured key is outside
-   `storage.data_dir`, and the data directory parent is writable.
-2. Create and verify a fresh encrypted backup. Record its backup ID, schema
+   the working, configuration and data directories, and the data directory
+   parent is writable. Keep replacement keys, temporary copies and all previous
+   generations outside those trees and the archive directory as well.
+2. Stop Halro and automatic restarts. Confirm that the Gateway and Admin
+   listeners have closed. In Docker, give only the offline rotation job a
+   writable key directory. Recreate the service with a read-only mount.
+3. Create and verify a fresh encrypted backup. Record its backup ID, schema
    version, Master Key fingerprint, and the old key generation that it needs.
-3. Stop Halro and prove the Gateway and Admin listeners are no longer serving.
 4. Retain the old Master Key under the approved key-custody and backup-retention
    policy. A pre-rotation backup cannot be restored using only the new key.
 5. Confirm both `storage.data_dir/failures` and
@@ -27,6 +31,7 @@ follow the [M11 KMS key lifecycle runbook](m11-kms-key-lifecycle.md) instead.
    hand:
 
    ```bash
+   set -C
    umask 077
    openssl rand 32 > /secure/path/new-master.key
    test "$(wc -c < /secure/path/new-master.key | tr -d ' ')" = 32
@@ -62,7 +67,7 @@ key; preserve the live directory, temporary files, old key, new key, and logs.
    check, Audit chain, Ledger chain, schema, and data lock checks to pass.
 2. Start Halro. Require readiness, an Administrator login with fresh MFA, one
    authorized Gateway request, and a matching Ledger/Usage record.
-3. Create and verify a post-rotation backup. Record that it needs the new
+3. Stop the service for a verified post-rotation backup and restart it. Record that it needs the new
    fingerprint. Keep the old key for every retained pre-rotation backup.
 4. In an isolated restore drill, verify that a pre-rotation archive is rejected
    by the new key with both fingerprint prefixes, then configure its recorded

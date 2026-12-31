@@ -81,7 +81,8 @@ use a passphrase noticeably longer than the minimum.
 
 Automatic initialization creates:
 
-- `master.key`: the local Master Key, mode `0600`;
+- a `0600` Master Key in a private user data directory outside the project,
+  located by `storage.master_key.file` in the generated config,
 - `data/halro.db`: metadata;
 - `data/ledger/`: the authoritative usage ledger;
 - `data/audit/`: the audit chain;
@@ -628,23 +629,24 @@ have created something upstream is how you end up with two.
 
 ## 11. Backup and restore
 
-Create an encrypted backup offline:
+Stop the server. Choose separate writable directories outside the project.
+Use `--create-key` once for a new Backup Key. Omit it for subsequent backups,
+keep the key file and choose a fresh archive name each time.
 
 ```bash
-umask 077
-openssl rand 32 > backup.key
-./bin/halro backup create \
-  --config ./configs/config.example.yaml \
-  --output ./halro.hmbk \
-  --key-file ./backup.key
+mkdir -p /secure-backups
+./bin/halro backup create --create-key \
+  --config ./config.yaml \
+  --output /secure-backups/halro.hmbk \
+  --key-file /secure-backup-keys/backup.key
 ```
 
 Verify it:
 
 ```bash
 ./bin/halro backup verify \
-  --file ./halro.hmbk \
-  --key-file ./backup.key
+  --file /secure-backups/halro.hmbk \
+  --key-file /secure-backup-keys/backup.key
 ```
 
 A backup does not contain the Master Key. Three things must be kept separately:

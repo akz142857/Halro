@@ -1,15 +1,20 @@
 package config
 
 import (
+	"bytes"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/akz142857/Halro/internal/durable"
+	"github.com/akz142857/Halro/internal/keypath"
 )
 
-// defaultTemplate is what `halro start` writes when no config exists. It is
+// defaultTemplate is rendered with instance-specific paths at first start. It is
 // the annotated form of Default(): the first file an operator ever opens should
 // explain what it is offering to change, not hand them a marshalled struct.
 // TestDefaultTemplateMatchesDefault keeps the two from drifting.
@@ -163,41 +168,92 @@ func Default() Config {
 
 // WriteDefault publishes a default config without replacing an existing file.
 // A hard link gives us create-if-absent semantics while keeping the write atomic.
-func WriteDefault(path string) error {
+// Return the validated instance we published. Never grant automatic
+// initialization to a configuration read back from a replaceable path.
+func WriteDefault(path string) (Config, error) {
 	absolute, err := filepath.Abs(path)
 	if err != nil {
-		return fmt.Errorf("resolve config path: %w", err)
+		return Config{}, fmt.Errorf("resolve config path: %w", err)
+	}
+	if _, err := os.Lstat(absolute); err == nil {
+		return Config{}, os.ErrExist
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Config{}, err
 	}
 	directory := filepath.Dir(absolute)
+	data, err := filepath.Abs("./data")
+	if err != nil {
+		return Config{}, err
+	}
+	key, err := keypath.New()
+	if err != nil {
+		return Config{}, err
+	}
+	if err = keypath.Outside(key, ".", directory, data); err != nil {
+		return Config{}, fmt.Errorf("cannot separate the master key: %w; configure storage.master_key.file in an independent directory", err)
+	}
+	// JSON strings are valid YAML scalars, including paths with a colon or '#'.
+	body := defaultTemplate
+	for _, field := range []struct{ template, name, value string }{
+		{"data_dir: ./data", "data_dir", data},
+		{"file: ./master.key", "file", key},
+	} {
+		quoted, err := json.Marshal(field.value)
+		if err != nil {
+			return Config{}, err
+		}
+		body = bytes.Replace(body, []byte(field.template), []byte(field.name+": "+string(quoted)), 1)
+	}
+	cfg, err := Decode(bytes.NewReader(body))
+	if err != nil {
+		return Config{}, err
+	}
+	if cfg.Storage.MasterKey.File != key || cfg.Storage.DataDir != data {
+		return Config{}, errors.New("invalid first-run storage template")
+	}
+	if err = cfg.Normalize(); err != nil {
+		return Config{}, err
+	}
+	if err = cfg.Validate(LoadOptions{}); err != nil {
+		return Config{}, err
+	}
+	private, err := keypath.PrivateDir(key, true)
+	if err != nil {
+		return Config{}, fmt.Errorf("cannot prepare an external key directory; check HOME or configure storage.master_key.file explicitly: %w", err)
+	}
+	private.Close()
 	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return fmt.Errorf("create config directory: %w", err)
+		return Config{}, fmt.Errorf("create config directory: %w", err)
 	}
 	temporary, err := os.CreateTemp(directory, ".halro-config-*")
 	if err != nil {
-		return fmt.Errorf("create temporary config: %w", err)
+		return Config{}, fmt.Errorf("create temporary config: %w", err)
 	}
 	temporaryPath := temporary.Name()
 	defer os.Remove(temporaryPath)
 	if err := temporary.Chmod(0o600); err != nil {
 		temporary.Close()
-		return fmt.Errorf("protect temporary config: %w", err)
+		return Config{}, fmt.Errorf("protect temporary config: %w", err)
 	}
-	_, writeErr := temporary.Write(defaultTemplate)
+	_, writeErr := temporary.Write(body)
 	syncErr := temporary.Sync()
 	closeErr := temporary.Close()
 	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
-		return fmt.Errorf("write default config: %w", err)
+		return Config{}, fmt.Errorf("write default config: %w", err)
 	}
 	if err := os.Link(temporaryPath, absolute); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return os.ErrExist
+			return Config{}, os.ErrExist
 		}
-		return fmt.Errorf("publish default config: %w", err)
+		return Config{}, fmt.Errorf("publish default config: %w", err)
 	}
-	return nil
+	if err := durable.SyncDirectory(directory); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
 }
 
-// FirstRunTemplate is the compact configuration written by halro start.
+// FirstRunTemplate is the compact template before start fills storage paths.
 // configs/config.example.yaml documents advanced overrides.
 func FirstRunTemplate() []byte {
 	return defaultTemplate

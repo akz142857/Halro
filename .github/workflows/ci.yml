@@ -211,22 +211,23 @@ jobs:
           docker run --rm --entrypoint /usr/local/bin/halro halro:ci version
           test "$(docker image inspect halro:ci --format '{{.Config.User}}')" = "65532:65532"
           test "$(docker image inspect halro:ci --format '{{json .Config.Healthcheck.Test}}')" = '["CMD","/usr/local/bin/halro","healthcheck"]'
-      - name: Initialize a mounted volume and reach readiness
+      - name: Verify File custody, container recreation and offline restore
         shell: bash
         run: |
           set -euo pipefail
           fixture="${RUNNER_TEMP}/halro-container-runtime"
-          secrets="${fixture}/secrets"
+          secrets="${RUNNER_TEMP}/halro-private-keys"
           config_file="${fixture}/config.yaml"
           volume="halro-ci-data-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          recovered="${volume}-restore"
           container="halro-ci-runtime-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           cleanup() {
             docker rm -f "$container" >/dev/null 2>&1 || true
-            docker volume rm "$volume" >/dev/null 2>&1 || true
+            docker volume rm "$volume" "$recovered" >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
-          mkdir -p "$secrets"
-          chmod 0777 "$secrets"
+          mkdir -p "$fixture"
+          sudo install -d -m 0700 -o 65532 -g 65532 "$secrets"
           sed \
             -e 's|gateway_listen: 127.0.0.1:8080|gateway_listen: 0.0.0.0:8080|' \
             -e 's|data_dir: ./data|data_dir: /var/lib/halro/data|' \
@@ -238,36 +239,78 @@ jobs:
             --volume "$secrets:/run/secrets" \
             --volume "$volume:/var/lib/halro" \
             halro:ci init --config /etc/halro/config.yaml
-          test -s "$secrets/halro-master.key"
-          docker run --detach --name "$container" \
-            --publish 127.0.0.1:18080:8080 \
-            --volume "$config_file:/etc/halro/config.yaml:ro" \
-            --volume "$secrets:/run/secrets:ro" \
-            --volume "$volume:/var/lib/halro" \
-            halro:ci serve --config /etc/halro/config.yaml --allow-insecure-public-listen
-          for attempt in {1..60}; do
-            if curl --fail --silent http://127.0.0.1:18080/health/ready >/dev/null; then
-              break
-            fi
-            if ! docker inspect "$container" --format '{{.State.Running}}' | grep -qx true; then
-              docker logs "$container"
-              exit 1
-            fi
-            sleep 1
+          sudo test -s "$secrets/halro-master.key"
+          # Exercise a missing secret before reattaching the original mount.
+          sudo install -d -m 0700 -o 65532 -g 65532 "$fixture/empty"
+          if docker run --rm --volume "$config_file:/etc/halro/config.yaml:ro" \
+            --volume "$fixture/empty:/run/secrets" \
+            --volume "$volume:/var/lib/halro" halro:ci init --config /etc/halro/config.yaml; then
+            echo "init accepted an existing data volume without its original secret" >&2
+            exit 1
+          fi
+          sudo test ! -e "$fixture/empty/halro-master.key"
+          # Offline commands validate the listener policy too. Keep storage
+          # paths identical while giving maintenance an unpublished listener.
+          offline="$fixture/offline.yaml"
+          sed 's|gateway_listen: 0.0.0.0:8080|gateway_listen: 127.0.0.1:8080|' "$config_file" >"$offline"
+          sudo install -d -m 0700 -o 65532 -g 65532 "$fixture/exports" "$RUNNER_TEMP/halro-archive-keys"
+          sudo sh -c 'umask 077; head -c 32 /dev/urandom > "$1/replacement.key"' sh "$fixture/empty"
+          sudo chown 65532:65532 "$fixture/empty/replacement.key"
+          mounts=(--volume "$offline:/etc/halro/config.yaml:ro" --volume "$secrets:/run/secrets:ro")
+          if docker run --rm "${mounts[@]}" --volume "$volume:/var/lib/halro" \
+            --volume "$fixture/empty:/replacement:ro" halro:ci key rotate --config /etc/halro/config.yaml \
+            --new-key-file /replacement/replacement.key 2>"$fixture/rotation.log"; then
+            echo "unexpected rotation on a read-only key mount" >&2
+            exit 1
+          fi
+          grep -F "rotation requires a writable master key directory" "$fixture/rotation.log"
+          docker run --rm "${mounts[@]}" --volume "$volume:/var/lib/halro" halro:ci doctor --config /etc/halro/config.yaml
+          for phase in initial recreated; do
+            echo "Checking $phase container"
+            docker run --detach --name "$container" \
+              --publish 127.0.0.1:18080:8080 \
+              --volume "$config_file:/etc/halro/config.yaml:ro" \
+              --volume "$secrets:/run/secrets:ro" \
+              --volume "$volume:/var/lib/halro" \
+              halro:ci serve --config /etc/halro/config.yaml --allow-insecure-public-listen
+            for attempt in {1..60}; do
+              if curl --fail --silent http://127.0.0.1:18080/health/ready >/dev/null; then
+                break
+              fi
+              if ! docker inspect "$container" --format '{{.State.Running}}' | grep -qx true; then
+                docker logs "$container"
+                exit 1
+              fi
+              sleep 1
+            done
+            curl --fail --silent http://127.0.0.1:18080/health/ready >/dev/null
+            for attempt in {1..60}; do
+              health="$(docker inspect "$container" --format '{{.State.Health.Status}}')"
+              if [ "$health" = healthy ]; then
+                break
+              fi
+              if [ "$health" = unhealthy ]; then
+                docker inspect "$container" --format '{{json .State.Health}}'
+                exit 1
+              fi
+              sleep 1
+            done
+            test "$(docker inspect "$container" --format '{{.State.Health.Status}}')" = healthy
+            docker stop "$container"
+            docker rm "$container"
           done
-          curl --fail --silent http://127.0.0.1:18080/health/ready >/dev/null
-          for attempt in {1..60}; do
-            health="$(docker inspect "$container" --format '{{.State.Health.Status}}')"
-            if [ "$health" = healthy ]; then
-              break
-            fi
-            if [ "$health" = unhealthy ]; then
-              docker inspect "$container" --format '{{json .State.Health}}'
-              exit 1
-            fi
-            sleep 1
-          done
-          test "$(docker inspect "$container" --format '{{.State.Health.Status}}')" = healthy
+          docker volume create "$recovered" >/dev/null
+          archive=(--key-file /archive-keys/backup.key)
+          docker run --rm "${mounts[@]}" --volume "$volume:/var/lib/halro" \
+            --volume "$fixture/exports:/exports" --volume "$RUNNER_TEMP/halro-archive-keys:/archive-keys" \
+            halro:ci backup create --config /etc/halro/config.yaml --create-key "${archive[@]}" --output /exports/test.hmbk
+          archive+=(--file /exports/test.hmbk)
+          inputs=(--volume "$fixture/exports:/exports:ro" --volume "$RUNNER_TEMP/halro-archive-keys:/archive-keys:ro")
+          docker run --rm "${inputs[@]}" halro:ci backup verify "${archive[@]}" >"$fixture/manifest.json"
+          backup_id="$(jq -er '.backup_id' "$fixture/manifest.json")"
+          docker run --rm "${mounts[@]}" "${inputs[@]}" --volume "$recovered:/var/lib/halro" \
+            halro:ci backup restore --config /etc/halro/config.yaml "${archive[@]}" --confirm-backup-id "$backup_id"
+          docker run --rm "${mounts[@]}" --volume "$recovered:/var/lib/halro" halro:ci doctor --config /etc/halro/config.yaml
 
   observability:
     runs-on: ubuntu-latest
