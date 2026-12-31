@@ -1695,6 +1695,24 @@ the Gateway override to weaken Admin or Metrics validation.
 The built-in healthcheck runs inside the container and calls a loopback
 readiness URL. `healthy` therefore proves process readiness, not that a
 published host port, certificate name, firewall, or reverse proxy is reachable.
+
+The image defaults to `http://127.0.0.1:8080/health/ready`. If you change the
+Gateway listener **inside the container**, update `HALRO_HEALTH_URL` in the
+service environment and recreate the service. For example, for a loopback
+listener on port 28080, use this Compose fragment:
+
+```yaml
+services:
+  halro:
+    environment:
+      HALRO_HEALTH_URL: http://127.0.0.1:28080/health/ready
+```
+
+Changing only the published host port does not change the internal probe.
+Check it with `docker compose exec -T halro /usr/local/bin/halro healthcheck`.
+A failed probe after a move is a reason to check the listener and container
+logs before taking any recovery action. Do not rerun initialization.
+
 When TLS is enabled set `HALRO_HEALTH_URL` to an HTTPS name covered by the
 mounted certificate and resolvable inside the container, then separately probe
 the external address from the host/load balancer.
