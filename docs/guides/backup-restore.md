@@ -353,6 +353,37 @@ review its provenance and the Provider's current terms, then perform the
 recently re-authenticated restore confirmation or create a valid successor.
 The confirmation is appended to Audit.
 
+### Recovering a File installation on a different host
+
+1. Fence the original writer and disable automatic restarts before taking
+   production traffic on the target. For a drill, isolate traffic and upstream
+   access. Use a new empty target volume. A new Compose project name alone
+   can still select the original explicitly named external volume.
+2. Prepare a target configuration with the new absolute paths. Resolve old
+   relative paths from the original working directory. Bring the archive
+   and its Backup Key over separately. Compare the archive digest and the
+   verified Backup ID with the source record. Verification can succeed
+   before the Master Key arrives.
+3. Provision the **same Master Key bytes** from independent custody. Point
+   `storage.master_key.file` at its new location. Use the destination service
+   identity (UID/GID 65532 in the official image), a `0700` directory and a
+   `0600` file. Mount the key directory read-only. Skip `init`. Follow the
+   offline restore procedure above. If the key is missing or mismatched,
+   recover the matching generation before retrying.
+4. Confirm `vault_verified`, the restored Gateway Key inventory and the
+   reported Ledger sequence. For a populated Ledger, compare the sequence
+   and authenticated chain head with the verified manifest before sending
+   requests. Run `doctor`, `audit verify`, `ledger verify` and `usage verify`
+   offline. An empty Ledger gives no authenticated history to compare.
+   Investigate unexpected missing history before resuming service.
+5. Check the [Docker healthcheck](operator-guide.md#optional-container-image) against the target's
+   internal listener. Recreate only the service using the same mounts.
+   Verify login and MFA, an existing Gateway Key, normal and streaming calls
+   and settlement. Stop the service, then create and verify a new backup.
+
+The [v0.22.2 drill report (Chinese)](../verification/cross-host-dr-v0.22.2.zh-CN.md)
+records the checks and results for isolated hosts on one physical machine.
+
 ## Retention and restore drills
 
 - create and verify a backup before every upgrade, migration, Master Key
