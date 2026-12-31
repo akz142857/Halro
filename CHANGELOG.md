@@ -6,6 +6,8 @@ semantic versioning.
 
 ## [Unreleased]
 
+## [0.22.2] - 2026-12-31
+
 ### Changed
 
 - Fresh local `halro start` installations keep their File master key outside
@@ -17,8 +19,19 @@ semantic versioning.
   An empty or missing explicit path stops the job even if a legacy key exists.
   File `init --if-needed` now checks the mounted key offline and refuses to
   recreate an empty managed installation. Stop the service before running it.
-  [Migration and recovery](docs/guides/backup-restore.md#moving-an-existing-file-key)
+  [Migration and recovery](https://github.com/akz142857/Halro/blob/v0.22.2/docs/guides/backup-restore.md#moving-an-existing-file-key)
   also covers legacy reset restrictions and container recreation.
+
+### Upgrading
+
+- Standalone can upgrade from v0.22.1 in place. Stop the writer and verify an
+  encrypted backup first. Keep the archive, Backup Key and matching Master Key
+  separately. Retain the service account, working directory and configuration.
+  Existing Gateway Keys remain valid. Move legacy keys in a separate operation.
+- In Docker, reuse the original data volume and read-only key mount. Recreate
+  only the service. Do not initialize again. For rollback, use v0.22.1 and the
+  saved configuration to restore the pre-upgrade archive to an empty directory
+  with its original keys.
 
 ## [0.22.1] - 2026-12-31
 
@@ -3365,6 +3378,7 @@ to act on.
 - A file, batch or async creation interrupted before the provider was called can
   be retried after a restart, instead of holding its idempotency key for days.
 
+[0.22.2]: https://github.com/akz142857/Halro/compare/v0.22.1...v0.22.2
 [0.22.1]: https://github.com/akz142857/Halro/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/akz142857/Halro/compare/v0.21.2...v0.22.0
 [0.21.2]: https://github.com/akz142857/Halro/compare/v0.21.1...v0.21.2
