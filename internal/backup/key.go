@@ -5,10 +5,17 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"syscall"
 )
 
 func LoadKeyFile(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
+	// Validate the very file we read, even during a mount or key change.
+	handle, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer handle.Close()
+	info, err := handle.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -18,13 +25,9 @@ func LoadKeyFile(path string) ([]byte, error) {
 	if info.Mode().Perm()&0o077 != 0 {
 		return nil, errors.New("backup key file must not be accessible by group or others")
 	}
-	handle, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer handle.Close()
 	key, err := io.ReadAll(io.LimitReader(handle, 33))
 	if err != nil {
+		clear(key)
 		return nil, err
 	}
 	if len(key) != 32 {

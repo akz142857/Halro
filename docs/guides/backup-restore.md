@@ -45,67 +45,74 @@ Recovery credentials.
 > permissions and keys needed by the archived Key Slot descriptor). Losing any
 > one of them can make the backup unusable.
 
-Create a dedicated random backup key. It is not the Halro Master Key:
+### Moving an existing File key
+
+An upgrade preserves the configured paths, including relative paths resolved
+from the process working directory. Keep the original service account,
+working directory and mounts. Complete the binary upgrade separately. Moving
+a key does not rotate it or protect copies someone already has.
+
+1. Stop Halro and automatic restarts. Save the current binary, configuration,
+   matching key generation and a verified offline backup. Rehearse a restore
+   in isolation. Do not discard any key needed by a retained archive.
+2. Copy the original key without overwriting anything to a private directory
+   outside the working, configuration and data directories. Use a trusted
+   service account, directory mode `0700`, file mode `0600`. Check the copy
+   against the original privately. Change only `storage.master_key.file` in
+   a configuration copy. In Docker the host source alone may need to change.
+3. Run `config check` and offline `doctor` with that copy. Switch configuration
+   and restart. Verify readiness, administrator access, an existing Gateway
+   Key and settlement. A path change can be reversed with the previous config
+   and original key against the same data generation.
+4. Create and verify another backup. Once independent recovery is proven,
+   remove remaining copies from the project under your retention policy.
+   Check temporary files, TLS and Metrics secrets, old archives and snapshots.
+   A path check cannot certify host mounts or identify every secret copy.
+   If the original key escaped, rotate the master key and exposed credentials.
+
+`make reset` only supports a verified legacy checkout with `./config.yaml`,
+`./data/halro.db` and `./master.key`. To start over with an external key,
+use a fresh project directory. Retire old data and keys independently.
+
+### Creating and verifying an archive
+
+Prepare separate writable locations. Select a private new key path, outside
+the project, archive and master key directories. Use `--create-key` only
+for initial creation. If a later operation fails after key creation, keep
+the key and retry without that flag. Use a different output name every time.
 
 ```bash
-umask 077
-openssl rand 32 > backup.key
-```
-
-Create and verify a backup:
-
-```bash
-halro backup create \
+mkdir -p /secure-backups
+halro backup create --create-key \
   --config ./config.yaml \
   --output /secure-backups/halro-2026-07-31.hmbk \
-  --key-file ./backup.key
+  --key-file /secure-secrets/halro-backup.key
 
 halro backup verify \
   --file /secure-backups/halro-2026-07-31.hmbk \
-  --key-file ./backup.key
+  --key-file /secure-secrets/halro-backup.key
 ```
 
-The key file must be a regular file containing exactly 32 bytes and must not
-be accessible by group or other users. Losing this key makes the backup
-unrecoverable. Store it independently from both the backup and Halro Master
-Key.
-
-The output path must be absolute, outside `storage.data_dir`, and must not
-already exist. Write it to a dedicated backup filesystem or upload the verified
-archive to an immutable/versioned object store. Do not store the backup key in
-the same bucket, volume, snapshot, or failure domain as the archive.
+Keep the 32-byte Backup Key in independent custody. Never reuse the Master
+Key. Use an immutable or versioned store for the verified archive.
 
 ## Repository backup helper
 
-For a source checkout, stop Halro and run:
+Stop the server. For a new external key only, run
 
 ```bash
-make backup
+make backup BACKUP_DIR=/secure-backups \
+  BACKUP_KEY_FILE=/secure-secrets/halro-backup.key CREATE_BACKUP_KEY=1
 ```
 
-The target builds `bin/halro` when necessary and calls
-`scripts/backup.sh`. The helper:
-
-1. creates a 32-byte `backup.key` with mode `0600` if it is absent;
-2. runs offline `doctor`;
-3. writes a UTC-timestamped archive under `backups/`;
-4. immediately runs `backup verify` and prints its authenticated manifest.
-
-Override every location without editing the script:
-
-```bash
-make backup \
-  CONFIG=/etc/halro/config.yaml \
-  BACKUP_DIR=/secure-backups \
-  BACKUP_KEY_FILE=/secure-secrets/halro-backup.key \
-  BACKUP_NAME=halro-before-v1.1.0
-```
-
-Both the default key and archives are ignored by Git, but Git ignore is not
-key custody. The defaults are intended for local operation. Production must
-store the key independently from the archive and Master Key. Reusing one
-Backup Key is convenient but increases compromise scope; use a different
-`BACKUP_KEY_FILE` for each rotation period when policy requires separation.
+Omit `CREATE_BACKUP_KEY=1` for every scheduled run. The equivalent
+`scripts/backup.sh` options are `--key-file` and the one-time `--create-key`.
+The helper checks the offline instance with Doctor, creates an archive,
+then verifies it. `CONFIG`, `BACKUP_NAME` and `BACKUP_DIR` remain supported.
+The script uses an explicit `--key-file` first, then `BACKUP_KEY_FILE`.
+Only when neither is set can an existing legacy `./backup.key` be used
+with a warning. An empty setting or a missing key stops the job. Before upgrading automation, check its working directory,
+mount and independent copy of each historical generation.
 
 ## Consistency boundary
 
@@ -195,11 +202,35 @@ services:
     volumes:
       - halro-state:/var/lib/halro-volume
       - ./config.yaml:/etc/halro/config.yaml:ro
-      - ./secrets/master.key:/run/secrets/halro-master.key:ro
+      - type: bind
+        source: /srv/private/halro-a
+        target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: false
 
 volumes:
   halro-state:
+    external: true
 ```
+
+Pre-create the external volume. Initialize once with a writable secret
+directory and the effective service UID. For every container replacement,
+reuse the original volume and mount the original secret directory read-only.
+Use `serve` directly, never an unconditional initialization script. Inspect
+the host paths too. A project-local `./secrets` is included in a project copy
+even if the container sees it at `/run/secrets`. Stop the service for offline
+tasks. Mount the archive and Backup Key separately only for those tasks.
+File rotation requires a writable key directory for the offline job.
+A single-file mount cannot be replaced atomically. Remount its containing
+directory for that job, then recreate the service with a read-only directory.
+
+If the development service needs `--allow-insecure-public-listen` for a
+published Gateway port, use a separate offline configuration copy with
+`server.gateway_listen: 127.0.0.1:8080` for Doctor, backup, restore and
+rotation. Keep the storage paths identical. The offline commands validate
+the configuration without the serving override. Restore with the target
+configuration and confirm the serving configuration separately.
 
 Do not set the volume mount point itself as `storage.data_dir`. Restore stages
 and atomically renames the complete live directory within its parent; a mounted
@@ -251,12 +282,12 @@ destructive confirmation:
 ```bash
 halro backup verify \
   --file /secure-backups/halro-2026-07-31.hmbk \
-  --key-file ./backup.key
+  --key-file /secure-secrets/halro-backup.key
 
 halro backup restore \
   --config ./config.yaml \
   --file /secure-backups/halro-2026-07-31.hmbk \
-  --key-file ./backup.key \
+  --key-file /secure-secrets/halro-backup.key \
   --confirm-backup-id bkp_0123456789abcdef0123456789abcdef
 ```
 

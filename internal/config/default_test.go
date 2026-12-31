@@ -50,8 +50,11 @@ func TestWALWindowRespectsMembershipAndOverride(t *testing.T) {
 }
 
 func TestWriteDefaultDoesNotReplaceExistingConfig(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", "")
 	path := filepath.Join(t.TempDir(), "nested", "config.yaml")
-	if err := WriteDefault(path); err != nil {
+	published, err := WriteDefault(path)
+	if err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(path)
@@ -65,14 +68,14 @@ func TestWriteDefaultDoesNotReplaceExistingConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Version != SchemaVersion || cfg.Storage.MetadataFile != "halro.db" {
+	if cfg.Version != SchemaVersion || cfg.Storage.MetadataFile != "halro.db" || cfg.Storage.MasterKey.File != published.Storage.MasterKey.File || cfg.Storage.DataDir != published.Storage.DataDir {
 		t.Fatalf("unexpected config: %#v", cfg)
 	}
 	before, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteDefault(path); !errors.Is(err, os.ErrExist) {
+	if _, err := WriteDefault(path); !errors.Is(err, os.ErrExist) {
 		t.Fatalf("second write error=%v", err)
 	}
 	after, err := os.ReadFile(path)

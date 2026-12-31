@@ -59,7 +59,11 @@ For Debian/Ubuntu APT installation or prebuilt Linux/macOS archives, use the
 Installation alone does not initialize or start an instance.
 
 On first `start`, Halro creates `config.yaml`, a local Master Key and encrypted
-storage, then prints the Admin URL. Defaults listen on loopback only. Open
+storage, then prints the Admin URL. The generated config pins absolute data
+and key paths. Keep the key outside the work tree and back it up separately.
+Existing File installations keep their configured locations. See
+[upgrading and moving a legacy key](docs/guides/backup-restore.md#moving-an-existing-file-key).
+Defaults listen on loopback only. Open
 [http://127.0.0.1:8081/admin/setup](http://127.0.0.1:8081/admin/setup) to create
 the first administrator. Configure the following in the console:
 

@@ -56,6 +56,17 @@ it("renders a truthful file-mode empty state without KMS runbooks", async () => 
   expect(screen.queryByText("恢复验证")).not.toBeInTheDocument();
 });
 
+it("keeps loaded status distinct from a file location warning", async () => {
+  vi.spyOn(api, "masterKeyCustody").mockResolvedValue(keySlotsCustody({
+    mode: "file", production_admission: "not_applicable", degraded_reasons: ["file_key_location"],
+    rotation_incomplete: false, slots: [],
+  }));
+  render(<QueryClientProvider client={client()}><MasterKeyCustodyPage /></QueryClientProvider>);
+  expect(await screen.findByText("本地文件密钥已加载")).toBeVisible();
+  expect(screen.getByText(/复制实例目录/)).toBeVisible();
+  expect(screen.getByText(/storage.master_key.file/)).toBeVisible();
+});
+
 it("treats an empty key-slots response as a degraded anomaly", async () => {
   vi.spyOn(api, "masterKeyCustody").mockResolvedValue(keySlotsCustody({
     local_custody_ready: false, custody_state: "degraded", rotation_incomplete: false, lifecycle_operation: "none",

@@ -47,7 +47,8 @@ type DoctorReport struct {
 }
 
 type DoctorOptions struct {
-	NoKMS bool
+	NoKMS      bool
+	ConfigPath string
 }
 
 // Doctor performs only read operations against application data. It acquires
@@ -81,6 +82,9 @@ func DoctorWithOptions(ctx context.Context, cfg config.Config, options DoctorOpt
 	// holds — so without this a `halro doctor` run against a live process would
 	// print no findings at all, which is exactly when an operator is asking.
 	report.Findings = advisor.Evaluate(advisorConfigInput(cfg))
+	if FileKeyRisk(cfg, options.ConfigPath) {
+		add("master_key_location", "warn", FileKeyWarning)
+	}
 
 	// A config file written before this setting existed decodes to zero, which
 	// is a disabled limiter. That is a legitimate choice but a poor accident,

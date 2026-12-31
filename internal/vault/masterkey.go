@@ -12,20 +12,24 @@ import (
 	"syscall"
 
 	"github.com/akz142857/Halro/internal/durable"
+	"github.com/akz142857/Halro/internal/keypath"
 )
 
 const MasterKeySize = 32
 
 func InitMasterKey(path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("create master key directory: %w", err)
-	}
 	key := make([]byte, MasterKeySize)
 	if _, err := rand.Read(key); err != nil {
 		return fmt.Errorf("generate master key: %w", err)
 	}
 	defer clear(key)
 
+	if keypath.Managed(path) {
+		return keypath.Create(path, key)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create master key directory: %w", err)
+	}
 	fd, err := syscall.Open(path, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		if errors.Is(err, syscall.EEXIST) {
@@ -71,7 +75,20 @@ func InitMasterKey(path string) error {
 }
 
 func LoadMasterKey(path string) ([]byte, error) {
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if keypath.Managed(path) {
+		dir, err := keypath.PrivateDir(path, false)
+		if err != nil {
+			return nil, err
+		}
+		defer dir.Close()
+		f, err := openManaged(dir, path)
+		if err != nil {
+			return nil, err
+		}
+		return readMasterKey(f)
+	}
+
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open master key: %w", err)
 	}
@@ -80,8 +97,11 @@ func LoadMasterKey(path string) ([]byte, error) {
 		syscall.Close(fd)
 		return nil, errors.New("open master key file handle")
 	}
-	defer file.Close()
+	return readMasterKey(file)
+}
 
+func readMasterKey(file *os.File) ([]byte, error) {
+	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("stat master key: %w", err)
@@ -109,6 +129,9 @@ func LoadMasterKey(path string) ([]byte, error) {
 func ReplaceMasterKey(path string, key []byte) error {
 	if len(key) != MasterKeySize {
 		return fmt.Errorf("master key must be exactly %d bytes", MasterKeySize)
+	}
+	if keypath.Managed(path) {
+		return replaceManaged(path, key)
 	}
 	info, err := os.Lstat(path)
 	if err != nil {

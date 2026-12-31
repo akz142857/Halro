@@ -14,9 +14,9 @@ import (
 	"github.com/akz142857/Halro/internal/config"
 	"github.com/akz142857/Halro/internal/domain"
 	"github.com/akz142857/Halro/internal/durable"
+	"github.com/akz142857/Halro/internal/keypath"
 	"github.com/akz142857/Halro/internal/masterkey"
 	boltstore "github.com/akz142857/Halro/internal/store/bolt"
-	"github.com/akz142857/Halro/internal/store/lock"
 	"github.com/akz142857/Halro/internal/vault"
 )
 
@@ -61,7 +61,12 @@ func rotateMasterKeyWithHook(
 	if currentPath == newPath {
 		return KeyRotationResult{}, errors.New("new master key file must differ from the active master key file")
 	}
-	dataLock, err := lock.Acquire(cfg.Storage.DataDir)
+	if keypath.Managed(currentPath) {
+		if err := keypath.Outside(newPath, ".", cfg.Storage.DataDir); err != nil {
+			return KeyRotationResult{}, fmt.Errorf("replacement master key: %w", err)
+		}
+	}
+	dataLock, err := acquireMaintenanceLock(cfg)
 	if err != nil {
 		return KeyRotationResult{}, fmt.Errorf("acquire offline key rotation lock: %w", err)
 	}
@@ -81,6 +86,13 @@ func rotateMasterKeyWithHook(
 		return KeyRotationResult{}, fmt.Errorf("load new master key: %w", err)
 	}
 	defer clear(newKey)
+	// A read-only service mount must fail before the new metadata generation
+	// or a purge is published. A retry after both files switched only finalizes.
+	if !bytes.Equal(currentKey, newKey) {
+		if err := keypath.CheckReplacement(currentPath); err != nil {
+			return KeyRotationResult{}, fmt.Errorf("rotation requires a writable master key directory, not a read-only or single-file mount: %w", err)
+		}
+	}
 	result := KeyRotationResult{
 		OldFingerprint: keyFingerprint(currentKey), NewFingerprint: keyFingerprint(newKey),
 	}

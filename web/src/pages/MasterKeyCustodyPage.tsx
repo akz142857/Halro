@@ -62,6 +62,11 @@ export function MasterKeyCustodyPage({ embedded = false }: { embedded?: boolean 
         <p className="custody-admission">{data.production_admission === "external_evidence_required" ? t("custody.externalAdmission") : t("custody.admissionNotApplicable")}</p>
       </section>
 
+      {isFile && data.degraded_reasons.includes("file_key_location") && <div className="notice warning custody-review" role="status">
+        <strong>{t("custody.fileLocationTitle")}</strong>
+        <span>{t("custody.fileLocationAdvice")}</span>
+      </div>}
+
       {!isFile && data.custody_state === "degraded" && <div className="notice warning custody-review" role="status">
         <strong>{t("custody.reviewRequired")}</strong>
         <span>{data.degraded_reasons.map((reason) => t(`custody.reasons.${reason}`)).join(" · ")}</span>
