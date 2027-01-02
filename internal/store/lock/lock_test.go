@@ -77,3 +77,23 @@ func TestReadOnlyLockDoesNotRewriteOwnerMetadata(t *testing.T) {
 		t.Fatalf("read-only lock changed metadata: before=%q after=%q", before, after)
 	}
 }
+
+func TestDataLockRefusesAliases(t *testing.T) {
+	for _, link := range []func(string, string) error{os.Symlink, os.Link} {
+		dir := t.TempDir()
+		sentinel := filepath.Join(dir, "unrelated")
+		if err := os.WriteFile(sentinel, []byte("keep"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := link(sentinel, filepath.Join(dir, ".halro.lock")); err != nil {
+			t.Fatal(err)
+		}
+		if l, err := Acquire(dir); err == nil {
+			l.Close()
+			t.Error("accepted aliased lock")
+		}
+		if data, err := os.ReadFile(sentinel); err != nil || string(data) != "keep" {
+			t.Error("rewrote unrelated file")
+		}
+	}
+}

@@ -624,3 +624,11 @@ func TestHealthcheckAcceptsOnlySuccessfulLoopbackReadiness(t *testing.T) {
 		t.Fatal("healthcheck URL with query was accepted")
 	}
 }
+
+func TestKeyMigrateRequiresExplicitDryRun(t *testing.T) {
+	for _, args := range [][]string{{}, {"--apply"}, {"--target-config", "dst"}, {"--dry-run"}, {"--target-config", "dst", "--dry-run=false"}, {"--dry-run", "--target-config", "dst", "extra"}} {
+		if err := run(append([]string{"key", "migrate"}, args...), nil); err == nil || (!strings.Contains(err.Error(), "usage: halro key migrate") && !strings.Contains(err.Error(), "flag provided but not defined")) {
+			t.Fatalf("expected usage error for %v: %v", args, err)
+		}
+	}
+}

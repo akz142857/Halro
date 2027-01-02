@@ -11,6 +11,28 @@ import (
 )
 
 func unlockMasterKey(ctx context.Context, cfg config.Config, stores ...*boltstore.Store) ([]byte, error) {
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+		if err := checkLocalLayout(cfg); err != nil {
+			return nil, err
+		}
+		if len(stores) > 1 {
+			return nil, errors.New("expected one local metadata store")
+		}
+		var s *boltstore.Store
+		if len(stores) == 1 {
+			s = stores[0]
+		}
+		if s == nil {
+			var err error
+			s, err = boltstore.OpenLocal(cfg.MetadataPath(), true)
+			if err != nil {
+				return nil, err
+			}
+			defer s.Close()
+		}
+		key, _, err := openLocalSlot(ctx, s, masterkey.KeySlotPrimary, cfg.Storage.MasterKey.Local.PrimaryFile)
+		return key, err
+	}
 	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeFile {
 		unlocker, err := masterkey.NewUnlocker(cfg.Storage.MasterKey)
 		if err != nil {

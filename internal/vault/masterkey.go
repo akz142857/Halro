@@ -76,18 +76,43 @@ func InitMasterKey(path string) error {
 
 func LoadMasterKey(path string) ([]byte, error) {
 	if keypath.Managed(path) {
-		dir, err := keypath.PrivateDir(path, false)
-		if err != nil {
-			return nil, err
-		}
-		defer dir.Close()
-		f, err := openManaged(dir, path)
-		if err != nil {
-			return nil, err
-		}
-		return readMasterKey(f)
+		return loadPrivateKey(path, false)
 	}
+	return loadLegacyMasterKey(path)
+}
 
+// LoadPrivateKey enforces managed key ownership, single-link and directory
+// requirements regardless of the operator's chosen filename. Local
+// provisioning is stricter than historical managed File permissions.
+func LoadPrivateKey(path string) ([]byte, error) {
+	return loadPrivateKey(path, true)
+}
+
+func loadPrivateKey(path string, local bool) ([]byte, error) {
+	dir, err := keypath.PrivateDir(path, false)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	f, err := openManaged(dir, path)
+	if err != nil {
+		return nil, err
+	}
+	if local {
+		info, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		if info.Mode() != 0400 && info.Mode() != 0600 {
+			f.Close()
+			return nil, errors.New("local key requires mode 0400 or 0600")
+		}
+	}
+	return readMasterKey(f)
+}
+
+func loadLegacyMasterKey(path string) ([]byte, error) {
 	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open master key: %w", err)

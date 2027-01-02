@@ -119,3 +119,16 @@ it("renders invalid future Recovery timestamps without crashing", async () => {
   expect(screen.getByText("最近一次恢复验证：未知")).toBeVisible();
   expect(screen.getByRole("status")).toHaveTextContent("恢复验证时间位于未来");
 });
+
+it("shows Local slots and preview limits without KMS recovery instructions", async () => {
+  vi.spyOn(api, "masterKeyCustody").mockResolvedValue(keySlotsCustody({
+    mode: "local", custody_state: "healthy", rotation_incomplete: false, lifecycle_operation: "none",
+    retiring_slots: 0, degraded_reasons: [],
+    slots: keySlotsCustody().slots.map(slot => ({ ...slot, state: "active", provider: "local" })),
+  }));
+  render(<QueryClientProvider client={client()}><MasterKeyCustodyPage /></QueryClientProvider>);
+  expect(await screen.findByText("本地双密钥槽")).toBeVisible();
+  expect(screen.getByText(/仅限隔离测试/)).toBeVisible();
+  expect(screen.getAllByText("local")).toHaveLength(2);
+  expect(screen.queryByText(/KMS/)).toBeNull();
+});

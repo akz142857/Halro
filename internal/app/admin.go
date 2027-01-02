@@ -12,7 +12,7 @@ import (
 	"github.com/akz142857/Halro/internal/domain"
 	"github.com/akz142857/Halro/internal/id"
 	boltstore "github.com/akz142857/Halro/internal/store/bolt"
-	"github.com/akz142857/Halro/internal/store/lock"
+
 	"github.com/akz142857/Halro/internal/vault"
 )
 
@@ -56,12 +56,12 @@ func BootstrapAdminWithOptions(
 			return "", err
 		}
 	}
-	dataLock, err := lock.Acquire(cfg.Storage.DataDir)
+	dataLock, err := acquireConfiguredLock(cfg)
 	if err != nil {
 		return "", err
 	}
 	defer dataLock.Close()
-	store, err := boltstore.Open(cfg.MetadataPath())
+	store, err := openOfflineMetadata(ctx, cfg)
 	if err != nil {
 		return "", err
 	}
@@ -222,12 +222,12 @@ func ResetAdminPassword(
 	username string,
 	password []byte,
 ) error {
-	dataLock, err := lock.Acquire(cfg.Storage.DataDir)
+	dataLock, err := acquireConfiguredLock(cfg)
 	if err != nil {
 		return err
 	}
 	defer dataLock.Close()
-	store, err := boltstore.Open(cfg.MetadataPath())
+	store, err := openOfflineMetadata(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -299,12 +299,12 @@ func ResetAdminPassword(
 // ResetAdminMFA is an offline break-glass operation. It removes all second
 // factors and invalidates every session for the selected administrator.
 func ResetAdminMFA(ctx context.Context, cfg config.Config, username string) error {
-	dataLock, err := lock.Acquire(cfg.Storage.DataDir)
+	dataLock, err := acquireConfiguredLock(cfg)
 	if err != nil {
 		return err
 	}
 	defer dataLock.Close()
-	store, err := boltstore.Open(cfg.MetadataPath())
+	store, err := openOfflineMetadata(ctx, cfg)
 	if err != nil {
 		return err
 	}

@@ -174,6 +174,7 @@ var metaKeyClasses = map[string]journalClass{
 	// D — key envelopes and format gates. A node cannot open the Ledger or the
 	// Audit log without these, so they travel with the metadata rather than
 	// being rebuilt.
+	"local_custody":          classKeyEnvelope,
 	"vault_keyring":          classKeyEnvelope,
 	"key_slot_descriptor":    classKeyEnvelope,
 	"audit_hmac_envelope":    classKeyEnvelope,

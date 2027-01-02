@@ -56,6 +56,9 @@ func CreateBackupWithOptions(
 	backupKey []byte,
 	options CreateBackupOptions,
 ) (backup.Manifest, error) {
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+		return backup.Manifest{}, errors.New("local custody preview does not support archive creation or restore; keep production instances on File or KMS")
+	}
 	if err := ctx.Err(); err != nil {
 		return backup.Manifest{}, err
 	}
@@ -413,6 +416,9 @@ func restoreBackupWithFactory(
 	options RestoreOptions,
 	factory kmsWrapperFactory,
 ) (RestoreResult, error) {
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+		return RestoreResult{}, errors.New("local custody preview does not support archive creation or restore; keep production instances on File or KMS")
+	}
 	if err := ctx.Err(); err != nil {
 		return RestoreResult{}, err
 	}
@@ -523,6 +529,11 @@ func restoreBackupWithFactory(
 		}
 	}
 
+	// A copy can lose both filesystem markers. Check the live database
+	// before manufacturing a PID file and again under the publication lock.
+	if err := checkRestoreTarget(cfg); err != nil {
+		return RestoreResult{}, err
+	}
 	liveLock, err := lock.Acquire(cfg.Storage.DataDir)
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("acquire offline restore lock: %w", err)
@@ -533,6 +544,9 @@ func restoreBackupWithFactory(
 		return RestoreResult{}, err
 	}
 	defer publication.Close()
+	if err := checkRestoreTarget(cfg); err != nil {
+		return RestoreResult{}, err
+	}
 	stageLock, err := lock.Acquire(stageData)
 	if err != nil {
 		return RestoreResult{}, fmt.Errorf("lock staged restore: %w", err)
@@ -1296,6 +1310,30 @@ func createBackupKey(cfg config.Config, configPath, output, path string) error {
 		return err
 	}
 	return keypath.Create(path, key[:])
+}
+
+// The archive describes the source, not the reader version required by
+// the destination. Never replace an unknown or newer projection in place.
+// An empty directory remains a valid disaster recovery destination.
+func checkRestoreTarget(cfg config.Config) error {
+	if err := lock.RejectLocal(cfg.Storage.DataDir); err != nil {
+		return err
+	}
+	info, err := os.Lstat(cfg.MetadataPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("invalid restore target metadata: restore to an empty directory")
+	}
+	s, err := boltstore.OpenVaultCheck(cfg.MetadataPath())
+	if err != nil {
+		return fmt.Errorf("cannot verify target metadata version: preserve the original and restore to an empty directory: %w", err)
+	}
+	return s.Close()
 }
 
 // The live data lock is held. Normal writers briefly take this sibling guard

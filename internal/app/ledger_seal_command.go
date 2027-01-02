@@ -7,8 +7,7 @@ import (
 
 	"github.com/akz142857/Halro/internal/config"
 	"github.com/akz142857/Halro/internal/ledger"
-	boltstore "github.com/akz142857/Halro/internal/store/bolt"
-	"github.com/akz142857/Halro/internal/store/lock"
+
 	"github.com/akz142857/Halro/internal/vault"
 )
 
@@ -36,12 +35,12 @@ func SealLedger(ctx context.Context, cfg config.Config, compress bool) (SealRepo
 	if err := ctx.Err(); err != nil {
 		return SealReport{}, err
 	}
-	dataLock, err := lock.Acquire(cfg.Storage.DataDir)
+	dataLock, err := acquireConfiguredLock(cfg)
 	if err != nil {
 		return SealReport{}, err
 	}
 	defer dataLock.Close()
-	store, err := boltstore.Open(cfg.MetadataPath())
+	store, err := openOfflineMetadata(ctx, cfg)
 	if err != nil {
 		return SealReport{}, err
 	}

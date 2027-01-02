@@ -15,6 +15,7 @@ export function MasterKeyCustodyPage({ embedded = false }: { embedded?: boolean 
   };
   const retry = () => { void custody.refetch(); };
   const data = custody.data;
+  const isLocal = data?.mode === "local";
   const isFile = data?.mode === "file";
   const lastUpdated = custody.dataUpdatedAt > 0 ? date(new Date(custody.dataUpdatedAt).toISOString()) : t("common.unknown");
   const runbooksAvailable = data?.mode === "key_slots" && Boolean(data.lifecycle_runbook_url || data.recovery_runbook_url);
@@ -48,18 +49,18 @@ export function MasterKeyCustodyPage({ embedded = false }: { embedded?: boolean 
       <section className={`panel custody-summary ${data.custody_state}`} aria-labelledby="custody-posture">
         <div className="custody-summary-primary">
           <div>
-            <h2 id="custody-posture"><StatusDot ok={data.custody_state === "healthy"} />{isFile
+            <h2 id="custody-posture"><StatusDot ok={data.custody_state === "healthy"} />{isLocal ? t(data.custody_state === "healthy" ? "custody.localReady" : "custody.localReview") : isFile
               ? (data.local_custody_ready ? t("custody.fileKeyReady") : t("custody.fileKeyNotReady"))
               : (data.custody_state === "degraded" ? t("custody.kmsReviewRequired") : (data.local_custody_ready ? t("custody.descriptorReady") : t("custody.descriptorNotReady")))}</h2>
             {data.rotation_incomplete && <p>{t("custody.rotationIncomplete", { pending: data.pending_slots, retiring: data.retiring_slots })}</p>}
           </div>
-          <span className="badge custody-mode-badge">{isFile ? t("custody.modeFile") : t("custody.modeKeySlots")}</span>
+          <span className="badge custody-mode-badge">{isLocal ? t("custody.modeLocal") : isFile ? t("custody.modeFile") : t("custody.modeKeySlots")}</span>
         </div>
         <dl className={`custody-facts ${isFile ? "file" : ""}`}>
           {!isFile && <div><dt>{t("custody.operation")}</dt><dd>{t(`custody.operations.${data.lifecycle_operation}`)}</dd></div>}
           {!isFile && <div><dt>{t("custody.recoveryExpiry")}</dt><dd>{t(`custody.recoveryStatuses.${data.recovery_verification_status}`)}</dd></div>}
         </dl>
-        <p className="custody-admission">{data.production_admission === "external_evidence_required" ? t("custody.externalAdmission") : t("custody.admissionNotApplicable")}</p>
+        <p className="custody-admission">{isLocal ? t("custody.localPreview") : data.production_admission === "external_evidence_required" ? t("custody.externalAdmission") : t("custody.admissionNotApplicable")}</p>
       </section>
 
       {isFile && data.degraded_reasons.includes("file_key_location") && <div className="notice warning custody-review" role="status">

@@ -50,6 +50,9 @@ func refuseRotationWithRetainedCiphertext(cfg config.Config) error {
 // key is validated, under the same offline lock as the rotation.
 func RotateMasterKeyWithPurge(ctx context.Context, cfg config.Config, newKeyFile, operationID string) (KeyRotationResult, RetainedCiphertextPurgeResult, error) {
 	var purged RetainedCiphertextPurgeResult
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+		return KeyRotationResult{}, purged, errors.New("rotation is unavailable in the local custody preview")
+	}
 	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeKeySlots {
 		if newKeyFile != "" {
 			return KeyRotationResult{}, purged, errors.New("key_slots rotate does not accept a replacement key file")

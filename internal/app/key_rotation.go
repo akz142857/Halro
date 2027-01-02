@@ -30,6 +30,9 @@ type KeyRotationResult struct {
 }
 
 func RotateMasterKey(ctx context.Context, cfg config.Config, newKeyFile string) (KeyRotationResult, error) {
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+		return KeyRotationResult{}, errors.New("rotation is unavailable in the local custody preview")
+	}
 	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeKeySlots {
 		return KeyRotationResult{}, errors.New("key_slots rotation requires RotateKMSMasterKey with an explicit operation ID")
 	}

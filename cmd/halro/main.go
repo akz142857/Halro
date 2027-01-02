@@ -219,10 +219,10 @@ const configSynopsis = "halro config <check|migrate> [--config <path>] | halro c
 
 var topLevelCommands = []commandDescriptor{
 	{"start", "halro start [--config <path>]", "start the Gateway and Admin services"},
-	{"init", "halro init [--config <path>]", "initialize an offline data directory"},
+	{"init", "halro init [--config <path>] [--if-needed | --recovery-key-file <path>]", "initialize an offline data directory"},
 	{"bootstrap", "halro bootstrap [flags]", "bootstrap the first provider, route, project, and Gateway key"},
 	{"admin", "halro admin <bootstrap|reset-password|reset-mfa|setup-token> [flags]", "manage administrator access offline"},
-	{"key", "halro key <create|disable|rotate|rewrap|recover|slot> [flags]", "manage API and Master Key state"},
+	{"key", "halro key <create|disable|rotate|rewrap|recover|slot|migrate> [flags]", "manage API and Master Key state"},
 	{"backup", "halro backup <create|verify|restore> [flags]", "create, verify, or restore encrypted backups"},
 	{"restore", "halro restore [flags]", "restore an encrypted backup (legacy alias)"},
 	{"pricing", "halro pricing <migrate|recover-clock> [flags]", "migrate pricing or recover a reviewed clock quarantine offline"},
@@ -829,6 +829,9 @@ func run(arguments []string, logger *slog.Logger) error {
 			}
 		}
 		metadataPath := filepath.Join(cfg.Storage.DataDir, cfg.Storage.MetadataFile)
+		if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+			return errors.New("this operation is unavailable in the local custody preview")
+		}
 		offlineLock, err := storelock.Acquire(cfg.Storage.DataDir)
 		if err != nil {
 			return fmt.Errorf("pricing migration requires an offline data directory: %w", err)
@@ -961,6 +964,7 @@ func run(arguments []string, logger *slog.Logger) error {
 	case "init":
 		flags := flag.NewFlagSet("init", flag.ContinueOnError)
 		configPath := flags.String("config", "config.yaml", "configuration file")
+		recoveryFile := flags.String("recovery-key-file", "", "offline recovery key file for a new local instance only")
 		ifNeeded := flags.Bool("if-needed", false, "succeed without changes when initialization is already complete")
 		if err := flags.Parse(arguments[1:]); err != nil {
 			return err
@@ -974,6 +978,29 @@ func run(arguments []string, logger *slog.Logger) error {
 		}
 		if err := hardenSecretHandlingCommand(); err != nil {
 			return err
+		}
+		if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+			if flags.NArg() != 0 {
+				return errors.New("local init accepts flags only")
+			}
+			real, err := filepath.EvalSymlinks(*configPath)
+			if err != nil {
+				return err
+			}
+			if *recoveryFile != "" {
+				if err := keypath.Outside(*recoveryFile, filepath.Dir(real)); err != nil {
+					return err
+				}
+			}
+			result, err := app.InitializeLocal(context.Background(), cfg, *configPath, *recoveryFile, *ifNeeded)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(os.Stderr, "Local custody preview: offline rescue and archives are unavailable. Use isolated test data only. Remove the Recovery mount before serving.")
+			return json.NewEncoder(os.Stdout).Encode(result)
+		}
+		if *recoveryFile != "" {
+			return errors.New("--recovery-key-file requires local mode")
 		}
 		if keypath.Managed(cfg.Storage.MasterKey.File) {
 			if err := keypath.Outside(cfg.Storage.MasterKey.File, filepath.Dir(*configPath)); err != nil {
@@ -1199,9 +1226,29 @@ func run(arguments []string, logger *slog.Logger) error {
 		}
 	case "key":
 		if len(arguments) < 2 {
-			return errors.New("usage: halro key <create|disable|rotate|rewrap|recover|slot>")
+			return errors.New("usage: halro key <create|disable|rotate|rewrap|recover|slot|migrate>")
 		}
 		switch arguments[1] {
+		case "migrate":
+			flags := flag.NewFlagSet("key migrate", flag.ContinueOnError)
+			source := flags.String("config", "config.yaml", "current standalone File configuration")
+			target := flags.String("target-config", "", "proposed Local configuration")
+			recovery := flags.String("recovery-key-file", "", "optional external Recovery file for a material check only")
+			dryRun := flags.Bool("dry-run", false, "inspect without writing or changing key custody")
+			if err := flags.Parse(arguments[2:]); err != nil {
+				return err
+			}
+			if flags.NArg() != 0 || !*dryRun || *target == "" {
+				return errors.New("usage: halro key migrate --dry-run --config <file> --target-config <local> [--recovery-key-file <path>]")
+			}
+			if err := hardenSecretHandlingCommand(); err != nil {
+				return err
+			}
+			report, err := app.PlanLocalMigration(context.Background(), *source, *target, *recovery)
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(os.Stdout).Encode(report)
 		case "slot":
 			if len(arguments) < 3 {
 				return errors.New("usage: halro key slot <status|revoke>")
@@ -1218,6 +1265,16 @@ func run(arguments []string, logger *slog.Logger) error {
 				}
 				if err := rejectReplicationMutation(cfg, "key slot status"); err != nil {
 					return err
+				}
+				if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+					if err := hardenSecretHandlingCommand(); err != nil {
+						return err
+					}
+					status, err := app.InspectLocalKeySlots(context.Background(), cfg)
+					if err != nil {
+						return err
+					}
+					return json.NewEncoder(os.Stdout).Encode(status)
 				}
 				result, err := inspectKMSSlotsCommand(context.Background(), cfg)
 				if err != nil {
@@ -1297,6 +1354,9 @@ func run(arguments []string, logger *slog.Logger) error {
 				if err := keypath.Outside(*newKeyFile, ".", filepath.Dir(*configPath), cfg.Storage.DataDir); err != nil {
 					return fmt.Errorf("replacement master key: %w", err)
 				}
+			}
+			if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+				return errors.New("this operation is unavailable in the local custody preview")
 			}
 			keySlots := cfg.Storage.MasterKey.Mode == config.MasterKeyModeKeySlots
 			if keySlots {
@@ -1420,6 +1480,9 @@ func run(arguments []string, logger *slog.Logger) error {
 				if err := rejectReplicationMutation(cfg, "backup create"); err != nil {
 					return err
 				}
+			}
+			if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+				return errors.New("this operation is unavailable in the local custody preview")
 			}
 			options := app.CreateBackupOptions{Replica: *replicaBackup}
 			var key []byte

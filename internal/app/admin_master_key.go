@@ -53,7 +53,7 @@ func (r *Runtime) adminMasterKeyCustody(writer http.ResponseWriter, request *htt
 	if view.Mode != r.config.Storage.MasterKey.Mode {
 		view.Mode = r.config.Storage.MasterKey.Mode
 	}
-	if view.Mode == config.MasterKeyModeKeySlots {
+	if view.Mode == config.MasterKeyModeKeySlots || view.Mode == config.MasterKeyModeLocal {
 		descriptor, err := r.store.KeySlotDescriptor(request.Context())
 		if err != nil {
 			adminStoreError(writer)
@@ -84,6 +84,12 @@ func buildMasterKeyCustodyView(mode string, descriptor masterkey.KeySlotDescript
 		Slots: make([]masterKeyCustodySlotView, 0, len(descriptor.Slots)), DegradedReasons: []string{},
 		LifecycleRunbookURL: "/admin/api/v1/master-key/runbooks/lifecycle",
 		RecoveryRunbookURL:  "/admin/api/v1/master-key/runbooks/recovery",
+	}
+	if mode == config.MasterKeyModeLocal {
+		view.LifecycleRunbookURL = ""
+		view.RecoveryRunbookURL = ""
+		_, err := masterkey.LocalSlot(descriptor, masterkey.KeySlotPrimary)
+		view.LocalCustodyReady = err == nil && keyring.ActiveFingerprint == descriptor.MasterKeyFingerprint
 	}
 	for _, slot := range descriptor.Slots {
 		view.Slots = append(view.Slots, masterKeyCustodySlotView{

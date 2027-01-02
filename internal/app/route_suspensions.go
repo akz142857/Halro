@@ -10,7 +10,6 @@ import (
 	"github.com/akz142857/Halro/internal/domain"
 	"github.com/akz142857/Halro/internal/id"
 	boltstore "github.com/akz142857/Halro/internal/store/bolt"
-	"github.com/akz142857/Halro/internal/store/lock"
 )
 
 // StoredRouteSuspension is one durable suspension, as the offline command shows
@@ -35,12 +34,12 @@ type StoredRouteSuspension struct {
 // Admin API is where to look at those. Here the data lock means the instance is
 // stopped, so the durable set is the whole of what the gate will believe.
 func ListStoredRouteSuspensions(ctx context.Context, cfg config.Config) ([]StoredRouteSuspension, error) {
-	dataLock, err := lock.Acquire(cfg.Storage.DataDir)
+	dataLock, err := acquireConfiguredLock(cfg)
 	if err != nil {
 		return nil, err
 	}
 	defer dataLock.Close()
-	store, err := boltstore.Open(cfg.MetadataPath())
+	store, err := openOfflineMetadata(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -81,12 +80,12 @@ func ClearStoredRouteSuspension(ctx context.Context, cfg config.Config, scopeID 
 	if !ok {
 		return errors.New("scope id is not a suspension handle from the listing")
 	}
-	dataLock, err := lock.Acquire(cfg.Storage.DataDir)
+	dataLock, err := acquireConfiguredLock(cfg)
 	if err != nil {
 		return err
 	}
 	defer dataLock.Close()
-	store, err := boltstore.Open(cfg.MetadataPath())
+	store, err := openOfflineMetadata(ctx, cfg)
 	if err != nil {
 		return err
 	}

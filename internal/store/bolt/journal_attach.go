@@ -252,6 +252,9 @@ func (s *Store) recoverJournalBeforeSchema43(loadKey func(*Store) ([]byte, error
 	var version uint64
 	if err := s.view(func(tx *Tx) error {
 		if meta := tx.Bucket(bucketMeta); meta != nil {
+			if meta.Get(keyLocalCustody) != nil {
+				return fmt.Errorf("%w: local custody requires local mode", ErrSchemaVersionMismatch)
+			}
 			version, _ = decodeUint64(meta.Get(keySchemaVersion))
 		}
 		return nil

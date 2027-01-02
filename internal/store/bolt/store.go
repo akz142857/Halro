@@ -1747,8 +1747,23 @@ func openReadOnly(path string, minimum uint64) (*Store, error) {
 // binary's schema. Unlike Standalone Open it never creates or migrates the
 // database; schema transitions in a replicated group require an ordered
 // schema_boundary rather than a process-local startup side effect.
-func OpenPrimary(path string) (*Store, error) {
-	db, err := bbolt.Open(path, 0o600, &bbolt.Options{
+func OpenPrimary(path string) (*Store, error) { return openExact(path, schemaVersion, false) }
+
+// OpenLocal opens an existing projection only. Neither a File migration nor
+// a new database may be created by selecting Local in the configuration.
+func OpenLocal(path string, readOnly bool) (*Store, error) {
+	s, err := openExact(path, LocalSchemaVersion, readOnly)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.CheckCustodyProjection(); err != nil {
+		return nil, errors.Join(err, s.Close())
+	}
+	return s, nil
+}
+
+func openExact(path string, required uint64, readOnly bool) (*Store, error) {
+	db, err := bbolt.Open(path, 0o600, &bbolt.Options{ReadOnly: readOnly,
 		Timeout:      2 * time.Second,
 		FreelistType: bbolt.FreelistMapType,
 		OpenFile: func(name string, flag int, mode os.FileMode) (*os.File, error) {
@@ -1765,10 +1780,10 @@ func OpenPrimary(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("read primary metadata schema: %w", err)
 	}
-	if version != schemaVersion {
+	if version != required {
 		db.Close()
 		return nil, fmt.Errorf("%w: primary metadata schema version %d does not match required version %d; an ordered schema boundary is required",
-			ErrSchemaVersionMismatch, version, schemaVersion)
+			ErrSchemaVersionMismatch, version, required)
 	}
 	return store, nil
 }
@@ -2227,13 +2242,17 @@ func (s *Store) initialize(afterUp func(uint64) error, stepHook func(uint64, str
 				return err
 			}
 		}
-		for _, name := range requiredBuckets() {
-			if tx.Bucket(name) == nil {
-				return fmt.Errorf("metadata schema %d is missing bucket %s", schemaVersion, name)
-			}
-		}
-		return nil
+		return checkRequiredBuckets(tx)
 	})
+}
+
+func checkRequiredBuckets(tx *Tx) error {
+	for _, name := range requiredBuckets() {
+		if tx.Bucket(name) == nil {
+			return fmt.Errorf("metadata schema %d is missing bucket %s", schemaVersion, name)
+		}
+	}
+	return nil
 }
 
 func versionKey(version uint64) []byte {
@@ -2339,11 +2358,18 @@ func requiredBuckets() [][]byte {
 func (s *Store) SchemaVersion() (uint64, error) {
 	var version uint64
 	err := s.view(func(tx *Tx) error {
-		raw := tx.Bucket(bucketMeta).Get(keySchemaVersion)
+		meta := tx.Bucket(bucketMeta)
+		if meta == nil {
+			return ErrSchemaVersionMismatch
+		}
+		raw := meta.Get(keySchemaVersion)
 		if len(raw) != 8 {
 			return errors.New("invalid metadata schema version")
 		}
 		version = binary.BigEndian.Uint64(raw)
+		if (meta.Get(keyLocalCustody) != nil) != (version == LocalSchemaVersion) {
+			return fmt.Errorf("%w: inconsistent local custody marker", ErrSchemaVersionMismatch)
+		}
 		return nil
 	})
 	return version, err

@@ -348,6 +348,9 @@ func (s *Store) replaceKeySlotDescriptorWithHook(
 		return err
 	}
 	return s.update(func(tx *Tx) error {
+		if tx.Bucket(bucketMeta).Get(keyLocalCustody) != nil {
+			return errLocalKeyMutation
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -436,6 +439,9 @@ func (s *Store) RewriteVaultMaterial(options VaultRewrite) error {
 		}
 	}
 	return s.update(func(tx *Tx) error {
+		if tx.Bucket(bucketMeta).Get(keyLocalCustody) != nil {
+			return errLocalKeyMutation
+		}
 		if options.KeySlotDescriptor != nil {
 			raw := tx.Bucket(bucketMeta).Get(keyKeySlotDescriptor)
 			if raw == nil {
@@ -572,6 +578,9 @@ func (s *Store) RewriteVaultMaterial(options VaultRewrite) error {
 
 func (s *Store) ClearVaultRotationBridge() error {
 	return s.update(func(tx *Tx) error {
+		if tx.Bucket(bucketMeta).Get(keyLocalCustody) != nil {
+			return errLocalKeyMutation
+		}
 		meta := tx.Bucket(bucketMeta)
 		raw := meta.Get(keyVaultKeyring)
 		if raw == nil {

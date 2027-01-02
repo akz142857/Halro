@@ -4,8 +4,19 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/akz142857/Halro/internal/config"
 	boltstore "github.com/akz142857/Halro/internal/store/bolt"
 )
+
+func openDiagnosticMetadata(cfg config.Config) (*boltstore.Store, error) {
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+		return openConfiguredReadOnly(cfg)
+	}
+	if err := assertMetadataSchemaCurrent(cfg.MetadataPath()); err != nil {
+		return nil, err
+	}
+	return boltstore.Open(cfg.MetadataPath())
+}
 
 // assertMetadataSchemaCurrent refuses a read-only diagnostic on a data
 // directory this build would have to migrate first.

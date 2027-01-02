@@ -27,6 +27,23 @@ const (
 // without modifying state or initializing a KMS Adapter. Key-Slot mode opens
 // metadata read-only so file presence alone can never imply production-ready.
 func InspectInitialization(cfg config.Config) (InitializationState, error) {
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+		if _, err := os.Lstat(cfg.Storage.DataDir); os.IsNotExist(err) {
+			return InitializationEmpty, nil
+		}
+		l, err := acquireConfiguredLock(cfg)
+		if err != nil {
+			return InitializationInconsistent, err
+		}
+		defer l.Close()
+		if _, err := inspectLocal(context.Background(), cfg, false); err != nil {
+			return InitializationInconsistent, err
+		}
+		return InitializationSystemReady, nil
+	}
+	if err := lock.RejectLocal(cfg.Storage.DataDir); err != nil {
+		return InitializationInconsistent, err
+	}
 	masterKeyExists := false
 	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeFile {
 		keyStore, err := fileMasterKeyStore(cfg)
@@ -103,6 +120,9 @@ func InitializeIfNeeded(cfg config.Config) (bool, error) {
 	case InitializationInconsistent:
 		return false, errors.New("Halro initialization is incomplete; restore the matching master key and data directory or move the partial state aside")
 	case InitializationEmpty:
+		if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+			return false, errLocalInit
+		}
 		if keypath.Managed(cfg.Storage.MasterKey.File) {
 			return false, missingManagedState
 		}
@@ -123,6 +143,10 @@ func InitializeIfNeeded(cfg config.Config) (bool, error) {
 // initialize an empty key_slots instance because the operator deliberately
 // invoked `halro init` and the configured KMS is available to that process.
 func InitializeExplicitIfNeeded(cfg config.Config) (bool, error) {
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+		_, err := InitializeLocal(context.Background(), cfg, "", "", true)
+		return false, err
+	}
 	state, err := InspectInitialization(cfg)
 	if err != nil {
 		return false, err
@@ -141,6 +165,9 @@ func InitializeExplicitIfNeeded(cfg config.Config) (bool, error) {
 	case InitializationInconsistent:
 		return false, errors.New("Halro initialization is incomplete; restore the matching master key and data directory or move the partial state aside")
 	case InitializationEmpty:
+		if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+			return false, errLocalInit
+		}
 		if keypath.Managed(cfg.Storage.MasterKey.File) {
 			return false, missingManagedState
 		}
@@ -219,6 +246,8 @@ const (
 
 func Initialize(cfg config.Config) error {
 	switch cfg.Storage.MasterKey.Mode {
+	case config.MasterKeyModeLocal:
+		return errLocalInit
 	case config.MasterKeyModeFile:
 		if keypath.Managed(cfg.Storage.MasterKey.File) {
 			guard, err := lock.AcquireInitialization(cfg.Storage.DataDir)
@@ -278,6 +307,12 @@ func initializeFile(cfg config.Config) error {
 		metadata.Close()
 		return err
 	}
+	return initializeVault(cfg, metadata, masterKey, nil)
+}
+
+// initializeVault takes ownership of the store and key buffer. Local setup
+// runs its slot transitions on the same journal before the stage can publish.
+func initializeVault(cfg config.Config, metadata *boltstore.Store, masterKey []byte, setup func(*audit.Log) error) error {
 	auditKey, err := vault.DeriveAuditHMACKey(masterKey)
 	if err != nil {
 		clear(masterKey)
@@ -402,6 +437,9 @@ func initializeFile(cfg config.Config) error {
 	clear(ledgerKey)
 	auditLog, auditErr := audit.Open(cfg.AuditPath(), auditKey)
 	clear(auditKey)
+	if setup != nil && ledgerErr == nil && auditErr == nil {
+		auditErr = setup(auditLog)
+	}
 	return errors.Join(ledgerErr, func() error {
 		if ledgerLog != nil {
 			return ledgerLog.Close()
