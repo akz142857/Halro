@@ -1548,6 +1548,7 @@ func (s *Store) MetadataWriteStats() MetadataWriteStats {
 }
 
 type Store struct {
+	local   bool // exact Local opens strip O_CREATE, including during Snapshot
 	db      *bbolt.DB
 	replica bool
 
@@ -1756,6 +1757,7 @@ func OpenLocal(path string, readOnly bool) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.local = true
 	if err := s.CheckCustodyProjection(); err != nil {
 		return nil, errors.Join(err, s.Close())
 	}
@@ -2402,7 +2404,7 @@ func (s *Store) Snapshot(path string) (MetadataInfo, error) {
 	// Pre-create only that explicit staging file and let CopyFile reopen it with
 	// truncate; the live Replica path remains protected by the no-create hook.
 	precreated := false
-	if s.replica {
+	if s.replica || s.local {
 		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			return MetadataInfo{}, err

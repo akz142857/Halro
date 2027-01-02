@@ -1,8 +1,10 @@
 # Local 双槽托管 P1-A 验证记录
 
+> 本文保留 P1-A 与早期预检的历史验证结论。当前离线迁移、重绑、轮换和归档恢复请参阅 [P1-B 操作与验证记录](local-key-custody-p1b.zh-CN.md)。
+
 基线为 Halro `a4ebe21b`。本次验证使用 macOS ARM64、Go 1.26.12、独立临时目录、合成密钥和回环监听地址。没有接入真实模型或生产数据。
 
-**本阶段只允许新建隔离测试实例。** 新安装仍默认使用 File。升级沿用已有配置、主密钥和数据目录。现有 File、KMS、HA 实例不要修改模式。Local 暂不支持备份、归档恢复、旧实例迁移、换钥或设备救援。丢失 Primary 后，当前版本无法用 Recovery 恢复服务。
+**P1-A 只允许新建隔离测试实例。** 新安装仍默认使用 File。升级沿用已有配置、主密钥和数据目录。现有 File、KMS、HA 实例不要修改模式。P1-A 当时不支持备份、归档恢复、旧实例迁移、换钥或设备救援。丢失 Primary 后，该阶段无法用 Recovery 恢复服务。
 
 ## 如何复验
 
@@ -91,7 +93,7 @@ HALRO_LEGACY_BINARY=/absolute/path/to/halro go test -count=1 ./internal/app -run
 
 ## P1-B 首步，离线迁移预检
 
-[命令入口](../../cmd/halro/main.go#L1232) 和 [预检实现](../../internal/app/local_migration.go#L42) 仅接受显式 `--dry-run`。先用原模式升级和验证，停止服务，完成 File 主密钥外置。保留原配置，另存目标配置副本，仅修改 `storage.master_key` 为上文的 Local 设置，两个配置按同一工作目录解析。预置独立的 Primary，按需临时提供 Recovery。
+该阶段的[命令入口](../../cmd/halro/main.go) 和 [预检实现](../../internal/app/local_migration.go#L42) 仅接受显式 `--dry-run`。先用原模式升级和验证，停止服务，完成 File 主密钥外置。保留原配置，另存目标配置副本，仅修改 `storage.master_key` 为上文的 Local 设置，两个配置按同一工作目录解析。预置独立的 Primary，按需临时提供 Recovery。
 
 ```sh
 halro key migrate --dry-run --config /etc/halro/file.yaml --target-config /etc/halro/local.yaml
@@ -102,4 +104,4 @@ halro key migrate --dry-run --config /etc/halro/file.yaml --target-config /etc/h
 - 只读检查已存在的锁、单机模式、版本、密钥及路径独立性、未完成操作、Vault、日志、账本和审计。报告保留当前 DEK 代与实例 ID。缺少实例 ID 时仅返回 `would_seed_instance_id=true`。连续完成两次 File 轮换后，`key_version=3`，计划包装代为 1。
 - `material_checked` 只代表本次材料检查。未提供 Recovery 时为 `not_supplied`。没有生成包装、验证双槽解锁、验证备份或确认旧裸钥已隔离。候选空间仅按文件逻辑大小估算，未预留空间，仍需考虑文件系统开销、配额及日志增长。
 - v0.21.2、v0.22.0、v0.22.2 三版实际程序建立的 File 数据，升级并外置主密钥后，两种预检都通过。预检前后所有测试文件内容和修改时间相同。原 File 配置重启后 Gateway Key 可用。拒绝未指定 dry-run、apply、占锁、HA、配置漂移、复用密钥、损坏投影和未清理的轮换桥。
-- **预检后继续使用原 File 配置。** 本次未开放实际迁移、重绑、重新包装、Local 轮换或 Local 归档恢复。存在旧裸钥时应按同代 DEK 保管。迁移本身不能撤销旧副本。
+- **预检后继续使用原 File 配置。** 该阶段未开放实际迁移、重绑、重新包装、Local 轮换或 Local 归档恢复。存在旧裸钥时应按同代 DEK 保管。迁移本身不能撤销旧副本。

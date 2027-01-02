@@ -22,7 +22,58 @@ import (
 	boltstore "github.com/akz142857/Halro/internal/store/bolt"
 )
 
-const manifestVersion = 4
+const manifestVersion = 5
+const maxManifestBytes = 1 << 20
+
+type LocalCustody struct {
+	Mode             string `json:"mode"`
+	Kind             string `json:"kind"`
+	InstanceID       string `json:"instance_id"`
+	KeyVersion       uint64 `json:"key_version"`
+	Generation       uint64 `json:"wrapping_generation"`
+	Revision         uint64 `json:"descriptor_revision"`
+	PrimaryRevision  uint64 `json:"primary_revision"`
+	RecoveryRevision uint64 `json:"recovery_revision"`
+}
+
+func (m Manifest) checkLocal() error {
+	l := m.Local
+	if m.FormatVersion != 5 {
+		if l != nil || m.Metadata.SchemaVersion == boltstore.LocalSchemaVersion {
+			return errors.New("Local custody requires standalone backup v5")
+		}
+		return nil
+	}
+	if m.RestoreDrillVerified || l == nil || l.Mode != "local" || l.Kind != "standalone" || l.InstanceID == "" || l.KeyVersion == 0 || l.Generation == 0 || l.Revision == 0 || l.PrimaryRevision == 0 || l.RecoveryRevision == 0 ||
+		m.Metadata.SchemaVersion != boltstore.LocalSchemaVersion || m.Metadata.MetadataJournalEpoch == 0 || !validSHA256(m.KeySlotDescriptorSHA256) ||
+		m.ClusterID != "" || m.ClusterIncarnation != "" || m.SourceNodeID != "" || m.SourceRole != "" || m.Term != 0 || m.AppliedIndex != 0 || m.PerStoreHead != nil || m.MetadataJournalEpoch != 0 || m.MetadataJournalSequence != 0 {
+		return errors.New("invalid standalone Local backup manifest")
+	}
+	// A Local restore publishes the extracted data tree as a unit. Only
+	// import the payload families written by the standalone v5 writer.
+	hasUsage := false
+	for _, f := range m.Files {
+		switch f.Path {
+		case "config/config.yaml", "data/metadata.db", "data/metadata.journal",
+			"data/governance/governance.journal", "data/audit/audit.log",
+			"data/ledger/ledger.wal", "data/ledger/segments.json":
+		case "data/usage/manifest.json":
+			hasUsage = true
+		default:
+			if (strings.HasPrefix(f.Path, "data/usage/") && m.UsageManifestVersion > 0) || path.Dir(f.Path) == "data/provider-objects" {
+				continue
+			}
+			if strings.HasPrefix(f.Path, "data/ledger/ledger-") && path.Dir(f.Path) == "data/ledger" && (strings.HasSuffix(f.Path, ".wal") || strings.HasSuffix(f.Path, ".seg.gz")) {
+				continue
+			}
+			return errors.New("unexpected standalone Local backup entry")
+		}
+	}
+	if m.UsageManifestVersion < 0 || hasUsage != (m.UsageManifestVersion > 0) {
+		return errors.New("inconsistent Local usage manifest")
+	}
+	return nil
+}
 
 type SourceFile struct {
 	ArchivePath string
@@ -41,6 +92,7 @@ type StoreHead struct {
 }
 
 type Manifest struct {
+	Local                      *LocalCustody          `json:"local_custody,omitempty"`
 	FormatVersion              int                    `json:"format_version"`
 	BackupID                   string                 `json:"backup_id"`
 	CreatedAt                  time.Time              `json:"created_at"`
@@ -83,6 +135,7 @@ type Manifest struct {
 }
 
 type CreateOptions struct {
+	Local                      *LocalCustody
 	OutputPath                 string
 	BackupKey                  []byte
 	Files                      []SourceFile
@@ -173,9 +226,13 @@ func Create(options CreateOptions) (Manifest, error) {
 		formatVersion = 3
 	}
 	if options.ClusterID != "" {
-		formatVersion = manifestVersion
+		formatVersion = 4
+	}
+	if options.Local != nil {
+		formatVersion = 5
 	}
 	manifest := Manifest{
+		Local:         options.Local,
 		FormatVersion: formatVersion, BackupID: backupID,
 		CreatedAt: options.Now().UTC(), Encrypted: true,
 		Metadata: options.Metadata, LedgerWatermark: options.LedgerWatermark,
@@ -195,6 +252,11 @@ func Create(options CreateOptions) (Manifest, error) {
 		Term: options.Term, AppliedIndex: options.AppliedIndex,
 		MetadataJournalEpoch: options.MetadataJournalEpoch, MetadataJournalSequence: options.MetadataJournalSequence,
 		PerStoreHead: options.PerStoreHead,
+	}
+	if manifest.FormatVersion != 5 {
+		if err := manifest.checkLocal(); err != nil {
+			return Manifest{}, err
+		}
 	}
 	temp, err := os.CreateTemp(filepath.Dir(options.OutputPath), ".halro-backup-*.tmp")
 	if err != nil {
@@ -222,7 +284,18 @@ func Create(options CreateOptions) (Manifest, error) {
 		}
 		manifest.Files = append(manifest.Files, entry)
 	}
+	if manifest.FormatVersion == 5 {
+		if err := manifest.validateFormat(); err != nil {
+			archive.Close()
+			encrypted.Close()
+			temp.Close()
+			return Manifest{}, err
+		}
+	}
 	encodedManifest, err := json.Marshal(manifest)
+	if err == nil && len(encodedManifest) > maxManifestBytes {
+		err = errors.New("backup manifest exceeds size limit")
+	}
 	if err == nil {
 		err = archive.WriteHeader(&tar.Header{
 			Name: "manifest.json", Mode: 0o600, Size: int64(len(encodedManifest)),
@@ -293,7 +366,7 @@ func Verify(archivePath string, backupKey []byte) (Manifest, error) {
 			return Manifest{}, errors.New("backup contains an unsafe archive entry")
 		}
 		if name == "manifest.json" {
-			if header.Size > 1<<20 {
+			if header.Size > maxManifestBytes {
 				return Manifest{}, errors.New("backup manifest exceeds size limit")
 			}
 			payload, err := io.ReadAll(io.LimitReader(reader, header.Size+1))
@@ -321,46 +394,11 @@ func Verify(archivePath string, backupKey []byte) (Manifest, error) {
 	if _, err := io.Copy(io.Discard, decrypted); err != nil {
 		return Manifest{}, fmt.Errorf("verify authenticated backup ending: %w", err)
 	}
-	if manifest.Metadata.SchemaVersion > boltstore.CurrentSchemaVersion() {
-		return Manifest{}, fmt.Errorf(
-			"backup metadata schema version %d is newer than this Halro binary supports (schema version %d)",
-			manifest.Metadata.SchemaVersion, boltstore.CurrentSchemaVersion(),
-		)
+	if !foundManifest {
+		return Manifest{}, errors.New("backup manifest is missing")
 	}
-	if !foundManifest || (manifest.FormatVersion < 1 || manifest.FormatVersion > manifestVersion) || !manifest.Encrypted ||
-		manifest.BackupID == "" || manifest.CreatedAt.IsZero() ||
-		manifest.Metadata.SchemaVersion == 0 ||
-		manifest.Metadata.TxID == 0 ||
-		!validFingerprint(manifest.MasterKeyFingerprint) {
-		return Manifest{}, errors.New("backup manifest is invalid")
-	}
-	if manifest.FormatVersion >= 2 && (manifest.LedgerFeatureEpoch < 4 ||
-		manifest.MinimumLedgerReaderVersion != fmt.Sprintf("v%d", manifest.LedgerFeatureEpoch) ||
-		!validSHA256Label(manifest.PricingStateSHA256) || !validSHA256Label(manifest.PendingIntentSHA256)) {
-		return Manifest{}, errors.New("backup compatibility manifest is invalid")
-	}
-	if manifest.FormatVersion >= 3 && (manifest.GovernanceFormatVersion != 1 || manifest.GovernanceOffset < 0) {
-		return Manifest{}, errors.New("backup Governance manifest is invalid")
-	}
-	if manifest.FormatVersion >= 4 {
-		metadataHead, metadataOK := manifest.PerStoreHead["metadata"]
-		if manifest.ClusterID == "" || manifest.ClusterIncarnation == "" || manifest.SourceNodeID == "" ||
-			manifest.SourceRole != "replica" || manifest.Term == 0 || len(manifest.PerStoreHead) != 4 ||
-			!metadataOK || metadataHead.Generation != manifest.MetadataJournalEpoch || metadataHead.Sequence != manifest.MetadataJournalSequence {
-			return Manifest{}, errors.New("backup Replica prefix manifest is invalid")
-		}
-		for _, name := range []string{"ledger", "audit", "governance", "metadata"} {
-			if _, ok := manifest.PerStoreHead[name]; !ok {
-				return Manifest{}, errors.New("backup Replica per-store head set is incomplete")
-			}
-		}
-	}
-	if manifest.LedgerChainVerified && (manifest.LedgerChainHeadSequence > manifest.LedgerWatermark.Sequence ||
-		manifest.LedgerChainHeadOffset > manifest.LedgerWatermark.Offset) {
-		return Manifest{}, errors.New("backup manifest ledger chain head is inconsistent with the ledger watermark")
-	}
-	if manifest.KeySlotDescriptorSHA256 != "" && !validSHA256(manifest.KeySlotDescriptorSHA256) {
-		return Manifest{}, errors.New("backup manifest Key Slot descriptor digest is invalid")
+	if err := manifest.validateFormat(); err != nil {
+		return Manifest{}, err
 	}
 	if len(observed) != len(manifest.Files) {
 		return Manifest{}, errors.New("backup file set does not match manifest")
@@ -375,27 +413,81 @@ func Verify(archivePath string, backupKey []byte) (Manifest, error) {
 	if len(observed) != 0 {
 		return Manifest{}, errors.New("backup contains unmanifested files")
 	}
+	return manifest, nil
+}
+
+// Validate the same format contract on v5 creation and on verification.
+func (manifest Manifest) validateFormat() error {
+	if err := manifest.checkLocal(); err != nil {
+		return err
+	}
+	if manifest.FormatVersion != 5 && manifest.Metadata.SchemaVersion > boltstore.CurrentSchemaVersion() {
+		return fmt.Errorf(
+			"backup metadata schema version %d is newer than this Halro binary supports (schema version %d)",
+			manifest.Metadata.SchemaVersion, boltstore.CurrentSchemaVersion(),
+		)
+	}
+	if (manifest.FormatVersion < 1 || manifest.FormatVersion > manifestVersion) || !manifest.Encrypted ||
+		manifest.BackupID == "" || manifest.CreatedAt.IsZero() ||
+		manifest.Metadata.SchemaVersion == 0 ||
+		manifest.Metadata.TxID == 0 ||
+		!validFingerprint(manifest.MasterKeyFingerprint) {
+		return errors.New("backup manifest is invalid")
+	}
+	if manifest.FormatVersion >= 2 && (manifest.LedgerFeatureEpoch < 4 ||
+		manifest.MinimumLedgerReaderVersion != fmt.Sprintf("v%d", manifest.LedgerFeatureEpoch) ||
+		!validSHA256Label(manifest.PricingStateSHA256) || !validSHA256Label(manifest.PendingIntentSHA256)) {
+		return errors.New("backup compatibility manifest is invalid")
+	}
+	if manifest.FormatVersion >= 3 && (manifest.GovernanceFormatVersion != 1 || manifest.GovernanceOffset < 0) {
+		return errors.New("backup Governance manifest is invalid")
+	}
+	if manifest.FormatVersion == 4 {
+		metadataHead, metadataOK := manifest.PerStoreHead["metadata"]
+		if manifest.ClusterID == "" || manifest.ClusterIncarnation == "" || manifest.SourceNodeID == "" ||
+			manifest.SourceRole != "replica" || manifest.Term == 0 || len(manifest.PerStoreHead) != 4 ||
+			!metadataOK || metadataHead.Generation != manifest.MetadataJournalEpoch || metadataHead.Sequence != manifest.MetadataJournalSequence {
+			return errors.New("backup Replica prefix manifest is invalid")
+		}
+		for _, name := range []string{"ledger", "audit", "governance", "metadata"} {
+			if _, ok := manifest.PerStoreHead[name]; !ok {
+				return errors.New("backup Replica per-store head set is incomplete")
+			}
+		}
+	}
+	if manifest.LedgerChainVerified && (manifest.LedgerChainHeadSequence > manifest.LedgerWatermark.Sequence ||
+		manifest.LedgerChainHeadOffset > manifest.LedgerWatermark.Offset) {
+		return errors.New("backup manifest ledger chain head is inconsistent with the ledger watermark")
+	}
+	if manifest.KeySlotDescriptorSHA256 != "" && !validSHA256(manifest.KeySlotDescriptorSHA256) {
+		return errors.New("backup manifest Key Slot descriptor digest is invalid")
+	}
 	for _, required := range []string{
 		"config/config.yaml", "data/metadata.db",
 		"data/ledger/ledger.wal", "data/audit/audit.log",
 	} {
 		if _, exists := expectedFile(manifest.Files, required); !exists {
-			return Manifest{}, fmt.Errorf("backup is missing required file %q", required)
+			return fmt.Errorf("backup is missing required file %q", required)
 		}
 	}
 	if manifest.FormatVersion >= 3 {
 		if _, exists := expectedFile(manifest.Files, "data/governance/governance.journal"); !exists {
-			return Manifest{}, errors.New("backup is missing Governance Journal")
+			return errors.New("backup is missing Governance Journal")
 		}
 	}
-	if manifest.FormatVersion >= 4 {
+	if manifest.FormatVersion == 4 {
 		for _, required := range []string{"data/cluster/state.json", "data/cluster/ordering.journal", "data/metadata.journal"} {
 			if _, exists := expectedFile(manifest.Files, required); !exists {
-				return Manifest{}, fmt.Errorf("Replica backup is missing required file %q", required)
+				return fmt.Errorf("Replica backup is missing required file %q", required)
 			}
 		}
 	}
-	return manifest, nil
+	if manifest.FormatVersion == 5 {
+		if _, ok := expectedFile(manifest.Files, "data/metadata.journal"); !ok {
+			return errors.New("Local backup is missing metadata journal")
+		}
+	}
+	return nil
 }
 
 func validSHA256(value string) bool {

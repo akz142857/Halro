@@ -224,3 +224,48 @@ func TestLoadBackupKeyFileRequiresExactLengthAndPrivateMode(t *testing.T) {
 		t.Fatal("short backup key was accepted")
 	}
 }
+
+func TestLocalManifestRequiresStandaloneV5(t *testing.T) {
+	for name, mutate := range map[string]func(*Manifest){
+		"unknownPayload":    func(m *Manifest) { m.Files = []File{{Path: "data/master.key"}} },
+		"invalidDrillClaim": func(m *Manifest) { m.RestoreDrillVerified = true },
+		"replica":           func(m *Manifest) { m.FormatVersion = 4 },
+		"absent":            func(m *Manifest) { m.Local = nil },
+		"missingSlot":       func(m *Manifest) { m.Local.RecoveryRevision = 0 },
+		"missingHash":       func(m *Manifest) { m.KeySlotDescriptorSHA256 = "" },
+		"fileSchema":        func(m *Manifest) { m.Metadata.SchemaVersion = boltstore.CurrentSchemaVersion() },
+		"cluster":           func(m *Manifest) { m.ClusterID = "cluster" },
+		"clusterFile":       func(m *Manifest) { m.Files = []File{{Path: "data/cluster/ordering.journal"}} },
+		"journal":           func(m *Manifest) { m.Metadata.MetadataJournalEpoch = 0 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := Manifest{FormatVersion: 5, Metadata: boltstore.MetadataInfo{SchemaVersion: boltstore.LocalSchemaVersion, MetadataJournalEpoch: 1}, Local: &LocalCustody{Mode: "local", Kind: "standalone", InstanceID: "ins_x", KeyVersion: 1, Generation: 1, Revision: 1, PrimaryRevision: 1, RecoveryRevision: 1}, KeySlotDescriptorSHA256: strings.Repeat("1", 64)}
+			if err := m.checkLocal(); err != nil {
+				t.Fatal(err)
+			}
+			mutate(&m)
+			if err := m.checkLocal(); err == nil {
+				t.Fatal("accepted invalid Local manifest")
+			}
+		})
+	}
+}
+
+func TestLocalBackupDoesNotPublishIncompleteArchive(t *testing.T) {
+	root := t.TempDir()
+	cfg := filepath.Join(root, "config.yaml")
+	if err := os.WriteFile(cfg, []byte("version: 2"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	opt := CreateOptions{OutputPath: filepath.Join(root, "b.hmbk"), BackupKey: bytes.Repeat([]byte{1}, 32),
+		Files:                   []SourceFile{{ArchivePath: "config/config.yaml", LocalPath: cfg}},
+		Metadata:                boltstore.MetadataInfo{SchemaVersion: boltstore.LocalSchemaVersion, MetadataJournalEpoch: 1, TxID: 1},
+		Local:                   &LocalCustody{Mode: "local", Kind: "standalone", InstanceID: "ins_" + strings.Repeat("a", 26), KeyVersion: 1, Generation: 1, Revision: 1, PrimaryRevision: 1, RecoveryRevision: 1},
+		KeySlotDescriptorSHA256: strings.Repeat("1", 64)}
+	if _, err := Create(opt); err == nil {
+		t.Fatal("published incomplete v5 archive")
+	}
+	if _, err := os.Stat(opt.OutputPath); !os.IsNotExist(err) {
+		t.Fatal("unexpected publication")
+	}
+}

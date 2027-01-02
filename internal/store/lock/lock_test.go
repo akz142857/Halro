@@ -97,3 +97,38 @@ func TestDataLockRefusesAliases(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalPublicationAcrossMountAliases(t *testing.T) {
+	parent := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "mount")
+	if err := os.Symlink(parent, alias); err != nil {
+		t.Fatal(err)
+	}
+	current, other := filepath.Join(parent, "data"), filepath.Join(alias, "data")
+	l, err := AcquireCustodyPublication(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if second, err := AcquireCustodyPublication(other); !errors.Is(err, ErrAlreadyLocked) {
+		second.Close()
+		t.Fatal("second publication through alias", err)
+	}
+	if err := os.WriteFile(CustodyIntentPath(current), []byte("pending"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if guard, err := AcquireInitialization(other); err == nil {
+		guard.Close()
+		t.Fatal("initialized through alternate mount")
+	}
+	if guard, err := Acquire(other); err == nil {
+		guard.Close()
+		t.Fatal("started through alternate mount")
+	}
+	if _, err := os.Stat(current); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("created data during pending exchange")
+	}
+}

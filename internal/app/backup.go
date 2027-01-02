@@ -20,6 +20,7 @@ import (
 	"github.com/akz142857/Halro/internal/buildinfo"
 	"github.com/akz142857/Halro/internal/config"
 	"github.com/akz142857/Halro/internal/durable"
+	"github.com/akz142857/Halro/internal/gateway"
 	"github.com/akz142857/Halro/internal/governance"
 	"github.com/akz142857/Halro/internal/id"
 	"github.com/akz142857/Halro/internal/keypath"
@@ -56,9 +57,6 @@ func CreateBackupWithOptions(
 	backupKey []byte,
 	options CreateBackupOptions,
 ) (backup.Manifest, error) {
-	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
-		return backup.Manifest{}, errors.New("local custody preview does not support archive creation or restore; keep production instances on File or KMS")
-	}
 	if err := ctx.Err(); err != nil {
 		return backup.Manifest{}, err
 	}
@@ -80,6 +78,9 @@ func CreateBackupWithOptions(
 	if err != nil {
 		return backup.Manifest{}, err
 	}
+	if options.NewKeyFile == "" && len(backupKey) != 32 {
+		return backup.Manifest{}, errors.New("backup requires a 32-byte independent key")
+	}
 	if options.NewKeyFile != "" && len(backupKey) != 0 {
 		return backup.Manifest{}, errors.New("choose an existing backup key or create a new one, not both")
 	}
@@ -100,7 +101,7 @@ func CreateBackupWithOptions(
 	if options.Replica {
 		metadata, err = boltstore.OpenReplica(cfg.MetadataPath())
 	} else {
-		metadata, err = boltstore.Open(cfg.MetadataPath())
+		metadata, err = openOfflineMetadata(ctx, cfg)
 	}
 	if err != nil {
 		return backup.Manifest{}, err
@@ -114,6 +115,23 @@ func CreateBackupWithOptions(
 	}
 	if err != nil {
 		return backup.Manifest{}, err
+	}
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+		defer clear(masterKey)
+		if err := verifyCustodySnapshot(ctx, cfg, metadata, masterKey); err != nil {
+			return backup.Manifest{}, err
+		}
+		if err := attachMetadataJournalForCLI(ctx, cfg, metadata, "local backup"); err != nil {
+			return backup.Manifest{}, err
+		}
+		if options.NewKeyFile == "" {
+			if err := verifyLocalBackupKey(ctx, metadata, backupKey); err != nil {
+				return backup.Manifest{}, err
+			}
+		}
+		if options.NewKeyFile != "" && keypath.Outside(options.NewKeyFile, filepath.Dir(cfg.Storage.MasterKey.Local.PrimaryFile)) != nil {
+			return backup.Manifest{}, errors.New("use a separate directory for the backup key")
+		}
 	}
 	if subtle.ConstantTimeCompare(masterKey, backupKey) == 1 {
 		clear(masterKey)
@@ -152,6 +170,12 @@ func CreateBackupWithOptions(
 		secretVault.Close()
 		clear(masterKey)
 		return backup.Manifest{}, err
+	}
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+		if _, err := backupProviderObjectFiles(ctx, metadata, filepath.Join(cfg.Storage.DataDir, "provider-objects"), secretVault); err != nil {
+			secretVault.Close()
+			return backup.Manifest{}, err
+		}
 	}
 	auditKey, err := loadAuditHMACKey(metadata, secretVault, masterKey)
 	if err != nil {
@@ -212,12 +236,19 @@ func CreateBackupWithOptions(
 			clear(ledgerKey)
 			return backup.Manifest{}, err
 		}
-		backupKey, err = backup.LoadKeyFile(options.NewKeyFile)
+		if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+			backupKey, err = masterkey.LoadLocalKey(options.NewKeyFile)
+			if err == nil {
+				err = verifyLocalBackupKey(ctx, metadata, backupKey)
+			}
+		} else {
+			backupKey, err = backup.LoadKeyFile(options.NewKeyFile)
+		}
+		defer clear(backupKey)
 		if err != nil {
 			clear(ledgerKey)
 			return backup.Manifest{}, err
 		}
-		defer clear(backupKey)
 	}
 	if !options.Replica {
 		if err := appendBackupAudit(ctx, metadata, auditLog, "requested", ""); err != nil {
@@ -380,6 +411,9 @@ type RestoreResult struct {
 }
 
 type RestoreOptions struct {
+	RecoveryKeyFile     string
+	OperationID         string
+	ConfigPath          string
 	UseRecoverySlot     bool
 	ConfirmRecoverySlot string
 	NewIncarnation      string
@@ -416,9 +450,6 @@ func restoreBackupWithFactory(
 	options RestoreOptions,
 	factory kmsWrapperFactory,
 ) (RestoreResult, error) {
-	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
-		return RestoreResult{}, errors.New("local custody preview does not support archive creation or restore; keep production instances on File or KMS")
-	}
 	if err := ctx.Err(); err != nil {
 		return RestoreResult{}, err
 	}
@@ -428,6 +459,12 @@ func restoreBackupWithFactory(
 	}
 	if confirmBackupID == "" || confirmBackupID != manifest.BackupID {
 		return RestoreResult{}, errors.New("restore confirmation must exactly match the verified backup id")
+	}
+	if manifest.FormatVersion == 5 || cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+		return restoreLocalArchive(ctx, cfg, manifest, archivePath, backupKey, options)
+	}
+	if options.RecoveryKeyFile != "" || options.OperationID != "" {
+		return RestoreResult{}, errors.New("Local recovery options require a Local v5 archive")
 	}
 	isHABackup := manifest.FormatVersion == 4
 	if isHABackup {
@@ -622,7 +659,11 @@ func validateRestoreStage(
 			return errors.New("staged pricing state does not match backup manifest")
 		}
 	}
-	metadata, err := boltstore.OpenForWholeFilePublish(stageMetadata)
+	open := boltstore.OpenForWholeFilePublish
+	if manifest.FormatVersion == 5 {
+		open = boltstore.OpenLocalCandidate
+	}
+	metadata, err := open(stageMetadata)
 	if err != nil {
 		return fmt.Errorf("open staged metadata: %w", err)
 	}
@@ -634,7 +675,9 @@ func validateRestoreStage(
 		}
 	}
 	var masterKey []byte
-	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeKeySlots {
+	if manifest.FormatVersion == 5 {
+		masterKey, _, err = openLocalSlot(ctx, metadata, purpose, cfg.Storage.MasterKey.Local.PrimaryFile)
+	} else if cfg.Storage.MasterKey.Mode == config.MasterKeyModeKeySlots {
 		descriptor, descriptorErr := metadata.KeySlotDescriptor(ctx)
 		if descriptorErr != nil {
 			return descriptorErr
@@ -698,7 +741,12 @@ func validateRestoreStage(
 	// epoch whose file does not exist. Deferring it to the first start left
 	// exactly that window, and `halro doctor` was right to call it a
 	// divergence — which is how it was found.
-	journalErr := attachStagedMetadataJournal(metadata, secretVault, masterKey)
+	// Local still has to rewrite the descriptor and record the receipt.
+	// Its final candidate verification creates the single new epoch.
+	var journalErr error
+	if manifest.FormatVersion != 5 {
+		journalErr = attachStagedMetadataJournal(metadata, secretVault, masterKey)
+	}
 	secretVault.Close()
 	clear(masterKey)
 	if journalErr != nil {
@@ -798,14 +846,17 @@ func validateRestoreStage(
 	if err != nil {
 		return err
 	}
-	if _, err := exporter.LoadManifest(); err == nil {
+	if loaded, err := exporter.LoadManifest(); err == nil {
+		if manifest.FormatVersion == 5 && loaded.SchemaVersion != manifest.UsageManifestVersion {
+			return errors.New("Usage schema differs from Local archive manifest")
+		}
 		if err := exporter.Verify(stagedHistory); err != nil {
 			return fmt.Errorf("verify staged Usage: %w", err)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+	} else if !errors.Is(err, os.ErrNotExist) || (manifest.FormatVersion == 5 && manifest.UsageManifestVersion != 0) {
+		return fmt.Errorf("load staged Usage manifest: %w", err)
 	}
-	if purpose == masterkey.KeySlotRecovery {
+	if purpose == masterkey.KeySlotRecovery && manifest.FormatVersion != 5 {
 		if err := appendRecoveryRestoreAudit(ctx, metadata, auditLog, cfg.Storage.MasterKey.RecoverySlot); err != nil {
 			return err
 		}
@@ -947,6 +998,12 @@ func createBackupSnapshotWithLedger(
 	if err := os.Chmod(staging, 0o700); err != nil {
 		return backup.Manifest{}, err
 	}
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+		configPath, err = snapshotLocalBackupConfig(cfg, configPath, staging)
+		if err != nil {
+			return backup.Manifest{}, err
+		}
+	}
 	metadataSnapshot := filepath.Join(staging, "metadata.db")
 	if err := os.MkdirAll(filepath.Dir(metadataSnapshot), 0o700); err != nil {
 		return backup.Manifest{}, err
@@ -1028,7 +1085,7 @@ func createBackupSnapshotWithLedger(
 	}
 	usageManifestVersion := 0
 	descriptorDigest := ""
-	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeKeySlots {
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeKeySlots || cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
 		descriptor, err := metadata.KeySlotDescriptor(ctx)
 		if err != nil {
 			return backup.Manifest{}, err
@@ -1115,7 +1172,7 @@ func createBackupSnapshotWithLedger(
 		return backup.Manifest{}, err
 	}
 	files = append(files, usageFiles...)
-	objectFiles, err := backupProviderObjectFiles(ctx, metadata, filepath.Join(cfg.Storage.DataDir, "provider-objects"))
+	objectFiles, err := backupProviderObjectFiles(ctx, metadata, filepath.Join(cfg.Storage.DataDir, "provider-objects"), nil)
 	if err != nil {
 		return backup.Manifest{}, err
 	}
@@ -1133,6 +1190,12 @@ func createBackupSnapshotWithLedger(
 		MasterKeyFingerprint: masterFingerprint, Build: buildinfo.Current(),
 		KeySlotDescriptorSHA256: descriptorDigest,
 	}
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+		createOptions.Local, err = localBackupIdentity(ctx, metadata)
+		if err != nil {
+			return backup.Manifest{}, err
+		}
+	}
 	createOptions.ClusterID = clusterOptions.ClusterID
 	createOptions.ClusterIncarnation = clusterOptions.ClusterIncarnation
 	createOptions.SourceNodeID = clusterOptions.SourceNodeID
@@ -1145,7 +1208,7 @@ func createBackupSnapshotWithLedger(
 	return backup.Create(createOptions)
 }
 
-func backupProviderObjectFiles(ctx context.Context, metadata *boltstore.Store, root string) ([]backup.SourceFile, error) {
+func backupProviderObjectFiles(ctx context.Context, metadata *boltstore.Store, root string, verify *vault.Vault) ([]backup.SourceFile, error) {
 	resources, err := metadata.ListProviderResources(ctx)
 	if err != nil {
 		return nil, err
@@ -1153,6 +1216,9 @@ func backupProviderObjectFiles(ctx context.Context, metadata *boltstore.Store, r
 	seen := make(map[string]struct{}, len(resources))
 	files := make([]backup.SourceFile, 0, len(resources))
 	for _, resource := range resources {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		// Both of them. A deferred response holds the request it has not made
 		// yet as well as the answer once it has one, and a backup that took only
 		// the answer would restore an install full of queued records naming a
@@ -1180,6 +1246,11 @@ func backupProviderObjectFiles(ctx context.Context, metadata *boltstore.Store, r
 				ArchivePath: "data/provider-objects/" + filepath.ToSlash(name),
 				LocalPath:   localPath,
 			})
+		}
+		if verify != nil {
+			if err := gateway.VerifyResourceObjects(root, verify, resource); err != nil {
+				return nil, fmt.Errorf("cannot authenticate provider objects for %q: %w", resource.ID, err)
+			}
 		}
 	}
 	return files, nil
@@ -1295,6 +1366,9 @@ func createBackupKey(cfg config.Config, configPath, output, path string) error {
 	}
 	if err := keypath.Outside(path, ".", filepath.Dir(configPath), cfg.Storage.DataDir, filepath.Dir(output)); err != nil {
 		return err
+	}
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal && keypath.Outside(path, filepath.Dir(cfg.Storage.MasterKey.Local.PrimaryFile)) != nil {
+		return errors.New("choose a separate directory for the backup key and Primary")
 	}
 	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeFile {
 		if err := keypath.Outside(path, filepath.Dir(cfg.Storage.MasterKey.File)); err != nil {

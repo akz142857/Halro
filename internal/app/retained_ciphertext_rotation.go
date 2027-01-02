@@ -51,7 +51,7 @@ func refuseRotationWithRetainedCiphertext(cfg config.Config) error {
 func RotateMasterKeyWithPurge(ctx context.Context, cfg config.Config, newKeyFile, operationID string) (KeyRotationResult, RetainedCiphertextPurgeResult, error) {
 	var purged RetainedCiphertextPurgeResult
 	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
-		return KeyRotationResult{}, purged, errors.New("rotation is unavailable in the local custody preview")
+		return KeyRotationResult{}, purged, errors.New("Local rotation refuses automatic deletion of retained ciphertext")
 	}
 	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeKeySlots {
 		if newKeyFile != "" {

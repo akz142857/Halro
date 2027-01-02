@@ -83,7 +83,7 @@ func DoctorWithOptions(ctx context.Context, cfg config.Config, options DoctorOpt
 	// print no findings at all, which is exactly when an operator is asking.
 	report.Findings = advisor.Evaluate(advisorConfigInput(cfg))
 	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
-		add("local_custody", "warn", "Local preview for isolated testing only. Primary unlock does not verify offline Recovery availability. Backup, restore and device rescue are unavailable.")
+		add("local_custody", "warn", "Local preview for isolated testing only. Primary unlock does not verify offline Recovery availability. Verify a separate backup and an isolated restore before use.")
 	}
 	if FileKeyRisk(cfg, options.ConfigPath) {
 		add("master_key_location", "warn", FileKeyWarning)

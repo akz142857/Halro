@@ -27,6 +27,9 @@ const (
 // without modifying state or initializing a KMS Adapter. Key-Slot mode opens
 // metadata read-only so file presence alone can never imply production-ready.
 func InspectInitialization(cfg config.Config) (InitializationState, error) {
+	if err := lock.CheckPublication(cfg.Storage.DataDir); err != nil {
+		return InitializationInconsistent, err
+	}
 	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
 		if _, err := os.Lstat(cfg.Storage.DataDir); os.IsNotExist(err) {
 			return InitializationEmpty, nil
@@ -199,6 +202,9 @@ func verifyFileBinding(ctx context.Context, cfg config.Config) error {
 // Maintenance must never manufacture a missing volume. Recheck under the
 // writer lock before opening any store capable of creating missing files.
 func acquireMaintenanceLock(cfg config.Config) (*lock.Lock, error) {
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+		return acquireConfiguredLock(cfg)
+	}
 	if cfg.Storage.MasterKey.Mode != config.MasterKeyModeFile {
 		return lock.Acquire(cfg.Storage.DataDir)
 	}

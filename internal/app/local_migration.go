@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"github.com/akz142857/Halro/internal/replication"
 	boltstore "github.com/akz142857/Halro/internal/store/bolt"
 	"github.com/akz142857/Halro/internal/store/lock"
+	"github.com/akz142857/Halro/internal/vault"
 )
 
 type LocalMigrationPlan struct {
@@ -82,14 +84,16 @@ func PlanLocalMigration(ctx context.Context, sourcePath, targetPath, recovery st
 		return empty, err
 	}
 
+	return inspectMigration(ctx, src, primary, recovery, sourcePath, targetPath)
+}
+
+func inspectMigration(ctx context.Context, src config.Config, primary, recovery, sourcePath, targetPath string) (LocalMigrationPlan, error) {
+	var empty LocalMigrationPlan
+	data := src.Storage.DataDir
 	plan := LocalMigrationPlan{DryRun: true, SourceMode: "file", TargetMode: "local", Generation: 1, Primary: "material_checked", Recovery: "not_supplied",
 		Changes: []string{"preserve_dek_and_gateway_keys", "wrap_primary_and_recovery", "require_local_reader", "switch_configuration_offline"},
 		Pending: []string{"backup_restore_drill", "historical_file_key_isolation", "slot_unlock", "publication_and_restart"}}
-	plan.CandidateBytes, plan.AvailableBytes, err = migrationSpace(ctx, data)
-	if err != nil {
-		return empty, err
-	}
-	dek, err := checkMigrationKeys(src.Storage.MasterKey.File, primary, recovery, data, sourcePath, targetPath)
+	dek, err := checkMigrationKeys(ctx, &plan, src.Storage.MasterKey.File, primary, recovery, data, sourcePath, targetPath)
 	if err != nil {
 		return empty, err
 	}
@@ -143,7 +147,10 @@ func checkMigrationIntents(ctx context.Context, s *boltstore.Store) error {
 	if _, err := s.KeySlotDescriptor(ctx); !errors.Is(err, boltstore.ErrNotFound) {
 		return errors.New("source contains a slot descriptor or cannot be identified as File")
 	}
-	pending := errors.New("finish pending operations and audit delivery on the File instance first")
+	return checkCustodyIntents(ctx, s)
+}
+func checkCustodyIntents(ctx context.Context, s *boltstore.Store) error {
+	pending := errors.New("finish pending operations and audit delivery on the original instance first")
 	if _, err := s.KeySlotAuditIntent(); !errors.Is(err, boltstore.ErrNotFound) {
 		return pending
 	}
@@ -162,7 +169,7 @@ func checkMigrationIntents(ctx context.Context, s *boltstore.Store) error {
 	return nil
 }
 
-func checkMigrationKeys(file, primary, recovery, data string, configs ...string) ([]byte, error) {
+func checkMigrationKeys(ctx context.Context, plan *LocalMigrationPlan, file, primary, recovery, data string, configs ...string) ([]byte, error) {
 	roots := []string{".", data}
 	for _, path := range configs {
 		real, err := filepath.EvalSymlinks(path)
@@ -170,6 +177,13 @@ func checkMigrationKeys(file, primary, recovery, data string, configs ...string)
 			return nil, errors.New("cannot resolve configuration location")
 		}
 		roots = append(roots, filepath.Dir(path), filepath.Dir(real))
+	}
+	// Match the historical File warning before custody changes. Do not
+	// traverse unrelated working or configuration trees or remove secrets.
+	for _, root := range roots {
+		if hasLegacyKey(root) {
+			return nil, errors.New("possible historical master.key copy in instance tree: isolate it before migration")
+		}
 	}
 	paths := []string{file, primary}
 	if recovery != "" {
@@ -203,6 +217,13 @@ func checkMigrationKeys(file, primary, recovery, data string, configs ...string)
 		}
 		material = append(material, key)
 	}
+	if plan != nil {
+		var err error
+		plan.CandidateBytes, plan.AvailableBytes, err = migrationSpace(ctx, data, material...)
+		if err != nil {
+			return nil, err
+		}
+	}
 	dek := material[0]
 	material = material[1:]
 	return dek, nil
@@ -210,7 +231,7 @@ func checkMigrationKeys(file, primary, recovery, data string, configs ...string)
 
 // A sibling copy is the minimum, not a reservation or a guarantee that
 // journal growth, metadata, quotas and allocation overhead will fit.
-func migrationSpace(ctx context.Context, data string) (uint64, uint64, error) {
+func migrationSpace(ctx context.Context, data string, keys ...[]byte) (uint64, uint64, error) {
 	var stats syscall.Statfs_t
 	parent := filepath.Dir(data)
 	if err := syscall.Statfs(parent, &stats); err != nil {
@@ -243,6 +264,11 @@ func migrationSpace(ctx context.Context, data string) (uint64, uint64, error) {
 		if !info.Mode().IsRegular() || st.Nlink != 1 || info.Size() < 0 || uint64(info.Size()) > math.MaxUint64-size {
 			return errors.New("cannot safely stage this data tree: check links, special files and sizes")
 		}
+		if len(keys) != 0 && info.Size() == vault.MasterKeySize {
+			if err := rejectKeyCopy(path, keys); err != nil {
+				return err
+			}
+		}
 		size += uint64(info.Size())
 		return nil
 	})
@@ -254,4 +280,25 @@ func migrationSpace(ctx context.Context, data string) (uint64, uint64, error) {
 		return 0, 0, errors.New("insufficient space for even one offline candidate")
 	}
 	return size, available, nil
+}
+
+// Only compare normal key-sized files in the tree already being copied.
+// Do not retain their contents or report paths in diagnostics.
+func rejectKeyCopy(path string, keys [][]byte) error {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return errors.New("cannot inspect a key-sized data file")
+	}
+	var buf [vault.MasterKeySize]byte
+	defer clear(buf[:])
+	_, readErr := io.ReadFull(f, buf[:])
+	if errors.Join(readErr, f.Close()) != nil {
+		return errors.New("data file changed during custody inspection")
+	}
+	for _, k := range keys {
+		if subtle.ConstantTimeCompare(buf[:], k) == 1 {
+			return errors.New("data tree contains a copy of supplied key material: isolate it before publication")
+		}
+	}
+	return nil
 }

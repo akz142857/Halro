@@ -92,8 +92,8 @@ storage:
   master_key:
     # @title.zh-CN 主密钥来源
     # @title.en-US Master-key source
-    # @description.zh-CN 默认使用 file。key_slots 使用外部 KMS，local 双槽预览仅供新建隔离测试实例。
-    # @description.en-US Defaults to file. Use key_slots for KMS. The local preview is for new isolated test instances only.
+    # @description.zh-CN 默认使用 file。key_slots 使用外部 KMS，local 双槽预览仅供隔离测试实例。
+    # @description.en-US Defaults to file. Use key_slots for KMS. The local preview is for isolated testing only.
     mode: file
     # This relative example preserves legacy layouts. On new installations,
     # use halro start or set a private absolute path outside the project.

@@ -117,11 +117,38 @@ func (u LocalUnwrapper) Unwrap(ctx context.Context, s KeySlot) ([]byte, error) {
 		return nil, err
 	}
 	defer clear(key)
+	return openLocalCiphertext(key, s.WrappedKey, aad)
+}
+
+// CheckBackupKey rejects role reuse without opening either external key file.
+func (b LocalBinding) CheckBackupKey(d KeySlotDescriptor, key []byte) error {
+	if len(key) != vault.MasterKeySize || subtle.ConstantTimeCompare(key, make([]byte, vault.MasterKeySize)) == 1 {
+		return errors.New("provide an independent 32-byte random backup key")
+	}
+	for _, purpose := range []KeySlotPurpose{KeySlotPrimary, KeySlotRecovery} {
+		slot, err := LocalSlot(d, purpose)
+		if err != nil {
+			return err
+		}
+		aad, err := b.aad(purpose)
+		if err != nil {
+			return err
+		}
+		candidate, err := openLocalCiphertext(key, slot.WrappedKey, aad)
+		clear(candidate)
+		if err == nil {
+			return errors.New("backup key must be independent of both Local keys")
+		}
+	}
+	return nil
+}
+
+func openLocalCiphertext(key, ciphertext, aad []byte) ([]byte, error) {
 	aead, err := localCipher(key)
 	if err != nil {
 		return nil, err
 	}
-	dek, err := aead.Open(nil, nil, s.WrappedKey, aad)
+	dek, err := aead.Open(nil, nil, ciphertext, aad)
 	if err != nil {
 		return nil, errors.New("local key does not authenticate the configured slot")
 	}

@@ -632,3 +632,25 @@ func TestKeyMigrateRequiresExplicitDryRun(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalBackupMaterialMustBePrivate(t *testing.T) {
+	var cfg config.Config
+	cfg.Storage.MasterKey.Mode = config.MasterKeyModeLocal
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(dir, "backup.key")
+	if err := os.WriteFile(key, []byte(strings.Repeat("a", 32)), 0400); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadBackupMaterial(cfg, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(key, filepath.Join(dir, "duplicate")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadBackupMaterial(cfg, key); err == nil {
+		t.Fatal("Local backup accepted a hard-linked key")
+	}
+}

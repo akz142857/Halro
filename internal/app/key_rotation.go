@@ -31,7 +31,7 @@ type KeyRotationResult struct {
 
 func RotateMasterKey(ctx context.Context, cfg config.Config, newKeyFile string) (KeyRotationResult, error) {
 	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
-		return KeyRotationResult{}, errors.New("rotation is unavailable in the local custody preview")
+		return KeyRotationResult{}, errors.New("use key rotate with --operation-id and --recovery-key-file for Local custody")
 	}
 	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeKeySlots {
 		return KeyRotationResult{}, errors.New("key_slots rotation requires RotateKMSMasterKey with an explicit operation ID")
@@ -299,48 +299,13 @@ func rotateMasterKeyWithHook(
 		stage.Close()
 		return KeyRotationResult{}, err
 	}
-	err = stage.RewriteVaultMaterial(boltstore.VaultRewrite{
-		VaultKeyCheck: keyCheck, AuditHMACEnvelope: auditEnvelope, LedgerHMACEnvelope: ledgerEnvelope,
-		MetadataJournalHMACEnvelope: journalEnvelope,
-		Keyring: boltstore.VaultKeyring{
-			FormatVersion: 1, ActiveKeyVersion: keyring.ActiveKeyVersion + 1,
-			ActiveFingerprint: keyFingerprint(newKey), PreviousFingerprint: keyFingerprint(currentKey),
-			RecoveryEnvelope: bridge,
-		},
-		Transform: func(credential domain.Credential) (domain.Credential, error) {
-			plaintext, err := currentVault.DecryptCredential(
-				credential.ID, string(credential.Type), credential.Audience, credential.Ciphertext,
-			)
-			if err != nil {
-				return domain.Credential{}, err
-			}
-			defer clear(plaintext)
-			ciphertext, err := newVault.EncryptCredential(
-				credential.ID, string(credential.Type), credential.Audience, plaintext,
-			)
-			if err != nil {
-				return domain.Credential{}, err
-			}
-			if credential.KeyVersion == ^uint16(0) {
-				return domain.Credential{}, errors.New("credential key version is exhausted")
-			}
-			credential.Ciphertext = ciphertext
-			credential.KeyVersion++
-			return credential, nil
-		},
-		TransformAdminMFA: func(value domain.AdminMFAAuthenticator) (domain.AdminMFAAuthenticator, error) {
-			if value.Status == domain.AdminMFAStatusRevoked {
-				return value, nil
-			}
-			plaintext, err := currentVault.DecryptAdminMFA(value.ID, value.Username, value.SecretCiphertext)
-			if err != nil {
-				return value, err
-			}
-			defer clear(plaintext)
-			value.SecretCiphertext, err = newVault.EncryptAdminMFA(value.ID, value.Username, plaintext)
-			return value, err
-		},
-	})
+	rewrite := vaultTransforms(currentVault, newVault)
+	rewrite.VaultKeyCheck = keyCheck
+	rewrite.AuditHMACEnvelope = auditEnvelope
+	rewrite.LedgerHMACEnvelope = ledgerEnvelope
+	rewrite.MetadataJournalHMACEnvelope = journalEnvelope
+	rewrite.Keyring = boltstore.VaultKeyring{FormatVersion: 1, ActiveKeyVersion: keyring.ActiveKeyVersion + 1, ActiveFingerprint: keyFingerprint(newKey), PreviousFingerprint: keyFingerprint(currentKey), RecoveryEnvelope: bridge}
+	err = stage.RewriteVaultMaterial(rewrite)
 	compactPath, compactPathErr := newMetadataStagePath(cfg.Storage.DataDir, "compact")
 	if compactPathErr != nil && err == nil {
 		err = compactPathErr
@@ -601,4 +566,41 @@ func callRotationHook(hook func(string) error, point string) error {
 func keyFingerprint(key []byte) string {
 	digest := sha256.Sum256(key)
 	return "sha256:" + hex.EncodeToString(digest[:])
+}
+
+func vaultTransforms(currentVault, newVault *vault.Vault) boltstore.VaultRewrite {
+	return boltstore.VaultRewrite{Transform: func(credential domain.Credential) (domain.Credential, error) {
+		plaintext, err := currentVault.DecryptCredential(
+			credential.ID, string(credential.Type), credential.Audience, credential.Ciphertext,
+		)
+		if err != nil {
+			return domain.Credential{}, err
+		}
+		defer clear(plaintext)
+		ciphertext, err := newVault.EncryptCredential(
+			credential.ID, string(credential.Type), credential.Audience, plaintext,
+		)
+		if err != nil {
+			return domain.Credential{}, err
+		}
+		if credential.KeyVersion == ^uint16(0) {
+			return domain.Credential{}, errors.New("credential key version is exhausted")
+		}
+		credential.Ciphertext = ciphertext
+		credential.KeyVersion++
+		return credential, nil
+	},
+		TransformAdminMFA: func(value domain.AdminMFAAuthenticator) (domain.AdminMFAAuthenticator, error) {
+			if value.Status == domain.AdminMFAStatusRevoked {
+				return value, nil
+			}
+			plaintext, err := currentVault.DecryptAdminMFA(value.ID, value.Username, value.SecretCiphertext)
+			if err != nil {
+				return value, err
+			}
+			defer clear(plaintext)
+			value.SecretCiphertext, err = newVault.EncryptAdminMFA(value.ID, value.Username, plaintext)
+			return value, err
+		},
+	}
 }

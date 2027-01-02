@@ -245,7 +245,7 @@ func TestLocalCustodyRefusesDowngradeAndWrongPrimary(t *testing.T) {
 		t.Fatal("file config accepted")
 	}
 	if _, err := CreateBackupWithOptions(ctx, cfg, path, path+".bak", nil, CreateBackupOptions{}); err == nil {
-		t.Fatal("unsupported backup")
+		t.Fatal("accepted backup without a backup key")
 	}
 	if after := sha256.Sum256(localBytes(t, cfg.MetadataPath())); before != after {
 		t.Fatal("failed operations wrote metadata")

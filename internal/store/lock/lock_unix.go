@@ -14,7 +14,8 @@ import (
 var ErrAlreadyLocked = errors.New("data directory is already locked by another process")
 
 type Lock struct {
-	file *os.File
+	file    *os.File
+	custody *Lock
 }
 
 // This second, visible marker survives copies that omit dotfiles. Keep it
@@ -59,6 +60,9 @@ func Acquire(dataDir string) (*Lock, error) {
 		return nil, err
 	}
 	defer publication.Close()
+	if err := CheckPublication(dataDir); err != nil {
+		return nil, err
+	}
 	if err := RejectLocal(dataDir); err != nil {
 		return nil, err
 	}
@@ -95,7 +99,48 @@ func Acquire(dataDir string) (*Lock, error) {
 // take the same sibling guard before opening .halro.lock, so they cannot
 // race the final directory rename.
 func AcquireInitialization(dataDir string) (*Lock, error) {
-	return acquireFile(publicationLockPath(dataDir), "initialization publication")
+	l, err := acquireFile(publicationLockPath(dataDir), "initialization publication")
+	if err != nil {
+		return nil, err
+	}
+	if err := CheckPublication(dataDir); err != nil {
+		l.Close()
+		return nil, err
+	}
+	return l, nil
+}
+
+// Only the offline custody state machine may resume a pending exchange.
+func AcquireCustodyPublication(dataDir string) (*Lock, error) {
+	// Keep the original lock shared with existing releases. The second lock
+	// also serializes two containers mounting the same parent at different paths.
+	l, err := acquireFile(publicationLockPath(dataDir), "initialization publication")
+	if err != nil {
+		return nil, err
+	}
+	l.custody, err = acquireFile(CustodyIntentPath(dataDir)+".lock", "custody publication")
+	if err != nil {
+		l.Close()
+		return nil, err
+	}
+	return l, nil
+}
+
+// The parent identifies the volume. Its host or container path must not
+// participate in the sibling name used to fence an interrupted operation.
+func CustodyIntentPath(dataDir string) string {
+	dataDir = filepath.Clean(dataDir)
+	digest := sha256.Sum256([]byte(filepath.Base(dataDir)))
+	return filepath.Join(filepath.Dir(dataDir), fmt.Sprintf(".halro-publication-%x.custody", digest[:8]))
+}
+
+func CheckPublication(dataDir string) error {
+	if _, err := os.Lstat(CustodyIntentPath(dataDir)); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return errors.New("unfinished local custody publication: stop automatic restart and repeat the same offline operation with its original ID")
 }
 
 func publicationLockPath(dataDir string) string {
@@ -125,6 +170,17 @@ func acquireFile(path, purpose string) (*Lock, error) {
 // creating, truncating, or rewriting the lock file. Initialized data
 // directories always contain this file.
 func AcquireExistingReadOnly(dataDir string) (*Lock, error) {
+	l, err := AcquireCustodyInstance(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := CheckPublication(dataDir); err != nil {
+		l.Close()
+		return nil, err
+	}
+	return l, nil
+}
+func AcquireCustodyInstance(dataDir string) (*Lock, error) {
 	return acquireReadOnly(filepath.Join(dataDir, ".halro.lock"), true)
 }
 
@@ -159,8 +215,9 @@ func (l *Lock) Close() error {
 	if l == nil || l.file == nil {
 		return nil
 	}
+	custodyErr := l.custody.Close()
 	unlockErr := syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
 	closeErr := l.file.Close()
 	l.file = nil
-	return errors.Join(unlockErr, closeErr)
+	return errors.Join(custodyErr, unlockErr, closeErr)
 }

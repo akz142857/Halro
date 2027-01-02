@@ -222,7 +222,7 @@ var topLevelCommands = []commandDescriptor{
 	{"init", "halro init [--config <path>] [--if-needed | --recovery-key-file <path>]", "initialize an offline data directory"},
 	{"bootstrap", "halro bootstrap [flags]", "bootstrap the first provider, route, project, and Gateway key"},
 	{"admin", "halro admin <bootstrap|reset-password|reset-mfa|setup-token> [flags]", "manage administrator access offline"},
-	{"key", "halro key <create|disable|rotate|rewrap|recover|slot|migrate> [flags]", "manage API and Master Key state"},
+	{"key", "halro key <create|disable|rotate|rewrap|recover|slot|migrate|recover-device> [flags]", "manage API and Master Key state"},
 	{"backup", "halro backup <create|verify|restore> [flags]", "create, verify, or restore encrypted backups"},
 	{"restore", "halro restore [flags]", "restore an encrypted backup (legacy alias)"},
 	{"pricing", "halro pricing <migrate|recover-clock> [flags]", "migrate pricing or recover a reviewed clock quarantine offline"},
@@ -996,7 +996,7 @@ func run(arguments []string, logger *slog.Logger) error {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintln(os.Stderr, "Local custody preview: offline rescue and archives are unavailable. Use isolated test data only. Remove the Recovery mount before serving.")
+			fmt.Fprintln(os.Stderr, "Local custody preview for isolated tests. Remove Recovery before serving and rehearse restoration separately.")
 			return json.NewEncoder(os.Stdout).Encode(result)
 		}
 		if *recoveryFile != "" {
@@ -1226,23 +1226,41 @@ func run(arguments []string, logger *slog.Logger) error {
 		}
 	case "key":
 		if len(arguments) < 2 {
-			return errors.New("usage: halro key <create|disable|rotate|rewrap|recover|slot|migrate>")
+			return errors.New("usage: halro key <create|disable|rotate|rewrap|recover|slot|migrate|recover-device>")
 		}
 		switch arguments[1] {
+		case "recover-device":
+			flags := flag.NewFlagSet("key recover-device", flag.ContinueOnError)
+			source := flags.String("config", "config.yaml", "source Local configuration")
+			target := flags.String("target-config", "", "target with new Primary")
+			recovery := flags.String("recovery-key-file", "", "offline Recovery file")
+			op := flags.String("operation-id", "", "stable non-secret operation ID")
+			if err := flags.Parse(arguments[2:]); err != nil {
+				return err
+			}
+			if flags.NArg() != 0 {
+				return errors.New("recover-device only accepts flags")
+			}
+			return runLocalChange("recover-device", *source, *target, *recovery, *op)
 		case "migrate":
 			flags := flag.NewFlagSet("key migrate", flag.ContinueOnError)
 			source := flags.String("config", "config.yaml", "current standalone File configuration")
 			target := flags.String("target-config", "", "proposed Local configuration")
-			recovery := flags.String("recovery-key-file", "", "optional external Recovery file for a material check only")
+			recovery := flags.String("recovery-key-file", "", "external Recovery file (optional for --dry-run, required for --apply)")
+			apply := flags.Bool("apply", false, "publish the Local candidate offline")
+			op := flags.String("operation-id", "", "stable non-secret ID for --apply")
 			dryRun := flags.Bool("dry-run", false, "inspect without writing or changing key custody")
 			if err := flags.Parse(arguments[2:]); err != nil {
 				return err
 			}
-			if flags.NArg() != 0 || !*dryRun || *target == "" {
-				return errors.New("usage: halro key migrate --dry-run --config <file> --target-config <local> [--recovery-key-file <path>]")
+			if flags.NArg() != 0 || *dryRun == *apply || *target == "" || (*dryRun && *op != "") || (*apply && (*op == "" || *recovery == "")) {
+				return errors.New("usage: halro key migrate --config <file> --target-config <local> (--dry-run | --apply --operation-id <id> --recovery-key-file <path>)")
 			}
 			if err := hardenSecretHandlingCommand(); err != nil {
 				return err
+			}
+			if *apply {
+				return runLocalChange("migrate", *source, *target, *recovery, *op)
 			}
 			report, err := app.PlanLocalMigration(context.Background(), *source, *target, *recovery)
 			if err != nil {
@@ -1334,6 +1352,7 @@ func run(arguments []string, logger *slog.Logger) error {
 		case "rotate":
 			flags := flag.NewFlagSet("key rotate", flag.ContinueOnError)
 			configPath := flags.String("config", "config.yaml", "configuration file")
+			recovery := flags.String("recovery-key-file", "", "matching offline Recovery for Local rotation")
 			newKeyFile := flags.String("new-key-file", "", "existing 32-byte replacement master key file")
 			operationID := flags.String("operation-id", "", "stable non-secret operation ID required for key_slots retries")
 			purgeRetained := flags.Bool("purge-retained-ciphertext", false, "explicitly purge retained failure captures and local provider objects before emergency Master Key rotation")
@@ -1356,7 +1375,13 @@ func run(arguments []string, logger *slog.Logger) error {
 				}
 			}
 			if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
-				return errors.New("this operation is unavailable in the local custody preview")
+				if *newKeyFile != "" || *purgeRetained {
+					return errors.New("Local rotation generates a new DEK and refuses retained ciphertext")
+				}
+				return runLocalChange("rotate", *configPath, "", *recovery, *operationID)
+			}
+			if *recovery != "" {
+				return errors.New("--recovery-key-file requires Local mode")
 			}
 			keySlots := cfg.Storage.MasterKey.Mode == config.MasterKeyModeKeySlots
 			if keySlots {
@@ -1387,6 +1412,9 @@ func run(arguments []string, logger *slog.Logger) error {
 			return json.NewEncoder(os.Stdout).Encode(result)
 		case "rewrap":
 			flags := flag.NewFlagSet("key rewrap", flag.ContinueOnError)
+			op := flags.String("operation-id", "", "stable Local operation ID")
+			recovery := flags.String("recovery-key-file", "", "current Recovery for Primary change or new Recovery for recovery change")
+			target := flags.String("target-config", "", "new Local configuration for planned Primary change")
 			configPath := flags.String("config", "config.yaml", "configuration file")
 			purpose := flags.String("purpose", "", "Slot purpose: primary or recovery")
 			slotID := flags.String("slot-id", "", "new configured Slot ID")
@@ -1401,6 +1429,15 @@ func run(arguments []string, logger *slog.Logger) error {
 			}
 			if err := rejectReplicationMutation(cfg, "key rewrap"); err != nil {
 				return err
+			}
+			if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+				if flags.NArg() != 0 || *slotID != "" || *keyReference != "" || *compromised || (*purpose != "primary" && *purpose != "recovery") {
+					return errors.New("Local rewrap requires --purpose primary or recovery and an uncompromised source")
+				}
+				return runLocalChange("rewrap-"+*purpose, *configPath, *target, *recovery, *op)
+			}
+			if *op != "" || *target != "" || *recovery != "" {
+				return errors.New("Local rewrap options cannot be used with KMS")
 			}
 			result, err := rewrapKMSCommand(context.Background(), cfg, app.KMSRewrapOptions{
 				Purpose: masterkey.KeySlotPurpose(*purpose), SlotID: *slotID, KeyReference: *keyReference, Compromised: *compromised,
@@ -1482,7 +1519,12 @@ func run(arguments []string, logger *slog.Logger) error {
 				}
 			}
 			if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
-				return errors.New("this operation is unavailable in the local custody preview")
+				if err := hardenSecretHandlingCommand(); err != nil {
+					return err
+				}
+				if err := checkLocalBackupPaths(cfg, *configPath, *outputPath, *keyPath, ""); err != nil {
+					return err
+				}
 			}
 			options := app.CreateBackupOptions{Replica: *replicaBackup}
 			var key []byte
@@ -1492,7 +1534,7 @@ func run(arguments []string, logger *slog.Logger) error {
 				if err := keypath.Outside(*keyPath, ".", filepath.Dir(*configPath), cfg.Storage.DataDir, filepath.Dir(*outputPath)); err != nil {
 					fmt.Fprintln(os.Stderr, "Warning: keep the backup key outside the instance and archive directories; retain the matching key for each historical backup.")
 				}
-				key, err = backuppkg.LoadKeyFile(*keyPath)
+				key, err = loadBackupMaterial(cfg, *keyPath)
 				if err != nil {
 					return err
 				}
@@ -1537,6 +1579,8 @@ func run(arguments []string, logger *slog.Logger) error {
 			return json.NewEncoder(os.Stdout).Encode(manifest)
 		case "restore":
 			flags := flag.NewFlagSet("backup restore", flag.ContinueOnError)
+			op := flags.String("operation-id", "", "stable operation ID for Local rescue")
+			recovery := flags.String("recovery-key-file", "", "restore Local backup with archived Recovery and a new Primary")
 			configPath := flags.String("config", "config.yaml", "configuration file")
 			backupPath := flags.String("file", "", "encrypted backup file")
 			keyPath := flags.String("key-file", "", "32-byte backup key file with mode 0600")
@@ -1554,14 +1598,22 @@ func run(arguments []string, logger *slog.Logger) error {
 			if err != nil {
 				return err
 			}
-			key, err := backuppkg.LoadKeyFile(*keyPath)
+			if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+				if err := checkLocalBackupPaths(cfg, *configPath, *backupPath, *keyPath, *recovery); err != nil {
+					return err
+				}
+			}
+			if err := hardenSecretHandlingCommand(); err != nil {
+				return err
+			}
+			key, err := loadBackupMaterial(cfg, *keyPath)
 			if err != nil {
 				return err
 			}
 			defer clear(key)
 			result, err := restoreBackupCommand(
 				context.Background(), cfg, *backupPath, key, *confirmation,
-				app.RestoreOptions{UseRecoverySlot: *useRecovery, ConfirmRecoverySlot: *confirmRecovery, NewIncarnation: *incarnation},
+				app.RestoreOptions{ConfigPath: *configPath, OperationID: *op, RecoveryKeyFile: *recovery, UseRecoverySlot: *useRecovery, ConfirmRecoverySlot: *confirmRecovery, NewIncarnation: *incarnation},
 			)
 			if err != nil {
 				return err
@@ -1909,6 +1961,41 @@ func adminBootstrapResultLine(result app.BootstrapAdminResult, operationID strin
 		line += " (operation_id=" + operationID + ")"
 	}
 	return line
+}
+
+func loadBackupMaterial(cfg config.Config, path string) ([]byte, error) {
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+		return masterkey.LoadLocalKey(path)
+	}
+	return backuppkg.LoadKeyFile(path)
+}
+
+func checkLocalBackupPaths(cfg config.Config, configPath, archive, key, recovery string) error {
+	roots := []string{".", filepath.Dir(configPath), cfg.Storage.DataDir, filepath.Dir(archive), filepath.Dir(cfg.Storage.MasterKey.Local.PrimaryFile)}
+	if recovery != "" {
+		roots = append(roots, filepath.Dir(recovery))
+	}
+	if keypath.Outside(key, roots...) != nil {
+		return errors.New("use an independent external backup key directory")
+	}
+	return nil
+}
+
+func runLocalChange(kind, source, target, recovery, op string) error {
+	if err := hardenSecretHandlingCommand(); err != nil {
+		return err
+	}
+	result, err := app.ChangeLocalCustody(context.Background(), kind, source, target, recovery, op)
+	if err != nil {
+		return err
+	}
+	if kind == "migrate" {
+		fmt.Fprintln(os.Stderr, "The previous raw File key can still decrypt this generation. Isolate it with the historical backups. Rotate the DEK separately if needed.")
+	}
+	if result.SwitchConfig {
+		fmt.Fprintln(os.Stderr, "Local custody published. Switch to the target configuration, remove Recovery and verify offline before starting.")
+	}
+	return json.NewEncoder(os.Stdout).Encode(result)
 }
 
 func hardenSecretHandlingCommand() error {

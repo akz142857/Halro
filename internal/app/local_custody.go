@@ -30,12 +30,13 @@ import (
 )
 
 type LocalInitialization struct {
-	InstanceID       string `json:"instance_id"`
-	KeyVersion       uint64 `json:"key_version"`
-	Generation       uint64 `json:"wrapping_generation"`
-	Initialized      bool   `json:"initialized"`
-	PrimaryVerified  bool   `json:"primary_verified"`
-	RecoveryVerified bool   `json:"recovery_verified"`
+	InstanceID         string `json:"instance_id"`
+	KeyVersion         uint64 `json:"key_version"`
+	Generation         uint64 `json:"wrapping_generation"`
+	DescriptorRevision uint64 `json:"descriptor_revision,omitempty"`
+	Initialized        bool   `json:"initialized"`
+	PrimaryVerified    bool   `json:"primary_verified"`
+	RecoveryVerified   bool   `json:"recovery_verified"`
 }
 
 var errLocalInit = errors.New("empty local storage requires explicit offline init with --recovery-key-file; check mounts before creating a new instance")
@@ -183,6 +184,13 @@ func verifyCustodySnapshot(ctx context.Context, cfg config.Config, s *boltstore.
 // Authenticate the whole pair, including the offline Recovery ciphertext,
 // without requiring its key on each restart. No path is persisted.
 func localDigest(s *boltstore.Store, instance string, d masterkey.KeySlotDescriptor, k boltstore.VaultKeyring) ([]byte, error) {
+	operations, err := s.LocalOperations()
+	if err != nil {
+		return nil, err
+	}
+	return localDigestWithHistory(s, instance, d, k, operations)
+}
+func localDigestWithHistory(s *boltstore.Store, instance string, d masterkey.KeySlotDescriptor, k boltstore.VaultKeyring, operations []byte) ([]byte, error) {
 	audit, err := s.AuditHMACEnvelope()
 	if err != nil {
 		return nil, err
@@ -195,7 +203,11 @@ func localDigest(s *boltstore.Store, instance string, d masterkey.KeySlotDescrip
 	if err != nil {
 		return nil, err
 	}
-	raw, err := json.Marshal([]any{"local", boltstore.LocalSchemaVersion, instance, d, k, audit, ledger, journal})
+	fields := []any{"local", boltstore.LocalSchemaVersion, instance, d, k, audit, ledger, journal}
+	if len(operations) > 0 {
+		fields = append(fields, operations)
+	}
+	raw, err := json.Marshal(fields)
 	if err != nil {
 		return nil, err
 	}
@@ -236,7 +248,7 @@ func openLocalSlot(ctx context.Context, s *boltstore.Store, p masterkey.KeySlotP
 		clear(key)
 		return nil, empty, err
 	}
-	return key, LocalInitialization{InstanceID: instance, KeyVersion: k.ActiveKeyVersion, Generation: d.ActiveGeneration, PrimaryVerified: p == masterkey.KeySlotPrimary, RecoveryVerified: p == masterkey.KeySlotRecovery}, nil
+	return key, LocalInitialization{InstanceID: instance, KeyVersion: k.ActiveKeyVersion, Generation: d.ActiveGeneration, DescriptorRevision: d.Revision, PrimaryVerified: p == masterkey.KeySlotPrimary, RecoveryVerified: p == masterkey.KeySlotRecovery}, nil
 }
 
 func verifyLocalState(s *boltstore.Store, key []byte, instance string, d masterkey.KeySlotDescriptor, k boltstore.VaultKeyring, seal []byte) error {

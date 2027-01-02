@@ -86,7 +86,7 @@ func TestTheClassTableHasNoBucketsThatDoNotExist(t *testing.T) {
 // in one bucket, and a bucket-level table would be wrong about three of them.
 func TestEveryDeclaredMetaKeyIsClassified(t *testing.T) {
 	declared := [][]byte{
-		keySchemaVersion, keyLocalCustody, keyVaultCheck, keyUsageCheckpoint, keyUsageRollupState,
+		keySchemaVersion, keyLocalOperations, keyLocalCustody, keyVaultCheck, keyUsageCheckpoint, keyUsageRollupState,
 		keyTokenGuardCheckpoint, keyAuditCheckpoint, keyAuditHMACEnvelope,
 		keyLedgerHMACEnvelope, keyLedgerChainCheckpoint, keyGovernanceCheckpoint,
 		keyGovernanceJournalAnchor, keyVaultKeyring, keyKeySlotDescriptor,
