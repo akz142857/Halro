@@ -10,8 +10,6 @@ import (
 	"github.com/akz142857/Halro/internal/config"
 	"github.com/akz142857/Halro/internal/domain"
 	"github.com/akz142857/Halro/internal/replication"
-	boltstore "github.com/akz142857/Halro/internal/store/bolt"
-	"github.com/akz142857/Halro/internal/store/lock"
 	"github.com/akz142857/Halro/internal/vault"
 	"github.com/go-chi/chi/v5"
 )
@@ -74,20 +72,27 @@ func ClockPricingOffline(ctx context.Context, cfg config.Config, deploymentID st
 	if err := replication.GuardStandaloneAccess(cfg.Storage.DataDir, false, "clock pricing recovery"); err != nil {
 		return review, err
 	}
-	dataLock, err := lock.Acquire(cfg.Storage.DataDir)
+	dataLock, err := acquireConfiguredLock(cfg)
 	if err != nil {
 		return review, err
 	}
 	defer dataLock.Close()
 	if expected == nil {
-		store, err := boltstore.OpenReadOnly(cfg.MetadataPath())
+		store, err := openConfiguredReadOnly(cfg)
 		if err != nil {
 			return review, err
 		}
 		defer store.Close()
+		if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+			key, err := unlockMasterKey(ctx, cfg, store)
+			clear(key)
+			if err != nil {
+				return review, err
+			}
+		}
 		return store.ReviewClockPricing(ctx, deploymentID, time.Now().UTC())
 	}
-	store, err := boltstore.Open(cfg.MetadataPath())
+	store, err := openOfflineMetadata(ctx, cfg)
 	if err != nil {
 		return review, err
 	}

@@ -461,7 +461,7 @@ export const zhCN = {
 	custody: {
 		eyebrow: "密钥托管", title: "根密钥状态", description: "只读展示当前托管模式、密钥槽位和恢复验证；不返回密钥材料或云端标识符。", fileDescription: "只读展示本地文件密钥的加载状态；不返回密钥材料。",
 		 descriptorReady: "KMS 密钥槽位就绪", descriptorNotReady: "KMS 密钥槽位未就绪", kmsReviewRequired: "KMS 托管需要检查", fileKeyReady: "本地文件密钥已加载", fileKeyNotReady: "本地文件密钥未加载",
-		rotationIncomplete: "仍有生命周期工作：{{pending}} 个待验证，{{retiring}} 个退役中。", mode: "托管模式", modeFile: "本地文件", modeKeySlots: "KMS 密钥槽位", slots: "密钥槽位", slotCount: "{{count}} 个槽位",
+		rotationIncomplete: "仍有生命周期工作：{{pending}} 个待验证，{{retiring}} 个退役中。", mode: "托管模式", modeLocal: "本地双密钥槽", localReady: "本地密钥槽已就绪", localReview: "请检查本地密钥槽", localPreview: "预览功能，仅限隔离测试。请离线保管恢复密钥。请在隔离环境中使用恢复密钥演练备份还原。", modeFile: "本地文件", modeKeySlots: "KMS 密钥槽位", slots: "密钥槽位", slotCount: "{{count}} 个槽位",
 		redaction: "仅显示脱敏后的槽位元数据。", primary: "主槽位", recovery: "恢复槽位", state: "状态",
 		provider: "托管服务", lastVerified: "最后验证",  lastUpdated: "状态更新于 {{value}}", refresh: "刷新状态", runbooks: "运维与恢复", offlineOnly: "变更与恢复需通过离线 CLI 执行。",
 		fileLocationTitle: "复制实例目录可能同时带走主密钥", fileLocationAdvice: "检查工作目录、配置目录和数据卷里的密钥副本。先单独备份并验证，再停服迁出密钥，更新 storage.master_key.file。使用 Docker 时也要检查宿主机挂载源。",

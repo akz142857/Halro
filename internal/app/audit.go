@@ -8,7 +8,7 @@ import (
 	"github.com/akz142857/Halro/internal/audit"
 	"github.com/akz142857/Halro/internal/config"
 	boltstore "github.com/akz142857/Halro/internal/store/bolt"
-	"github.com/akz142857/Halro/internal/store/lock"
+
 	"github.com/akz142857/Halro/internal/vault"
 )
 
@@ -16,15 +16,12 @@ func VerifyAudit(ctx context.Context, cfg config.Config) (audit.Summary, error) 
 	if err := ctx.Err(); err != nil {
 		return audit.Summary{}, err
 	}
-	dataLock, err := lock.Acquire(cfg.Storage.DataDir)
+	dataLock, err := acquireConfiguredLock(cfg)
 	if err != nil {
 		return audit.Summary{}, err
 	}
 	defer dataLock.Close()
-	if err := assertMetadataSchemaCurrent(cfg.MetadataPath()); err != nil {
-		return audit.Summary{}, err
-	}
-	store, err := boltstore.Open(cfg.MetadataPath())
+	store, err := openDiagnosticMetadata(cfg)
 	if err != nil {
 		return audit.Summary{}, err
 	}
@@ -42,6 +39,9 @@ func VerifyAudit(ctx context.Context, cfg config.Config) (audit.Summary, error) 
 	if err := verifyVaultKeyCheck(store, secretVault); err != nil {
 		return audit.Summary{}, err
 	}
+	return verifyAuditSnapshot(ctx, cfg, store, secretVault, masterKey)
+}
+func verifyAuditSnapshot(ctx context.Context, cfg config.Config, store *boltstore.Store, secretVault *vault.Vault, masterKey []byte) (audit.Summary, error) {
 	auditKey, err := loadAuditHMACKey(store, secretVault, masterKey)
 	if err != nil {
 		return audit.Summary{}, err

@@ -10,7 +10,7 @@ import (
 	"github.com/akz142857/Halro/internal/config"
 	"github.com/akz142857/Halro/internal/id"
 	boltstore "github.com/akz142857/Halro/internal/store/bolt"
-	"github.com/akz142857/Halro/internal/store/lock"
+
 	"github.com/akz142857/Halro/internal/vault"
 )
 
@@ -21,12 +21,12 @@ type CreatedGatewayKey struct {
 }
 
 func CreateProjectKey(ctx context.Context, cfg config.Config, projectID, name string) (CreatedGatewayKey, error) {
-	dataLock, err := lock.Acquire(cfg.Storage.DataDir)
+	dataLock, err := acquireConfiguredLock(cfg)
 	if err != nil {
 		return CreatedGatewayKey{}, err
 	}
 	defer dataLock.Close()
-	store, err := boltstore.Open(cfg.MetadataPath())
+	store, err := openOfflineMetadata(ctx, cfg)
 	if err != nil {
 		return CreatedGatewayKey{}, err
 	}
@@ -55,12 +55,12 @@ func CreateProjectKey(ctx context.Context, cfg config.Config, projectID, name st
 }
 
 func DisableProjectKey(ctx context.Context, cfg config.Config, keyID string) error {
-	dataLock, err := lock.Acquire(cfg.Storage.DataDir)
+	dataLock, err := acquireConfiguredLock(cfg)
 	if err != nil {
 		return err
 	}
 	defer dataLock.Close()
-	store, err := boltstore.Open(cfg.MetadataPath())
+	store, err := openOfflineMetadata(ctx, cfg)
 	if err != nil {
 		return err
 	}

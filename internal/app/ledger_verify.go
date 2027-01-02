@@ -9,7 +9,7 @@ import (
 	"github.com/akz142857/Halro/internal/config"
 	"github.com/akz142857/Halro/internal/ledger"
 	boltstore "github.com/akz142857/Halro/internal/store/bolt"
-	"github.com/akz142857/Halro/internal/store/lock"
+
 	"github.com/akz142857/Halro/internal/vault"
 )
 
@@ -23,15 +23,12 @@ func VerifyLedger(ctx context.Context, cfg config.Config) (ledger.ChainReport, e
 	if err := ctx.Err(); err != nil {
 		return ledger.ChainReport{}, err
 	}
-	dataLock, err := lock.Acquire(cfg.Storage.DataDir)
+	dataLock, err := acquireConfiguredLock(cfg)
 	if err != nil {
 		return ledger.ChainReport{}, err
 	}
 	defer dataLock.Close()
-	if err := assertMetadataSchemaCurrent(cfg.MetadataPath()); err != nil {
-		return ledger.ChainReport{}, err
-	}
-	store, err := boltstore.Open(cfg.MetadataPath())
+	store, err := openDiagnosticMetadata(cfg)
 	if err != nil {
 		return ledger.ChainReport{}, err
 	}
@@ -49,6 +46,9 @@ func VerifyLedger(ctx context.Context, cfg config.Config) (ledger.ChainReport, e
 	if err := verifyVaultKeyCheck(store, secretVault); err != nil {
 		return ledger.ChainReport{}, err
 	}
+	return verifyLedgerSnapshot(ctx, cfg, store, secretVault, masterKey)
+}
+func verifyLedgerSnapshot(ctx context.Context, cfg config.Config, store *boltstore.Store, secretVault *vault.Vault, masterKey []byte) (ledger.ChainReport, error) {
 	ledgerKey, err := loadLedgerHMACKey(store, secretVault, masterKey)
 	if err != nil {
 		return ledger.ChainReport{}, err

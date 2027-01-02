@@ -143,6 +143,9 @@ func (r *Runtime) authorizeAuditAnchors(request *http.Request) bool {
 // who can fix that has to be told, not left to discover the gap. The default
 // stays anchoring-off; this only makes the trade-off visible.
 func (r *Runtime) warnAboutMissingAnchorSink() {
+	if r.config.Storage.MasterKey.Mode == config.MasterKeyModeLocal && !r.config.Audit.Anchor.Enabled {
+		r.logger.Warn("local custody has no external audit witness", "remedy", "enable audit.anchor with an independent probe")
+	}
 	if r.config.Storage.MasterKey.Mode != config.MasterKeyModeFile {
 		return
 	}

@@ -113,6 +113,10 @@ func InspectKMSKeySlots(ctx context.Context, cfg config.Config) (KMSKeySlotStatu
 	if err != nil {
 		return KMSKeySlotStatusResult{}, err
 	}
+	return slotStatus(descriptor), nil
+}
+
+func slotStatus(descriptor masterkey.KeySlotDescriptor) KMSKeySlotStatusResult {
 	result := KMSKeySlotStatusResult{
 		DescriptorRevision: descriptor.Revision, ActiveGeneration: descriptor.ActiveGeneration,
 		DescriptorReady: descriptor.ProductionReady(), Slots: make([]KMSKeySlotStatus, 0, len(descriptor.Slots)),
@@ -123,7 +127,7 @@ func InspectKMSKeySlots(ctx context.Context, cfg config.Config) (KMSKeySlotStatu
 			Revision: slot.Revision, VerifiedAt: slot.VerifiedAt, UpdatedAt: slot.UpdatedAt,
 		})
 	}
-	return result, nil
+	return result
 }
 
 func revokeKMSKeySlotWithOptions(

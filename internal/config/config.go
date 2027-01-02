@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/akz142857/Halro/internal/domain"
+	"github.com/akz142857/Halro/internal/keypath"
 	"gopkg.in/yaml.v3"
 )
 
@@ -249,11 +250,17 @@ type Storage struct {
 }
 
 const (
+	MasterKeyModeLocal    = "local"
 	MasterKeyModeFile     = "file"
 	MasterKeyModeKeySlots = "key_slots"
 )
 
+type LocalMasterKey struct {
+	PrimaryFile string `yaml:"primary_file"`
+}
+
 type MasterKey struct {
+	Local           *LocalMasterKey `yaml:"local,omitempty"`
 	Mode            string          `yaml:"mode"`
 	File            string          `yaml:"file,omitempty"`
 	PrimarySlot     string          `yaml:"primary_slot,omitempty"`
@@ -755,6 +762,15 @@ func Load(path string, opts LoadOptions) (Config, error) {
 	if err := cfg.Normalize(); err != nil {
 		return Config{}, err
 	}
+	if cfg.Storage.MasterKey.Mode == MasterKeyModeLocal && cfg.Storage.MasterKey.Local != nil {
+		real, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return Config{}, err
+		}
+		if err := keypath.Outside(cfg.Storage.MasterKey.Local.PrimaryFile, filepath.Dir(path), filepath.Dir(real)); err != nil {
+			return Config{}, err
+		}
+	}
 	if err := cfg.Validate(opts); err != nil {
 		return Config{}, err
 	}
@@ -1133,6 +1149,16 @@ func (c Config) Validate(opts LoadOptions) error {
 		problems = append(problems, errors.New("storage.data_dir is required"))
 	}
 	problems = append(problems, validateMasterKey(c.Storage.MasterKey)...)
+	if c.Storage.MasterKey.Mode == MasterKeyModeLocal {
+		if c.Replication != nil {
+			problems = append(problems, errors.New("local master key requires standalone storage"))
+		}
+		if local := c.Storage.MasterKey.Local; local != nil {
+			if err := keypath.Outside(local.PrimaryFile, ".", c.Storage.DataDir); err != nil {
+				problems = append(problems, err)
+			}
+		}
+	}
 	if c.Storage.MetadataFile == "" || filepath.Base(c.Storage.MetadataFile) != c.Storage.MetadataFile {
 		problems = append(problems, errors.New("storage.metadata_file must be a file name without path components"))
 	}
@@ -1613,7 +1639,17 @@ func validateFailureCapture(capture FailureCapture) []error {
 
 func validateMasterKey(masterKey MasterKey) []error {
 	var problems []error
+	if masterKey.Mode != MasterKeyModeLocal && masterKey.Local != nil {
+		problems = append(problems, errors.New("storage.master_key.local requires local mode"))
+	}
 	switch masterKey.Mode {
+	case MasterKeyModeLocal:
+		if masterKey.Local == nil || !filepath.IsAbs(masterKey.Local.PrimaryFile) || filepath.Clean(masterKey.Local.PrimaryFile) != masterKey.Local.PrimaryFile {
+			problems = append(problems, errors.New("local mode requires a clean absolute storage.master_key.local.primary_file"))
+		}
+		if masterKey.File != "" || masterKey.PrimarySlot != "" || masterKey.RecoverySlot != "" || masterKey.StartupDeadline != 0 || masterKey.CallTimeout != 0 || len(masterKey.AllowedKMSKeys) != 0 {
+			problems = append(problems, errors.New("local mode cannot use file or key_slots fields"))
+		}
 	case MasterKeyModeFile:
 		if masterKey.File == "" {
 			problems = append(problems, errors.New("storage.master_key.file is required in file mode"))
@@ -1639,7 +1675,7 @@ func validateMasterKey(masterKey MasterKey) []error {
 		}
 		problems = append(problems, validateAllowedKMSKeys(masterKey.AllowedKMSKeys)...)
 	default:
-		problems = append(problems, errors.New("storage.master_key.mode must be file or key_slots"))
+		problems = append(problems, errors.New("storage.master_key.mode must be file, local or key_slots"))
 	}
 	return problems
 }

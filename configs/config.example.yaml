@@ -92,8 +92,8 @@ storage:
   master_key:
     # @title.zh-CN 主密钥来源
     # @title.en-US Master-key source
-    # @description.zh-CN 主密钥由本地文件或外部密钥槽提供。
-    # @description.en-US Selects a local file or external key slots as the master-key source.
+    # @description.zh-CN 默认使用 file。key_slots 使用外部 KMS，local 双槽预览仅供隔离测试实例。
+    # @description.en-US Defaults to file. Use key_slots for KMS. The local preview is for isolated testing only.
     mode: file
     # This relative example preserves legacy layouts. On new installations,
     # use halro start or set a private absolute path outside the project.
@@ -101,10 +101,22 @@ storage:
     # @title.zh-CN 主密钥文件
     # @title.en-US Master-key file
     # @description.zh-CN file 模式使用的主密钥文件路径。
-    # @description.zh-CN key_slots 模式下不得设置。
+    # @description.zh-CN key_slots 和 local 模式下不得设置。
     # @description.en-US Master-key file path used in file mode.
-    # @description.en-US It cannot be set in key_slots mode.
+    # @description.en-US Omit this field in key_slots and local modes.
     file: "./master.key"
+    # For a new isolated test only, set mode to local, remove file and
+    # uncomment local and primary_file together. Keep Recovery offline.
+    # @title.zh-CN 本地双密钥槽预览
+    # @title.en-US Local key slots preview
+    # @description.zh-CN 仅限新建单机测试。暂不支持迁移、备份、恢复及换钥。
+    # @description.en-US New standalone tests only. Migration, backup, restore and rotation are unavailable.
+    # local:
+    #   @title.zh-CN 本地日常密钥文件
+    #   @title.en-US Local primary key file
+    #   @description.zh-CN 使用工作、配置和数据目录外的绝对路径。仅初始化时通过 --recovery-key-file 提供独立恢复密钥。
+    #   @description.en-US Use an absolute path outside the work, config and data directories. Supply a separate --recovery-key-file only during init.
+    #   primary_file: "/run/halro-primary/primary.key"
     # Everything below belongs to mode: key_slots, where the Master Key is held
     # by a cloud KMS instead of by this host. The keys are commented out
     # because validation refuses to see them set together with `file`.

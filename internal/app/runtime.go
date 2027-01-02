@@ -195,7 +195,7 @@ func OpenWithOptions(ctx context.Context, cfg config.Config, logger *slog.Logger
 	if err := guard(cfg.Storage.DataDir, member, "open runtime"); err != nil {
 		return nil, err
 	}
-	dataLock, err := lock.Acquire(cfg.Storage.DataDir)
+	dataLock, err := acquireConfiguredLock(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -293,6 +293,8 @@ func OpenWithOptions(ctx context.Context, cfg config.Config, logger *slog.Logger
 	var metadata *boltstore.Store
 	if member {
 		metadata, err = boltstore.OpenPrimary(cfg.MetadataPath())
+	} else if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+		metadata, err = openLocalWriter(ctx, cfg, masterKey)
 	} else {
 		metadata, err = boltstore.OpenWithJournalRecovery(cfg.MetadataPath(), func(store *boltstore.Store) ([]byte, error) {
 			if err := verifyVaultKeyCheck(store, secretVault); err != nil {

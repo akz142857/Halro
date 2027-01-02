@@ -348,6 +348,9 @@ func (s *Store) replaceKeySlotDescriptorWithHook(
 		return err
 	}
 	return s.update(func(tx *Tx) error {
+		if tx.Bucket(bucketMeta).Get(keyLocalCustody) != nil {
+			return errLocalKeyMutation
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -400,10 +403,23 @@ func (s *Store) VaultRotationBridge() ([]byte, error) {
 // RewriteVaultMaterial runs only against an offline copy of metadata. All
 // credential ciphertext and system envelopes change in one bbolt transaction.
 func (s *Store) RewriteVaultMaterial(options VaultRewrite) error {
+	return s.rewriteVaultMaterial(options, false)
+}
+
+// RewriteLocalCandidate never creates a File recovery bridge. The entire
+// previous directory stays authoritative until the atomic exchange.
+func (s *Store) RewriteLocalCandidate(options VaultRewrite) error {
+	if !s.local || !s.publishing || options.KeySlotDescriptor != nil || len(options.Keyring.RecoveryEnvelope) != 0 || len(options.MetadataJournalHMACEnvelope) == 0 {
+		return errLocalKeyMutation
+	}
+	return s.rewriteVaultMaterial(options, true)
+}
+
+func (s *Store) rewriteVaultMaterial(options VaultRewrite, local bool) error {
 	if len(options.VaultKeyCheck) == 0 || len(options.AuditHMACEnvelope) == 0 ||
 		len(options.LedgerHMACEnvelope) == 0 ||
 		options.Transform == nil || options.TransformAdminMFA == nil || options.Keyring.Validate() != nil ||
-		len(options.Keyring.RecoveryEnvelope) == 0 {
+		(!local && len(options.Keyring.RecoveryEnvelope) == 0) {
 		return errors.New("complete vault rewrite material is required")
 	}
 	if options.KeySlotDescriptor != nil {
@@ -436,6 +452,9 @@ func (s *Store) RewriteVaultMaterial(options VaultRewrite) error {
 		}
 	}
 	return s.update(func(tx *Tx) error {
+		if (tx.Bucket(bucketMeta).Get(keyLocalCustody) != nil) != local {
+			return errLocalKeyMutation
+		}
 		if options.KeySlotDescriptor != nil {
 			raw := tx.Bucket(bucketMeta).Get(keyKeySlotDescriptor)
 			if raw == nil {
@@ -541,6 +560,9 @@ func (s *Store) RewriteVaultMaterial(options VaultRewrite) error {
 			if err := json.Unmarshal(raw, &user); err != nil {
 				return err
 			}
+			if user.SessionGeneration == ^uint64(0) || user.Revision == ^uint64(0) {
+				return errors.New("admin authentication version is exhausted")
+			}
 			user.SessionGeneration++
 			user.Revision++
 			user.UpdatedAt = time.Now().UTC()
@@ -572,6 +594,9 @@ func (s *Store) RewriteVaultMaterial(options VaultRewrite) error {
 
 func (s *Store) ClearVaultRotationBridge() error {
 	return s.update(func(tx *Tx) error {
+		if tx.Bucket(bucketMeta).Get(keyLocalCustody) != nil {
+			return errLocalKeyMutation
+		}
 		meta := tx.Bucket(bucketMeta)
 		raw := meta.Get(keyVaultKeyring)
 		if raw == nil {

@@ -241,6 +241,27 @@ func (s *Service) writeResourceObjectContext(ctx context.Context, resourceID, pr
 	return name, nil
 }
 
+// VerifyResourceObjects checks offline custody candidates through the same
+// scoped readers as the gateway. Do not return or retain decrypted payloads.
+func VerifyResourceObjects(directory string, sealer ResourceObjectSealer, resource domain.ProviderResource) error {
+	reader := Service{resourceObjectDir: directory, resourceObjectSealer: sealer}
+	if resource.ObjectPath != "" {
+		plain, err := reader.readResourceObject(resource)
+		clear(plain)
+		if err != nil {
+			return err
+		}
+	}
+	if resource.InputObjectPath != "" {
+		plain, err := reader.readResourceInputObject(resource)
+		clear(plain)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // readResourceObject opens the content object writeResourceObject sealed.
 func (s *Service) readResourceObject(resource domain.ProviderResource) ([]byte, error) {
 	return s.openResourceObject(resource, resource.ObjectPath, objectRoleContent)

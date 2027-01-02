@@ -624,3 +624,33 @@ func TestHealthcheckAcceptsOnlySuccessfulLoopbackReadiness(t *testing.T) {
 		t.Fatal("healthcheck URL with query was accepted")
 	}
 }
+
+func TestKeyMigrateRequiresExplicitDryRun(t *testing.T) {
+	for _, args := range [][]string{{}, {"--apply"}, {"--target-config", "dst"}, {"--dry-run"}, {"--target-config", "dst", "--dry-run=false"}, {"--dry-run", "--target-config", "dst", "extra"}} {
+		if err := run(append([]string{"key", "migrate"}, args...), nil); err == nil || (!strings.Contains(err.Error(), "usage: halro key migrate") && !strings.Contains(err.Error(), "flag provided but not defined")) {
+			t.Fatalf("expected usage error for %v: %v", args, err)
+		}
+	}
+}
+
+func TestLocalBackupMaterialMustBePrivate(t *testing.T) {
+	var cfg config.Config
+	cfg.Storage.MasterKey.Mode = config.MasterKeyModeLocal
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(dir, "backup.key")
+	if err := os.WriteFile(key, []byte(strings.Repeat("a", 32)), 0400); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadBackupMaterial(cfg, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(key, filepath.Join(dir, "duplicate")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadBackupMaterial(cfg, key); err == nil {
+		t.Fatal("Local backup accepted a hard-linked key")
+	}
+}

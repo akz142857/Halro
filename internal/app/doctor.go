@@ -82,6 +82,9 @@ func DoctorWithOptions(ctx context.Context, cfg config.Config, options DoctorOpt
 	// holds — so without this a `halro doctor` run against a live process would
 	// print no findings at all, which is exactly when an operator is asking.
 	report.Findings = advisor.Evaluate(advisorConfigInput(cfg))
+	if cfg.Storage.MasterKey.Mode == config.MasterKeyModeLocal {
+		add("local_custody", "warn", "Local preview for isolated testing only. Primary unlock does not verify offline Recovery availability. Verify a separate backup and an isolated restore before use.")
+	}
 	if FileKeyRisk(cfg, options.ConfigPath) {
 		add("master_key_location", "warn", FileKeyWarning)
 	}
@@ -130,12 +133,13 @@ func DoctorWithOptions(ctx context.Context, cfg config.Config, options DoctorOpt
 		add(name, "pass", fmt.Sprintf("permissions %04o", info.Mode().Perm()))
 	}
 
-	store, err := boltstore.OpenReadOnly(cfg.MetadataPath())
+	store, err := openConfiguredReadOnly(cfg)
 	if err != nil {
 		add("metadata", "fail", err.Error())
 	} else {
 		defer store.Close()
-		add("metadata", "pass", fmt.Sprintf("bbolt schema v%d", boltstore.CurrentSchemaVersion()))
+		version, _ := store.SchemaVersion()
+		add("metadata", "pass", fmt.Sprintf("bbolt schema v%d", version))
 	}
 	// Filled in below when the Ledger chain could actually be authenticated.
 	// Reported alongside the WAL scan rather than on its own, because "the frames

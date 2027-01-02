@@ -284,7 +284,7 @@ func replayUsageLedger(
 	prepare func(ledgerKey []byte) error,
 	apply func(ledger.Record) error,
 ) error {
-	store, err := boltstore.OpenReadOnly(cfg.MetadataPath())
+	store, err := openConfiguredReadOnly(cfg)
 	if err != nil {
 		if errors.Is(err, boltstore.ErrSchemaVersionMismatch) {
 			return fmt.Errorf("%w; usage commands do not migrate metadata. Take a backup with the old binary before running `halro start` to upgrade, or use the binary that wrote this directory", err)

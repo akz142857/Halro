@@ -104,7 +104,7 @@ export interface SetupStatus {
 }
 
 export interface MasterKeyCustody {
-  mode: "file" | "key_slots";
+  mode: "file" | "key_slots" | "local";
   local_custody_ready: boolean;
   custody_state: "healthy" | "degraded";
   production_admission: "not_applicable" | "external_evidence_required";
